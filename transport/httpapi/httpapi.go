@@ -67,6 +67,7 @@ type Config struct {
 	Mounts              []HTTPMount
 	Logger              *slog.Logger
 	Redactor            *logx.Redactor
+	Secrets             uai.SecretLookup
 }
 
 type server struct {
@@ -260,7 +261,8 @@ func (s *server) makeOpHandler(op *uai.Operation) http.Handler {
 			return
 		}
 
-		res, meta, err := op.Invoke(r.Context(), rawInput, uai.InvokeOptions{
+		callCtx := uai.WithLogger(uai.WithSecrets(r.Context(), s.cfg.Secrets), s.cfg.Logger)
+		res, meta, err := op.Invoke(callCtx, rawInput, uai.InvokeOptions{
 			DryRun:           dryRun,
 			Fields:           fields,
 			MaxResponseBytes: maxBytes,

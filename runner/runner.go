@@ -256,6 +256,8 @@ func initRuntime(ctx context.Context, rt *Runtime, c *cli.Command) (context.Cont
 	if err := loadSafeConfig(rt, c.String("config"), cfgDir); err != nil {
 		return ctx, err
 	}
+	ctx = uai.WithSecrets(ctx, rt.Secrets)
+	ctx = uai.WithLogger(ctx, rt.Logger)
 	return ctx, nil
 }
 

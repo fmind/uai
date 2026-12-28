@@ -129,4 +129,37 @@ func TestClientValidationRedirectsAndRetries(t *testing.T) {
 	if strict.Transport() == nil {
 		t.Fatal("expected non-nil Transport()")
 	}
+
+	// AllowedHostSuffixes enforces domain boundaries (exact or subdomain, never evil-suffix).
+	sfxClient, err := httpclient.New(httpclient.Config{
+		AllowedHostSuffixes: []string{".data.gouv.fr"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, good := range []string{"https://data.gouv.fr/a", "https://static.data.gouv.fr/file.csv"} {
+		if _, err := sfxClient.ValidateURL(good); err != nil {
+			t.Fatalf("expected suffix client to allow %q: %v", good, err)
+		}
+	}
+	if _, err := sfxClient.ValidateURL("https://evil-data.gouv.fr/file.csv"); err == nil {
+		t.Fatal("expected suffix client to reject non-boundary host evil-data.gouv.fr")
+	}
+
+	// AllowPublicHTTPS permits public HTTPS hosts while forbidding credential headers.
+	pubClient, err := httpclient.New(httpclient.Config{AllowPublicHTTPS: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pubClient.ValidateURL("https://cdn.example.org/data.csv"); err != nil {
+		t.Fatalf("expected AllowPublicHTTPS to accept public HTTPS URL: %v", err)
+	}
+	if _, err := pubClient.ValidateURL("http://cdn.example.org/data.csv"); err == nil {
+		t.Fatal("expected AllowPublicHTTPS to reject plain HTTP")
+	}
+	reqWithKey, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://cdn.example.org/data.csv", http.NoBody)
+	reqWithKey.Header.Set("Authorization", "Bearer secret")
+	if _, err := pubClient.Do(t.Context(), reqWithKey); err == nil {
+		t.Fatal("expected AllowPublicHTTPS to forbid credential headers")
+	}
 }

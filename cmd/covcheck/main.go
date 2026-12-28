@@ -1,12 +1,14 @@
 // Command covcheck runs the offline Go test suite with atomic coverage across
-// production packages, merges optional black-box GOCOVERDIR profiles, and
-// enforces repository coverage floors.
+// production packages, merges optional black-box UAI_TEST_GOCOVERDIR profiles,
+// and enforces repository total and per-package coverage floors. Downstream
+// UAI repositories can invoke it directly via `go tool covcheck`.
 package main
 
 import (
 	"bytes"
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"io/fs"
@@ -22,9 +24,8 @@ import (
 )
 
 const (
-	minTotalCoverage   = 80.0
-	minPackageCoverage = 70.0
-	modulePath         = "github.com/fmind/uai"
+	defaultMinTotalCoverage   = 80.0
+	defaultMinPackageCoverage = 70.0
 )
 
 var (
@@ -37,36 +38,53 @@ type packageCoverage struct {
 	percent float64
 }
 
-func shortPkg(pkg string) string {
+type config struct {
+	minTotal float64
+	minPkg   float64
+}
+
+func shortPkg(modulePath, pkg string) string {
 	if pkg == modulePath {
 		return "."
 	}
 	return strings.TrimPrefix(pkg, modulePath+"/")
 }
 
-func runCmdOutput(ctx context.Context, name string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // invokes the local Go toolchain with fixed binary name and discovered packages
+func runGoOutput(ctx context.Context, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, "go", args...) //nolint:gosec // invokes the local Go toolchain with fixed binary name and discovered packages
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf
 	if err := cmd.Run(); err != nil {
 		if errBuf.Len() > 0 {
-			return "", fmt.Errorf("%s %s: %w\n%s", name, strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()))
+			return "", fmt.Errorf("go %s: %w\n%s", strings.Join(args, " "), err, strings.TrimSpace(errBuf.String()))
 		}
-		return "", fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
+		return "", fmt.Errorf("go %s: %w", strings.Join(args, " "), err)
 	}
 	return out.String(), nil
 }
 
+func detectModulePath(ctx context.Context) (string, error) {
+	raw, err := runGoOutput(ctx, "list", "-m")
+	if err != nil {
+		return "", err
+	}
+	mod := strings.TrimSpace(raw)
+	if mod == "" {
+		return "", errors.New("could not detect Go module path via go list -m")
+	}
+	return mod, nil
+}
+
 func listProductionPackages(ctx context.Context) ([]string, error) {
-	raw, err := runCmdOutput(ctx, "go", "list", "./...")
+	raw, err := runGoOutput(ctx, "list", "./...")
 	if err != nil {
 		return nil, err
 	}
 	var pkgs []string
 	for line := range strings.SplitSeq(raw, "\n") {
 		pkg := strings.TrimSpace(line)
-		if pkg == "" || strings.HasSuffix(pkg, "/internal/covcheck") {
+		if pkg == "" || strings.HasSuffix(pkg, "/internal/covcheck") || strings.HasSuffix(pkg, "/cmd/covcheck") {
 			continue
 		}
 		pkgs = append(pkgs, pkg)
@@ -139,7 +157,7 @@ func parseCovdataTotal(raw string) (float64, error) {
 	return 0, errors.New("covdata func returned no total coverage line")
 }
 
-func checkFloors(prodPkgs []string, pkgs []packageCoverage, total float64, stdout, stderr io.Writer) error {
+func checkFloors(modulePath string, prodPkgs []string, pkgs []packageCoverage, total float64, cfg config, stdout, stderr io.Writer) error {
 	if len(pkgs) == 0 {
 		return errors.New("no package coverage entries to check")
 	}
@@ -150,7 +168,7 @@ func checkFloors(prodPkgs []string, pkgs []packageCoverage, total float64, stdou
 	var missing []string
 	for _, pkg := range prodPkgs {
 		if !seen[pkg] {
-			missing = append(missing, shortPkg(pkg))
+			missing = append(missing, shortPkg(modulePath, pkg))
 		}
 	}
 	slices.Sort(missing)
@@ -163,27 +181,31 @@ func checkFloors(prodPkgs []string, pkgs []packageCoverage, total float64, stdou
 		if pc.percent < lowest.percent {
 			lowest = pc
 		}
-		if pc.percent < minPackageCoverage {
+		if pc.percent < cfg.minPkg {
 			below = append(below, pc)
 		}
 	}
 	if _, err := fmt.Fprintf(stdout, "Coverage: %.1f%% total (floor: %.1f%%, min package: %.1f%%, lowest: %s %.1f%%)\n",
-		total, minTotalCoverage, minPackageCoverage, shortPkg(lowest.pkg), lowest.percent); err != nil {
+		total, cfg.minTotal, cfg.minPkg, shortPkg(modulePath, lowest.pkg), lowest.percent); err != nil {
 		return err
 	}
-	if len(missing) == 0 && total >= minTotalCoverage && len(below) == 0 {
+	if len(missing) == 0 && total >= cfg.minTotal && len(below) == 0 {
 		return nil
 	}
 	for _, pc := range below {
-		_, _ = fmt.Fprintf(stderr, "coverage below floor: %s is %.1f%% (< %.1f%%)\n", shortPkg(pc.pkg), pc.percent, minPackageCoverage)
+		_, _ = fmt.Fprintf(stderr, "coverage below floor: %s is %.1f%% (< %.1f%%)\n", shortPkg(modulePath, pc.pkg), pc.percent, cfg.minPkg)
 	}
-	if total < minTotalCoverage {
-		_, _ = fmt.Fprintf(stderr, "coverage below floor: total is %.1f%% (< %.1f%%)\n", total, minTotalCoverage)
+	if total < cfg.minTotal {
+		_, _ = fmt.Fprintf(stderr, "coverage below floor: total is %.1f%% (< %.1f%%)\n", total, cfg.minTotal)
 	}
 	return errors.New("coverage gate failed")
 }
 
-func run(ctx context.Context, stdout, stderr io.Writer) error {
+func run(ctx context.Context, cfg config, stdout, stderr io.Writer) error {
+	modulePath, err := detectModulePath(ctx)
+	if err != nil {
+		return err
+	}
 	prodPkgs, err := listProductionPackages(ctx)
 	if err != nil {
 		return err
@@ -234,11 +256,11 @@ func run(ctx context.Context, stdout, stderr io.Writer) error {
 
 	pkgArg := "-pkg=" + pkgCSV
 	inArg := "-i=" + strings.Join(allDirs, ",")
-	pctRaw, err := runCmdOutput(ctx, "go", "tool", "covdata", "percent", pkgArg, inArg)
+	pctRaw, err := runGoOutput(ctx, "tool", "covdata", "percent", pkgArg, inArg)
 	if err != nil {
 		return err
 	}
-	funcRaw, err := runCmdOutput(ctx, "go", "tool", "covdata", "func", pkgArg, inArg)
+	funcRaw, err := runGoOutput(ctx, "tool", "covdata", "func", pkgArg, inArg)
 	if err != nil {
 		return err
 	}
@@ -250,12 +272,17 @@ func run(ctx context.Context, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	return checkFloors(prodPkgs, pkgs, total, stdout, stderr)
+	return checkFloors(modulePath, prodPkgs, pkgs, total, cfg, stdout, stderr)
 }
 
 func main() {
+	var cfg config
+	flag.Float64Var(&cfg.minTotal, "min-total", defaultMinTotalCoverage, "Minimum total statement coverage percentage")
+	flag.Float64Var(&cfg.minPkg, "min-pkg", defaultMinPackageCoverage, "Minimum per-package statement coverage percentage")
+	flag.Parse()
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := run(ctx, os.Stdout, os.Stderr)
+	err := run(ctx, cfg, os.Stdout, os.Stderr)
 	stop()
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "covcheck: %v\n", err)

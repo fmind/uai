@@ -120,7 +120,7 @@ func TestCoreReservedRootCommands(t *testing.T) {
 	}, func(c *claims.C) {
 		c.Step("Verify reserved root list is sorted and defensive", func() {
 			got := uai.ReservedRootCommands()
-			want := []string{"api", "completion", "help", "mcp", "prompt", "schema", "skill", "version"}
+			want := []string{"api", "completion", "help", "manifest", "mcp", "prompt", "schema", "skill", "version"}
 			if !slices.Equal(got, want) {
 				c.Fatalf("ReservedRootCommands() = %v, want %v", got, want)
 			}
@@ -132,7 +132,7 @@ func TestCoreReservedRootCommands(t *testing.T) {
 		})
 
 		c.Step("Verify case-insensitive collision checks and non-reserved domain names", func() {
-			for _, name := range []string{"mcp", " MCP ", "Api", "Skill", "PROMPT", "schema", "completion", "help", "version"} {
+			for _, name := range []string{"mcp", " MCP ", "Api", "Manifest", "Skill", "PROMPT", "schema", "completion", "help", "version"} {
 				if !uai.IsReservedRootCommand(name) {
 					c.Fatalf("IsReservedRootCommand(%q) = false, want true", name)
 				}

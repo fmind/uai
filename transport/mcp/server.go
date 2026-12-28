@@ -35,6 +35,7 @@ type ServerOptions struct {
 	PublicURL      string
 	Logger         *slog.Logger
 	Redactor       *logx.Redactor
+	Secrets        uai.SecretLookup
 }
 
 // Server wraps the configured official SDK *mcp.Server alongside metadata for
@@ -46,6 +47,7 @@ type Server struct {
 	PublicURL      string
 	Logger         *slog.Logger
 	Redactor       *logx.Redactor
+	Secrets        uai.SecretLookup
 
 	knownTools   map[string]*uai.Operation
 	knownPrompts map[string]*prompt.Prompt
@@ -100,6 +102,7 @@ func NewServer(app *uai.App, opts ServerOptions) (*Server, error) {
 		PublicURL:      strings.TrimRight(strings.TrimSpace(opts.PublicURL), "/"),
 		Logger:         opts.Logger,
 		Redactor:       opts.Redactor,
+		Secrets:        opts.Secrets,
 		knownTools:     make(map[string]*uai.Operation),
 		knownPrompts:   make(map[string]*prompt.Prompt),
 	}
@@ -198,7 +201,8 @@ func (s *Server) makeToolHandler(op *uai.Operation) sdkmcp.ToolHandler {
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
-		res, _, err := op.Invoke(ctx, args, uai.InvokeOptions{Fields: fields})
+		callCtx := uai.WithLogger(uai.WithSecrets(ctx, s.Secrets), s.Logger)
+		res, _, err := op.Invoke(callCtx, args, uai.InvokeOptions{Fields: fields})
 		if err != nil {
 			if uerr, ok := errors.AsType[*uai.Error](err); ok && uerr.Code == uai.CodeUsage {
 				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: formatInvalidParams(uerr.Envelope(s.redact))}

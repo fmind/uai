@@ -61,6 +61,7 @@ var reservedRootCommands = []string{
 	"api",
 	"completion",
 	"help",
+	"manifest",
 	"mcp",
 	"prompt",
 	"schema",

@@ -8,13 +8,15 @@ import (
 	"testing"
 )
 
+const testModPath = "github.com/fmind/uai"
+
 func TestShortPkg(t *testing.T) {
 	t.Parallel()
 
-	if got := shortPkg(modulePath); got != "." {
+	if got := shortPkg(testModPath, testModPath); got != "." {
 		t.Fatalf("shortPkg(root) = %q, want %q", got, ".")
 	}
-	if got := shortPkg(modulePath + "/httpclient"); got != "httpclient" {
+	if got := shortPkg(testModPath, testModPath+"/httpclient"); got != "httpclient" {
 		t.Fatalf("shortPkg(subpkg) = %q, want %q", got, "httpclient")
 	}
 }
@@ -27,7 +29,7 @@ func TestParseCovdataPercent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parseCovdataPercent() error = %v", err)
 	}
-	if len(pkgs) != 2 || pkgs[0].pkg != modulePath || pkgs[0].percent != 92.5 || pkgs[1].percent != 80.0 {
+	if len(pkgs) != 2 || pkgs[0].pkg != testModPath || pkgs[0].percent != 92.5 || pkgs[1].percent != 80.0 {
 		t.Fatalf("unexpected packages: %+v", pkgs)
 	}
 	if _, err := parseCovdataPercent("bad line"); err == nil {
@@ -57,13 +59,14 @@ func TestParseCovdataTotal(t *testing.T) {
 func TestCheckFloors(t *testing.T) {
 	t.Parallel()
 
+	cfg := config{minTotal: defaultMinTotalCoverage, minPkg: defaultMinPackageCoverage}
 	var stdout, stderr bytes.Buffer
-	prod := []string{modulePath, modulePath + "/logx"}
+	prod := []string{testModPath, testModPath + "/logx"}
 	okPkgs := []packageCoverage{
-		{pkg: modulePath, percent: 90.0},
-		{pkg: modulePath + "/logx", percent: 75.0},
+		{pkg: testModPath, percent: 90.0},
+		{pkg: testModPath + "/logx", percent: 75.0},
 	}
-	if err := checkFloors(prod, okPkgs, 85.0, &stdout, &stderr); err != nil {
+	if err := checkFloors(testModPath, prod, okPkgs, 85.0, cfg, &stdout, &stderr); err != nil {
 		t.Fatalf("checkFloors(ok) error = %v (stderr=%s)", err, stderr.String())
 	}
 	if !strings.Contains(stdout.String(), "85.0% total") {
@@ -73,9 +76,9 @@ func TestCheckFloors(t *testing.T) {
 	stdout.Reset()
 	stderr.Reset()
 	lowPkgs := []packageCoverage{
-		{pkg: modulePath, percent: 60.0},
+		{pkg: testModPath, percent: 60.0},
 	}
-	if err := checkFloors(prod, lowPkgs, 60.0, &stdout, &stderr); err == nil {
+	if err := checkFloors(testModPath, prod, lowPkgs, 60.0, cfg, &stdout, &stderr); err == nil {
 		t.Fatal("expected coverage gate failure")
 	}
 	if !strings.Contains(stderr.String(), "coverage missing for package: logx") || !strings.Contains(stderr.String(), "coverage below floor") {

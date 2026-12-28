@@ -69,16 +69,16 @@ func main() {
 }
 ```
 
-## Deterministic Manifest Drift Check
+## Deterministic Manifest Generation & Drift Check
 
-Generate `plugin.json`, `mcp.json`, and `server.json` via `github.com/fmind/uai/manifest` and assert byte equality in CI (`go test`) so checked-in plugin/registry manifests never drift from `uai.App`:
+Every UAI binary ships built-in `manifest generate` and `manifest check` subcommands backed by `github.com/fmind/uai/manifest`:
 
-```go
-pluginJSON, err := manifest.GeneratePluginJSON(app)
-mcpJSON, err := manifest.GenerateMCPJSON(app, app.Name)
-serverJSON, err := manifest.GenerateServerJSON(app, "io.github.fmind/<service>-uai", "")
-// Assert byte equality against checked-in files via manifest.VerifyNoDrift(...)
+```bash
+go run ./cmd/<tool> manifest generate --dir .
+go run ./cmd/<tool> manifest check --dir .
 ```
+
+In Go tests, import `github.com/fmind/uai/uaitest` to verify pure SDK isolation, live MCP `2026-07-28`/`2025-11-25` matrices, `api-agent`, `api-native`, and manifest drift in a few lines, and add `tool github.com/fmind/uai/cmd/covcheck` to `go.mod` so `mise run coverage` runs `go tool covcheck` without copying coverage code.
 
 ## Distribution (`.goreleaser.yaml`)
 

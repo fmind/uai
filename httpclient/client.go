@@ -54,6 +54,8 @@ var (
 // Config configures a hardened outbound HTTP Client.
 type Config struct {
 	AllowedHosts            []string
+	AllowedHostSuffixes     []string
+	AllowPublicHTTPS        bool
 	AllowedPathPrefixes     []string
 	AllowLoopbackForTesting bool
 	AllowHTTPForTesting     bool
@@ -70,12 +72,14 @@ type Client struct {
 	cfg        Config
 	httpClient *http.Client
 	hosts      map[string]struct{}
+	suffixes   []string
 }
 
-// New constructs a hardened Client. AllowedHosts must contain at least one host.
+// New constructs a hardened Client. At least one of AllowedHosts,
+// AllowedHostSuffixes, or AllowPublicHTTPS must be configured.
 func New(cfg Config) (*Client, error) {
-	if len(cfg.AllowedHosts) == 0 {
-		return nil, uai.UsageError("httpclient requires at least one allowed host")
+	if len(cfg.AllowedHosts) == 0 && len(cfg.AllowedHostSuffixes) == 0 && !cfg.AllowPublicHTTPS {
+		return nil, uai.UsageError("httpclient requires AllowedHosts, AllowedHostSuffixes, or AllowPublicHTTPS")
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = DefaultTimeout
@@ -100,11 +104,18 @@ func New(cfg Config) (*Client, error) {
 			hosts[clean] = struct{}{}
 		}
 	}
-	if len(hosts) == 0 {
-		return nil, uai.UsageError("httpclient requires at least one non-empty allowed host")
+	suffixes := make([]string, 0, len(cfg.AllowedHostSuffixes))
+	for _, s := range cfg.AllowedHostSuffixes {
+		clean := strings.ToLower(strings.Trim(strings.TrimSpace(s), "."))
+		if clean != "" {
+			suffixes = append(suffixes, clean)
+		}
+	}
+	if len(hosts) == 0 && len(suffixes) == 0 && !cfg.AllowPublicHTTPS {
+		return nil, uai.UsageError("httpclient requires at least one non-empty allowed host, suffix, or AllowPublicHTTPS")
 	}
 
-	c := &Client{cfg: cfg, hosts: hosts}
+	c := &Client{cfg: cfg, hosts: hosts, suffixes: suffixes}
 	transport := &http.Transport{
 		Proxy:                 nil, // Explicitly nil so ambient HTTP_PROXY never bypasses SSRF checks.
 		DialContext:           c.pinnedDialContext,
@@ -189,7 +200,7 @@ func (c *Client) ValidateURL(rawURL string) (*url.URL, error) {
 		return nil, uai.UsageError("unsupported URL scheme")
 	}
 	host := strings.ToLower(u.Hostname())
-	if _, ok := c.hosts[host]; !ok {
+	if host == "" || !c.isHostAllowed(host) {
 		return nil, uai.UsageError("upstream host is not in allowlist")
 	}
 	if len(c.cfg.AllowedPathPrefixes) > 0 {
@@ -237,6 +248,9 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (Response, error) {
 	}
 	if _, err := c.ValidateURL(req.URL.String()); err != nil {
 		return Response{}, err
+	}
+	if c.cfg.AllowPublicHTTPS && hasSensitiveRequestHeader(req.Header) {
+		return Response{}, uai.UsageError("credential headers are forbidden when AllowPublicHTTPS is enabled")
 	}
 	req = req.Clone(ctx)
 	if req.Header.Get("User-Agent") == "" {
@@ -399,7 +413,7 @@ func (c *Client) pinnedDialContext(ctx context.Context, network, addr string) (n
 	if err != nil {
 		return nil, uai.UsageError("invalid target host:port")
 	}
-	if _, ok := c.hosts[strings.ToLower(host)]; !ok {
+	if !c.isHostAllowed(strings.ToLower(host)) {
 		return nil, uai.UsageError("dial host is not in allowlist")
 	}
 	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
@@ -514,4 +528,40 @@ func sleepContext(ctx context.Context, d time.Duration) error {
 	case <-t.C:
 		return nil
 	}
+}
+
+func (c *Client) isHostAllowed(host string) bool {
+	if c.cfg.AllowPublicHTTPS {
+		return true
+	}
+	if _, ok := c.hosts[host]; ok {
+		return true
+	}
+	for _, sfx := range c.suffixes {
+		if host == sfx || strings.HasSuffix(host, "."+sfx) {
+			return true
+		}
+	}
+	return false
+}
+
+var sensitiveReqHeaderTokens = []string{
+	"authorization",
+	"cookie",
+	"token",
+	"secret",
+	"key",
+	"credential",
+}
+
+func hasSensitiveRequestHeader(hdr http.Header) bool {
+	for name := range hdr {
+		lower := strings.ToLower(strings.TrimSpace(name))
+		for _, tok := range sensitiveReqHeaderTokens {
+			if strings.Contains(lower, tok) {
+				return true
+			}
+		}
+	}
+	return false
 }

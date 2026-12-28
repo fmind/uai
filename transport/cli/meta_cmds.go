@@ -2,14 +2,18 @@ package cli
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json/v2"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 
 	ufcli "github.com/urfave/cli/v3"
 
 	"github.com/fmind/uai"
+	"github.com/fmind/uai/manifest"
 	"github.com/fmind/uai/prompt"
 	"github.com/fmind/uai/runner"
 	"github.com/fmind/uai/skill"
@@ -295,4 +299,160 @@ func parsePromptArgs(rt *runner.Runtime, c *ufcli.Command) (map[string]string, e
 		args[strings.TrimSpace(k)] = v
 	}
 	return args, nil
+}
+
+func buildManifestCommand(rt *runner.Runtime) *ufcli.Command {
+	commonFlags := []ufcli.Flag{
+		&ufcli.StringFlag{Name: "dir", Value: ".", Usage: "Target directory containing plugin.json, mcp.json, and server.json"},
+		&ufcli.StringFlag{Name: "binary", Usage: "Binary name invoked by mcp.json (defaults to app name)"},
+		&ufcli.StringFlag{Name: "server-name", Usage: "MCP Registry reverse-DNS server name (e.g. io.github.owner/repo)"},
+		&ufcli.StringFlag{Name: "public-mcp-url", Usage: "Optional public Streamable HTTP MCP remote URL for server.json"},
+	}
+	return &ufcli.Command{
+		Name:  "manifest",
+		Usage: "Generate or verify Agent Plugins 1.0 (plugin.json, mcp.json) and MCP Registry (server.json) manifests",
+		Commands: []*ufcli.Command{
+			{
+				Name:  "generate",
+				Usage: "Deterministically write plugin.json, mcp.json, and server.json via os.Root",
+				Flags: commonFlags,
+				Action: func(_ context.Context, c *ufcli.Command) error {
+					files, err := renderManifestFiles(rt.App, c)
+					if err != nil {
+						return err
+					}
+					dir := c.String("dir")
+					if err := writeManifestFiles(dir, files); err != nil {
+						return err
+					}
+					return writeOutput(rt, c, map[string]any{
+						"ok":    true,
+						"dir":   dir,
+						"files": []string{"plugin.json", "mcp.json", "server.json"},
+					})
+				},
+			},
+			{
+				Name:  "check",
+				Usage: "Verify plugin.json, mcp.json, and server.json security rules and zero drift",
+				Flags: commonFlags,
+				Action: func(_ context.Context, c *ufcli.Command) error {
+					files, err := renderManifestFiles(rt.App, c)
+					if err != nil {
+						return err
+					}
+					dir := c.String("dir")
+					if err := verifyManifestFiles(dir, files); err != nil {
+						return err
+					}
+					return writeOutput(rt, c, map[string]any{
+						"ok":    true,
+						"dir":   dir,
+						"files": []string{"plugin.json", "mcp.json", "server.json"},
+					})
+				},
+			},
+		},
+	}
+}
+
+type manifestFile struct {
+	name string
+	data []byte
+}
+
+func renderManifestFiles(app *uai.App, c *ufcli.Command) ([]manifestFile, error) {
+	bin := strings.TrimSpace(c.String("binary"))
+	if bin == "" {
+		bin = app.Name
+	}
+	srvName := strings.TrimSpace(c.String("server-name"))
+	if srvName == "" {
+		srvName = defaultRegistryServerName(app)
+	}
+	pJSON, err := manifest.GeneratePluginJSON(app)
+	if err != nil {
+		return nil, err
+	}
+	mJSON, err := manifest.GenerateMCPJSON(app, bin)
+	if err != nil {
+		return nil, err
+	}
+	sJSON, err := manifest.GenerateServerJSON(app, srvName, c.String("public-mcp-url"))
+	if err != nil {
+		return nil, err
+	}
+	if err := manifest.VerifyPluginJSON(pJSON); err != nil {
+		return nil, err
+	}
+	if err := manifest.VerifyMCPJSON(mJSON); err != nil {
+		return nil, err
+	}
+	return []manifestFile{
+		{name: "plugin.json", data: pJSON},
+		{name: "mcp.json", data: mJSON},
+		{name: "server.json", data: sJSON},
+	}, nil
+}
+
+func defaultRegistryServerName(app *uai.App) string {
+	repo := strings.TrimRight(strings.TrimSpace(app.Repository), "/")
+	if after, ok := strings.CutPrefix(repo, "https://github.com/"); ok {
+		if owner, name, found := strings.Cut(after, "/"); found && owner != "" && name != "" {
+			return "io.github." + strings.ToLower(owner) + "/" + name
+		}
+	}
+	return "io.github.local/" + app.Name
+}
+
+func writeManifestFiles(dir string, files []manifestFile) error {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return uai.IOError("prepare manifest directory", err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return uai.IOError("open manifest directory root", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	for _, f := range files {
+		if info, statErr := root.Lstat(f.name); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return uai.UsageError("manifest target must not be a symlink: " + f.name)
+		}
+		tmp := ".uai-manifest-" + rand.Text()
+		fh, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err != nil {
+			return uai.IOError("create temporary manifest file", err)
+		}
+		_, wErr := fh.Write(f.data)
+		cErr := fh.Close()
+		if wErr != nil || cErr != nil {
+			_ = root.Remove(tmp)
+			return uai.IOError("write manifest file "+f.name, wErr)
+		}
+		if err := root.Rename(tmp, f.name); err != nil {
+			_ = root.Remove(tmp)
+			return uai.IOError("commit manifest file "+f.name, err)
+		}
+	}
+	return nil
+}
+
+func verifyManifestFiles(dir string, files []manifestFile) error {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return uai.IOError("open manifest directory root", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	for _, f := range files {
+		committed, err := root.ReadFile(filepath.Base(f.name))
+		if err != nil {
+			return uai.NotFoundError("missing manifest file " + f.name)
+		}
+		if err := manifest.VerifyNoDrift(f.data, committed, f.name); err != nil {
+			return err
+		}
+	}
+	return nil
 }

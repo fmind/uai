@@ -155,6 +155,7 @@
                 "api",
                 "completion",
                 "help",
+                "manifest",
                 "mcp",
                 "prompt",
                 "schema",

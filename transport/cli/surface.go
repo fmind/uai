@@ -7,6 +7,7 @@ import (
 	"encoding/json/v2"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -57,7 +58,7 @@ func (*Surface) Commands(rt *runner.Runtime) ([]*ufcli.Command, error) {
 	for _, g := range rootGroups {
 		cmds = append(cmds, g)
 	}
-	cmds = append(cmds, buildSchemaCommand(rt))
+	cmds = append(cmds, buildSchemaCommand(rt), buildManifestCommand(rt))
 	if rt.App.SkillFS != nil {
 		cmds = append(cmds, buildSkillCommand(rt))
 	}
@@ -112,7 +113,7 @@ func buildOpCommand(rt *runner.Runtime, op *uai.Operation) *ufcli.Command {
 	return &ufcli.Command{
 		Name:        op.CLIPath[len(op.CLIPath)-1],
 		Usage:       op.Summary,
-		Description: op.Description,
+		Description: formatOpDescription(op),
 		Flags:       flags,
 		Action: func(ctx context.Context, c *ufcli.Command) error {
 			return runOpAction(ctx, rt, op, c)
@@ -283,6 +284,12 @@ func synthesizeSchemaFlags(s *jsonschema.Schema) []ufcli.Flag {
 			flags = append(flags, &ufcli.BoolFlag{Name: flagName, Usage: usage})
 		case "array":
 			flags = append(flags, &ufcli.StringSliceFlag{Name: flagName, Usage: usage})
+		case "object":
+			if isStringMapSchema(prop) {
+				flags = append(flags, &ufcli.StringSliceFlag{Name: flagName, Usage: usage + " (repeatable key=value or JSON object)"})
+			} else {
+				flags = append(flags, &ufcli.StringFlag{Name: flagName, Usage: usage})
+			}
 		default:
 			flags = append(flags, &ufcli.StringFlag{Name: flagName, Usage: usage})
 		}
@@ -384,15 +391,79 @@ func overlayFlagValue(dst map[string]any, propName string, prop *jsonschema.Sche
 		}
 		dst[propName] = elems
 	case "object":
-		var obj map[string]any
-		if err := json.Unmarshal([]byte(c.String(flagName)), &obj); err != nil {
-			return uai.UsageError(fmt.Sprintf("flag --%s must be a JSON object", flagName))
+		if isStringMapSchema(prop) {
+			parsed, err := parseKeyValueOrJSONMap(c.StringSlice(flagName), flagName)
+			if err != nil {
+				return err
+			}
+			dst[propName] = parsed
+		} else {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(c.String(flagName)), &obj); err != nil {
+				return uai.UsageError(fmt.Sprintf("flag --%s must be a JSON object", flagName))
+			}
+			dst[propName] = obj
 		}
-		dst[propName] = obj
 	default:
 		dst[propName] = c.String(flagName)
 	}
 	return nil
+}
+
+func formatOpDescription(op *uai.Operation) string {
+	if len(op.Examples) == 0 {
+		return op.Description
+	}
+	var b strings.Builder
+	if op.Description != "" {
+		b.WriteString(op.Description)
+		b.WriteString("\n\n")
+	}
+	b.WriteString("Examples:")
+	for _, ex := range op.Examples {
+		b.WriteString("\n  ")
+		if ex.Name != "" {
+			b.WriteString(ex.Name)
+			b.WriteString(": ")
+		}
+		if raw, err := json.Marshal(ex.Input, json.Deterministic(true)); err == nil {
+			b.WriteString("--input '")
+			b.Write(raw)
+			b.WriteByte('\'')
+		}
+	}
+	return b.String()
+}
+
+func isStringMapSchema(prop *jsonschema.Schema) bool {
+	if prop == nil || prop.AdditionalProperties == nil {
+		return false
+	}
+	return effectiveType(prop.AdditionalProperties) == "string" && len(prop.Properties) == 0
+}
+
+func parseKeyValueOrJSONMap(values []string, flagName string) (map[string]any, error) {
+	out := make(map[string]any, len(values))
+	for _, raw := range values {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "{") {
+			var obj map[string]any
+			if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+				return nil, uai.UsageError(fmt.Sprintf("flag --%s must be key=value or a valid JSON object", flagName))
+			}
+			maps.Copy(out, obj)
+			continue
+		}
+		k, v, ok := strings.Cut(trimmed, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			return nil, uai.UsageError(fmt.Sprintf("flag --%s expects key=value or JSON object", flagName))
+		}
+		out[strings.TrimSpace(k)] = v
+	}
+	return out, nil
 }
 
 func coerceArrayFlagValues(raw []string, itemSchema *jsonschema.Schema) ([]any, error) {

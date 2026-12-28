@@ -82,7 +82,7 @@ run = "rm -rf bin dist tmp coverage.out"
 [tasks.coverage]
 description = "Run unit and black-box coverage and enforce package and total floors"
 env.TZ = "UTC"
-run = "go run ./internal/covcheck"
+run = "go run ./cmd/covcheck"
 
 [tasks.format]
 description = "Format Go sources, docs, and config files"

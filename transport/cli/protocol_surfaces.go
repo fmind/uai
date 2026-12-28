@@ -55,6 +55,7 @@ func (s *mcpSurface) Commands(rt *runner.Runtime) ([]*ufcli.Command, error) {
 							AllowMutations: c.Bool("allow-mutations"),
 							Logger:         rt.Logger,
 							Redactor:       rt.Redactor,
+							Secrets:        rt.Secrets,
 						})
 						if err != nil {
 							return err
@@ -91,6 +92,7 @@ func (s *mcpSurface) buildMCPHTTPMux(rt *runner.Runtime, c *ufcli.Command) (http
 		PublicURL:      c.String("public-url"),
 		Logger:         rt.Logger,
 		Redactor:       rt.Redactor,
+		Secrets:        rt.Secrets,
 	})
 	if err != nil {
 		return nil, err
@@ -173,6 +175,7 @@ func (s *httpAPISurface) Commands(rt *runner.Runtime) ([]*ufcli.Command, error) 
 							AuthVerifier:   s.authVerifier,
 							Logger:         rt.Logger,
 							Redactor:       rt.Redactor,
+							Secrets:        rt.Secrets,
 						}
 						if c.Bool("mount-mcp") {
 							mounts, err := buildMCPMounts(rt, c, s.authVerifier)
@@ -199,6 +202,7 @@ func buildMCPMounts(rt *runner.Runtime, c *ufcli.Command, verifier httpapi.AuthV
 		PublicURL:      c.String("public-url"),
 		Logger:         rt.Logger,
 		Redactor:       rt.Redactor,
+		Secrets:        rt.Secrets,
 	})
 	if err != nil {
 		return nil, err

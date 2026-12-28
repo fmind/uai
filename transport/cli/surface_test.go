@@ -3,6 +3,8 @@ package cli_test
 import (
 	"bytes"
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -122,5 +124,92 @@ func TestJSONLIntegerPagePagination(t *testing.T) {
 	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
 	if len(lines) != 2 {
 		t.Fatalf("expected 2 JSONL items across 2 integer pages, got %d:\n%s", len(lines), out.String())
+	}
+}
+
+func TestManifestCommandsKVFiltersExamplesAndContextSecrets(t *testing.T) {
+	t.Parallel()
+
+	type queryIn struct {
+		Filters map[string]string `json:"filters,omitempty" jsonschema:"Column filters"`
+	}
+	type queryOut struct {
+		SecretSaw string            `json:"secret_saw"`
+		HasLogger bool              `json:"has_logger"`
+		Filters   map[string]string `json:"filters"`
+	}
+	app := uai.NewApp("ergo-demo", "0.1.0", "Ergonomics demo")
+	app.Repository = "https://github.com/fmind/ergo-demo"
+	if err := uai.Handle(app, uai.OpSpec[queryIn, queryOut]{
+		ID:          "rows.query",
+		Summary:     "Query filtered rows",
+		Description: "Filter structured rows.",
+		CLIPath:     []string{"rows", "query"},
+		Annotations: uai.ReadOnlyAnnotations(),
+		Examples:    []uai.Example{{Name: "by-commune", Input: map[string]any{"filters": map[string]string{"commune": "Yutz"}}}},
+	}, func(ctx context.Context, in queryIn) (queryOut, error) {
+		sec := ""
+		if lookup := uai.SecretsFromContext(ctx); lookup != nil {
+			sec, _, _ = lookup.Get(ctx, "API_KEY")
+		}
+		return queryOut{
+			SecretSaw: sec,
+			HasLogger: uai.LoggerFromContext(ctx) != nil,
+			Filters:   in.Filters,
+		}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfgDir := t.TempDir()
+	// Repeatable key=value --filters and --secret-stdin propagation through context.
+	var out, errBuf bytes.Buffer
+	code := runner.Execute(t.Context(), app, []string{
+		"ergo-demo", "--secret-stdin", "API_KEY", "rows", "query",
+		"--filters", "commune=Yutz", "--filters", "dept=57",
+	}, runner.IO{
+		Stdin:     strings.NewReader("stdin-token-value\n"),
+		Stdout:    &out,
+		Stderr:    &errBuf,
+		ConfigDir: cfgDir,
+	}, cli.NewSurface())
+	if code != uai.ExitOK || !strings.Contains(out.String(), `"commune":"Yutz"`) || !strings.Contains(out.String(), `"dept":"57"`) || !strings.Contains(out.String(), `"secret_saw":"stdin-token-value"`) || !strings.Contains(out.String(), `"has_logger":true`) {
+		t.Fatalf("k=v filters + context secrets failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	// JSON object form on --filters still works too.
+	out.Reset()
+	errBuf.Reset()
+	code = runner.Execute(t.Context(), app, []string{"ergo-demo", "rows", "query", "--filters", `{"commune":"Metz"}`}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+	if code != uai.ExitOK || !strings.Contains(out.String(), `"commune":"Metz"`) {
+		t.Fatalf("JSON object --filters failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	// --help renders OpSpec.Examples.
+	out.Reset()
+	code = runner.Execute(t.Context(), app, []string{"ergo-demo", "rows", "query", "--help"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+	if code != uai.ExitOK || !strings.Contains(out.String(), "Examples:") || !strings.Contains(out.String(), "by-commune") {
+		t.Fatalf("expected Examples in --help, code=%d out=%s", code, out.String())
+	}
+
+	// manifest generate + manifest check + drift detection.
+	manDir := t.TempDir()
+	out.Reset()
+	errBuf.Reset()
+	code = runner.Execute(t.Context(), app, []string{"ergo-demo", "manifest", "generate", "--dir", manDir}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+	if code != uai.ExitOK || !strings.Contains(out.String(), `"ok":true`) {
+		t.Fatalf("manifest generate failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	out.Reset()
+	code = runner.Execute(t.Context(), app, []string{"ergo-demo", "manifest", "check", "--dir", manDir}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+	if code != uai.ExitOK || !strings.Contains(out.String(), `"ok":true`) {
+		t.Fatalf("manifest check failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	if err := os.WriteFile(filepath.Join(manDir, "plugin.json"), []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code = runner.Execute(t.Context(), app, []string{"ergo-demo", "manifest", "check", "--dir", manDir}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+	if code == uai.ExitOK {
+		t.Fatal("expected manifest check to fail on drifted plugin.json")
 	}
 }
