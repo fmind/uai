@@ -85,3 +85,42 @@ func TestMetaSubcommandsAndSchemaCatalog(t *testing.T) {
 		t.Fatalf("expected usage_error JSON envelope on stderr, got %s", errBuf.String())
 	}
 }
+
+func TestJSONLIntegerPagePagination(t *testing.T) {
+	t.Parallel()
+
+	type pageIn struct {
+		Page int `json:"page,omitzero"`
+	}
+	type row struct {
+		ID string `json:"id"`
+	}
+	app := uai.NewApp("paged-demo", "0.1.0", "Integer page pagination test")
+	if err := uai.Handle(app, uai.OpSpec[pageIn, uai.Page[row]]{
+		ID:          "rows.list",
+		Summary:     "List rows by integer page",
+		CLIPath:     []string{"rows", "list"},
+		Annotations: uai.ReadOnlyAnnotations(),
+	}, func(_ context.Context, in pageIn) (uai.Page[row], error) {
+		if in.Page <= 1 {
+			return uai.Page[row]{Items: []row{{ID: "r1"}}, Limit: 1, Truncated: true, NextCursor: "2"}, nil
+		}
+		return uai.Page[row]{Items: []row{{ID: "r2"}}, Limit: 1}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := runner.Execute(t.Context(), app, []string{"paged-demo", "--jsonl", "rows", "list", "--all-pages", "--max-pages", "3"}, runner.IO{
+		Stdout:    &out,
+		Stderr:    &errBuf,
+		ConfigDir: t.TempDir(),
+	}, cli.NewSurface())
+	if code != uai.ExitOK {
+		t.Fatalf("integer page --jsonl failed: code=%d err=%s", code, errBuf.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 JSONL items across 2 integer pages, got %d:\n%s", len(lines), out.String())
+	}
+}

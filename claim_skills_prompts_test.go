@@ -6,6 +6,7 @@ import (
 	"encoding/json/v2"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -82,7 +83,7 @@ func TestSkillEmbedValidateAndExport(t *testing.T) {
 				c.Fatalf("Export() = %v, %v", written, err)
 			}
 			info, err := os.Stat(filepath.Join(dest, "data-gouv-fr", "SKILL.md"))
-			if err != nil || info.Mode().Perm() != 0o644 {
+			if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o644) {
 				c.Fatalf("unexpected exported file mode: %v (err=%v)", info, err)
 			}
 			if _, err := b.Export(dest, false); err == nil {

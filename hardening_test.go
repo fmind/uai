@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -73,7 +74,7 @@ func TestAdversarialCoreHardening(t *testing.T) {
 		t.Fatalf("WriteFileConfined initial write failed: %+v err=%v", rec, err)
 	}
 	info, err := os.Stat(filepath.Join(dir, "sub/data.bin"))
-	if err != nil || info.Mode().Perm() != 0o600 {
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o600) {
 		t.Fatalf("expected 0600 permissions, got %o err=%v", info.Mode().Perm(), err)
 	}
 	// Atomic overwrite failing due to maxBytes overflow MUST preserve previous contents.

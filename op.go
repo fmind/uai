@@ -141,6 +141,7 @@ type OpSpec[In, Out any] struct {
 	DryRun            DryRunHandler[In]
 	SupportsFields    bool
 	KeepRequired      []string
+	CursorParam       string
 	MaxResponseBytes  int
 	InputCustomizers  []SchemaCustomizer
 	OutputCustomizers []SchemaCustomizer
@@ -172,6 +173,7 @@ type Operation struct {
 	HasDryRun        bool
 	SupportsFields   bool
 	KeepRequired     []string
+	CursorParam      string
 	AllowedFields    map[string]struct{}
 	MaxResponseBytes int
 	Examples         []Example

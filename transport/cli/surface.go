@@ -176,10 +176,46 @@ func runJSONLAction(ctx context.Context, rt *runner.Runtime, op *uai.Operation, 
 			return uai.UpstreamError("upstream pagination repeated cursor", nil)
 		}
 		seenCursors[nextCursor] = struct{}{}
-		rawInput["cursor"] = nextCursor
+		if err := setNextCursorParam(rawInput, op, nextCursor); err != nil {
+			return err
+		}
 	}
 	_, _ = fmt.Fprintf(rt.Stderr, "%s: notice: stopped after --max-pages=%d\n", rt.App.Name, maxPages)
 	return nil
+}
+
+func setNextCursorParam(rawInput map[string]any, op *uai.Operation, nextCursor string) error {
+	field := resolveCursorField(op)
+	var prop *jsonschema.Schema
+	if op.InputSchema != nil {
+		prop = op.InputSchema.Properties[field]
+	}
+	if effectiveType(prop) == "integer" {
+		v, err := strconv.Atoi(nextCursor)
+		if err != nil {
+			return uai.UpstreamError("upstream pagination returned non-integer page cursor", err)
+		}
+		rawInput[field] = v
+		return nil
+	}
+	rawInput[field] = nextCursor
+	return nil
+}
+
+func resolveCursorField(op *uai.Operation) string {
+	if op.CursorParam != "" {
+		return op.CursorParam
+	}
+	if op.InputSchema == nil {
+		return "cursor"
+	}
+	if _, hasCursor := op.InputSchema.Properties["cursor"]; hasCursor {
+		return "cursor"
+	}
+	if _, hasPage := op.InputSchema.Properties["page"]; hasPage {
+		return "page"
+	}
+	return "cursor"
 }
 
 func writePageJSONL(rt *runner.Runtime, res any, pageNum int) (nextCursor string, done bool, err error) {

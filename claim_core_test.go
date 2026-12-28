@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -502,8 +503,10 @@ func TestCoreSecretsLogxAndHTTPClient(t *testing.T) {
 			if err != nil || !ok || val != "super-secret-value-123" {
 				c.Fatalf("expected GOOD_KEY, got val=%q ok=%v err=%v", val, ok, err)
 			}
-			if _, _, err := res.Get(t.Context(), "WIDE_KEY"); err == nil {
-				c.Fatal("expected 0644 secret file to be rejected")
+			if runtime.GOOS != "windows" {
+				if _, _, err := res.Get(t.Context(), "WIDE_KEY"); err == nil {
+					c.Fatal("expected 0644 secret file to be rejected")
+				}
 			}
 			if _, _, err := res.Get(t.Context(), "LINK_KEY"); err == nil {
 				c.Fatal("expected symlink secret file to be rejected")

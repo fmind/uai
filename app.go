@@ -124,6 +124,7 @@ func Handle[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out
 		HasDryRun:        spec.DryRun != nil,
 		SupportsFields:   spec.SupportsFields,
 		KeepRequired:     slices.Clone(spec.KeepRequired),
+		CursorParam:      strings.TrimSpace(spec.CursorParam),
 		AllowedFields:    AllowedFieldSet(outSchema),
 		MaxResponseBytes: maxBytes,
 		Examples:         slices.Clone(spec.Examples),
