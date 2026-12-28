@@ -1,0 +1,356 @@
+package uai
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json/v2"
+	"fmt"
+	"io"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+)
+
+// DefaultMaxResponseBytes bounds serialized agent responses to 64 KiB by default.
+const DefaultMaxResponseBytes = 64 << 10
+
+// MaxFieldsPerRequest caps the number of fields a caller may request in --fields.
+const MaxFieldsPerRequest = 64
+
+// Page is the canonical top-level list envelope shared across SDK, CLI, MCP, and HTTP.
+type Page[T any] struct {
+	Items      []T      `json:"items" uai:"nonnull"`
+	Limit      int      `json:"limit"`
+	Truncated  bool     `json:"truncated"`
+	Total      *int     `json:"total,omitzero"`
+	NextCursor string   `json:"next_cursor,omitzero"`
+	Warnings   []string `json:"warnings,omitempty"`
+}
+
+// EnforceByteBudget trims a Page[T] cleanly at item boundaries until compact
+// deterministic JSON serialization fits within maxBytes. When truncated, it
+// sets Truncated=true and appends an actionable warning.
+func EnforceByteBudget[T any](page Page[T], maxBytes int) (Page[T], error) {
+	if page.Items == nil {
+		page.Items = []T{}
+	}
+	if maxBytes <= 0 {
+		return page, nil
+	}
+	raw, err := json.Marshal(page, json.Deterministic(true))
+	if err != nil {
+		return Page[T]{}, RuntimeError("marshal paged response", err)
+	}
+	if len(raw) <= maxBytes {
+		return page, nil
+	}
+
+	out := page
+	out.Truncated = true
+	const warnMsg = "response truncated to byte budget; pass --fields or lower --limit"
+	if !slices.Contains(out.Warnings, warnMsg) {
+		out.Warnings = append(slices.Clone(out.Warnings), warnMsg)
+	}
+
+	// Binary search the largest prefix of Items that fits within maxBytes.
+	lo, hi := 0, len(page.Items)
+	best := -1
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		cand := out
+		cand.Items = page.Items[:mid]
+		b, mErr := json.Marshal(cand, json.Deterministic(true))
+		if mErr != nil {
+			return Page[T]{}, RuntimeError("marshal truncated page", mErr)
+		}
+		if len(b) <= maxBytes {
+			best = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best < 0 {
+		return Page[T]{}, UsageError("response envelope exceeds max_bytes ceiling; raise max_bytes")
+	}
+	out.Items = slices.Clone(page.Items[:best])
+	return out, nil
+}
+
+// EnforceMapPageByteBudget trims a generic map-encoded Page (with an "items"
+// slice) at item boundaries so serialized JSON stays within maxBytes.
+func EnforceMapPageByteBudget(val any, maxBytes int) (any, error) {
+	if maxBytes <= 0 {
+		return val, nil
+	}
+	raw, err := json.Marshal(val, json.Deterministic(true))
+	if err != nil {
+		return nil, RuntimeError("marshal response", err)
+	}
+	if len(raw) <= maxBytes {
+		return val, nil
+	}
+	obj, ok := val.(map[string]any)
+	if !ok {
+		return nil, UsageError("response exceeds max_bytes ceiling; pass --fields or raise --max-bytes")
+	}
+	items, ok := obj["items"].([]any)
+	if !ok {
+		return nil, UsageError("response exceeds max_bytes ceiling; pass --fields or raise --max-bytes")
+	}
+
+	const warnMsg = "response truncated to byte budget; pass --fields or lower --limit"
+	base := make(map[string]any, len(obj)+2)
+	maps.Copy(base, obj)
+	base["truncated"] = true
+	warnings := toStringSlice(base["warnings"])
+	if !slices.Contains(warnings, warnMsg) {
+		warnings = append(warnings, warnMsg)
+	}
+	base["warnings"] = warnings
+
+	lo, hi := 0, len(items)
+	best := -1
+	for lo <= hi {
+		mid := lo + (hi-lo)/2
+		base["items"] = items[:mid]
+		b, mErr := json.Marshal(base, json.Deterministic(true))
+		if mErr != nil {
+			return nil, RuntimeError("marshal truncated response", mErr)
+		}
+		if len(b) <= maxBytes {
+			best = mid
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best < 0 {
+		return nil, UsageError("response envelope exceeds max_bytes ceiling; raise max_bytes")
+	}
+	base["items"] = slices.Clone(items[:best])
+	return base, nil
+}
+
+// ProjectFields projects allowlisted fields from a decoded JSON object or
+// Page's items elements (preserving all top-level Page envelope keys).
+func ProjectFields(val any, fields []string, allowed map[string]struct{}, alwaysKeep []string) (any, error) {
+	if len(fields) == 0 {
+		return val, nil
+	}
+	if len(fields) > MaxFieldsPerRequest {
+		return nil, UsageError(fmt.Sprintf("too many fields requested (max %d)", MaxFieldsPerRequest))
+	}
+	selected := make(map[string]struct{}, len(fields)+len(alwaysKeep))
+	for _, k := range alwaysKeep {
+		selected[k] = struct{}{}
+	}
+	for _, raw := range fields {
+		f := strings.TrimSpace(raw)
+		if f == "" {
+			continue
+		}
+		if strings.Contains(f, ".") {
+			return nil, UsageError("nested field paths are not supported", FieldError{Pointer: "/fields", Message: "top-level field names only"})
+		}
+		if len(allowed) > 0 {
+			if _, ok := allowed[f]; !ok {
+				return nil, UsageError("unknown field requested", FieldError{Pointer: "/fields", Message: "field is not in operation output schema"})
+			}
+		}
+		selected[f] = struct{}{}
+	}
+	if len(selected) == 0 {
+		return val, nil
+	}
+	obj, ok := val.(map[string]any)
+	if !ok {
+		return val, nil
+	}
+	if items, isPage := obj["items"].([]any); isPage {
+		out := make(map[string]any, len(obj))
+		maps.Copy(out, obj)
+		proj := make([]any, len(items))
+		for i, elem := range items {
+			if m, ok := elem.(map[string]any); ok {
+				proj[i] = pickKeys(m, selected)
+			} else {
+				proj[i] = elem
+			}
+		}
+		out["items"] = proj
+		return out, nil
+	}
+	return pickKeys(obj, selected), nil
+}
+
+func pickKeys(src map[string]any, keep map[string]struct{}) map[string]any {
+	out := make(map[string]any, len(keep))
+	for k, v := range src {
+		if _, ok := keep[k]; ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func toStringSlice(v any) []string {
+	switch x := v.(type) {
+	case []string:
+		return slices.Clone(x)
+	case []any:
+		out := make([]string, 0, len(x))
+		for _, elem := range x {
+			if s, ok := elem.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+// DownloadReceipt is the compact JSON receipt emitted on stdout after writing
+// a binary download safely via os.Root.
+type DownloadReceipt struct {
+	Path        string `json:"path"`
+	Bytes       int64  `json:"bytes"`
+	SHA256      string `json:"sha256"`
+	ContentType string `json:"content_type,omitzero"`
+}
+
+// WriteFileConfined writes r into relPath confined inside baseDir via os.Root,
+// refusing traversal, intra-root symlinks, existing files (unless overwrite is
+// true), and payloads exceeding maxBytes. Files are created with 0600 mode, and
+// overwrites use atomic temp-file rename so prior files survive failed writes.
+func WriteFileConfined(baseDir, relPath, contentType string, r io.Reader, maxBytes int64, overwrite bool) (DownloadReceipt, error) {
+	if relPath == "" || filepath.IsAbs(relPath) {
+		return DownloadReceipt{}, UsageError("download path must be relative to the target directory")
+	}
+	if maxBytes <= 0 {
+		return DownloadReceipt{}, UsageError("maxBytes must be positive")
+	}
+	root, err := os.OpenRoot(baseDir)
+	if err != nil {
+		return DownloadReceipt{}, IOError("open destination root", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	if err := rejectIntraRootSymlinks(root, relPath); err != nil {
+		return DownloadReceipt{}, err
+	}
+	if parent := filepath.Dir(relPath); parent != "." && parent != "" {
+		if err := root.MkdirAll(parent, 0o700); err != nil {
+			return DownloadReceipt{}, IOError("create destination subdirectories", err)
+		}
+		if err := rejectIntraRootSymlinks(root, parent); err != nil {
+			return DownloadReceipt{}, err
+		}
+	}
+
+	if !overwrite {
+		return writeExclusiveFile(root, relPath, contentType, r, maxBytes)
+	}
+	return writeAtomicOverwriteFile(root, relPath, contentType, r, maxBytes)
+}
+
+func rejectIntraRootSymlinks(root *os.Root, relPath string) error {
+	clean := filepath.Clean(relPath)
+	parts := strings.Split(filepath.ToSlash(clean), "/")
+	cur := ""
+	for _, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if cur == "" {
+			cur = seg
+		} else {
+			cur = cur + "/" + seg
+		}
+		info, err := root.Lstat(cur)
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return IOError("inspect destination path", err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return UsageError("destination path traverses or targets a symlink")
+		}
+	}
+	return nil
+}
+
+func writeExclusiveFile(root *os.Root, relPath, contentType string, r io.Reader, maxBytes int64) (DownloadReceipt, error) {
+	f, err := root.OpenFile(relPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			return DownloadReceipt{}, ConflictError("destination file already exists; pass --force to overwrite")
+		}
+		return DownloadReceipt{}, IOError("create destination file", err)
+	}
+	written, sum, err := copyBoundedWithHash(f, r, maxBytes)
+	if err != nil {
+		_ = root.Remove(relPath)
+		return DownloadReceipt{}, err
+	}
+	return DownloadReceipt{
+		Path:        relPath,
+		Bytes:       written,
+		SHA256:      sum,
+		ContentType: contentType,
+	}, nil
+}
+
+func writeAtomicOverwriteFile(root *os.Root, relPath, contentType string, r io.Reader, maxBytes int64) (DownloadReceipt, error) {
+	parent := filepath.Dir(relPath)
+	tmpName := ".uai-tmp-" + rand.Text()
+	tmpRel := tmpName
+	if parent != "." && parent != "" {
+		tmpRel = filepath.Join(parent, tmpName)
+	}
+	f, err := root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return DownloadReceipt{}, IOError("create temporary destination file", err)
+	}
+	written, sum, err := copyBoundedWithHash(f, r, maxBytes)
+	if err != nil {
+		_ = root.Remove(tmpRel)
+		return DownloadReceipt{}, err
+	}
+	if err := rejectIntraRootSymlinks(root, relPath); err != nil {
+		_ = root.Remove(tmpRel)
+		return DownloadReceipt{}, err
+	}
+	if err := root.Rename(tmpRel, relPath); err != nil {
+		_ = root.Remove(tmpRel)
+		return DownloadReceipt{}, IOError("commit destination file", err)
+	}
+	return DownloadReceipt{
+		Path:        relPath,
+		Bytes:       written,
+		SHA256:      sum,
+		ContentType: contentType,
+	}, nil
+}
+
+func copyBoundedWithHash(f *os.File, r io.Reader, maxBytes int64) (int64, string, error) {
+	hasher := sha256.New()
+	limited := &io.LimitedReader{R: r, N: maxBytes + 1}
+	written, copyErr := io.Copy(io.MultiWriter(f, hasher), limited)
+	closeErr := f.Close()
+	if copyErr != nil {
+		return 0, "", IOError("write downloaded content", copyErr)
+	}
+	if limited.N == 0 {
+		return 0, "", UpstreamError("downloaded payload exceeded maximum byte limit", nil)
+	}
+	if closeErr != nil {
+		return 0, "", IOError("close destination file", closeErr)
+	}
+	return written, "sha256:" + hex.EncodeToString(hasher.Sum(nil)), nil
+}

@@ -1,0 +1,464 @@
+// Package runner owns the unified urfave/cli/v3 binary entrypoint, signal and
+// semantic exit-code mapping, safe XDG configuration loading (never implicit
+// CWD), and the pluggable Surface registry with parent-group command merging.
+package runner
+
+import (
+	"context"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+
+	"github.com/urfave/cli/v3"
+
+	"github.com/fmind/uai"
+	"github.com/fmind/uai/internal/safeyaml"
+	"github.com/fmind/uai/logx"
+	"github.com/fmind/uai/secrets"
+)
+
+var (
+	errSIGINT  = errors.New("interrupted by SIGINT")
+	errSIGTERM = errors.New("terminated by SIGTERM")
+)
+
+// Surface projects a uai.App onto one or more top-level CLI commands or
+// protocol groups (such as domain verbs, mcp, api, skill, prompt, or utcp).
+type Surface interface {
+	Name() string
+	Summary() string
+	Commands(rt *Runtime) ([]*cli.Command, error)
+}
+
+// IO configures standard streams and environment lookup for testable execution.
+type IO struct {
+	Stdin     io.Reader
+	Stdout    io.Writer
+	Stderr    io.Writer
+	ConfigDir string
+	LookupEnv func(string) (string, bool)
+}
+
+// Runtime carries validated app metadata, streams, logging, secrets, and
+// safe configuration state shared across mounted surfaces.
+type Runtime struct {
+	App          *uai.App
+	EnvPrefix    string
+	Stdin        io.Reader
+	Stdout       io.Writer
+	Stderr       io.Writer
+	Redactor     *logx.Redactor
+	Logger       *slog.Logger
+	Config       map[string]any
+	ConfigDir    string
+	LookupEnv    func(string) (string, bool)
+	Secrets      *secrets.Resolver
+	FormatText   bool
+	NoInput      bool
+	ColorEnabled bool
+}
+
+// SignalContext returns a context canceled on SIGINT or SIGTERM, restoring
+// default OS signal handling immediately on the first signal so a second
+// interrupt exits at once.
+func SignalContext() (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		select {
+		case sig := <-sigCh:
+			signal.Stop(sigCh)
+			if sig == syscall.SIGTERM {
+				cancel(errSIGTERM)
+			} else {
+				cancel(errSIGINT)
+			}
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, func() {
+		signal.Stop(sigCh)
+		cancel(nil)
+	}
+}
+
+// Execute validates app, builds the unified CLI from surfaces, runs args,
+// emits canonical redacted errors on stderr, and returns the semantic exit code.
+func Execute(ctx context.Context, app *uai.App, args []string, ioCfg IO, surfaces ...Surface) int {
+	if ioCfg.Stdout == nil {
+		ioCfg.Stdout = os.Stdout
+	}
+	if ioCfg.Stderr == nil {
+		ioCfg.Stderr = os.Stderr
+	}
+	if ioCfg.Stdin == nil {
+		ioCfg.Stdin = os.Stdin
+	}
+	if ioCfg.LookupEnv == nil {
+		ioCfg.LookupEnv = os.LookupEnv
+	}
+
+	redactor := logx.NewRedactor()
+	rt := &Runtime{
+		App:       app,
+		EnvPrefix: toEnvPrefix(app.Name),
+		Stdin:     ioCfg.Stdin,
+		Stdout:    ioCfg.Stdout,
+		Stderr:    ioCfg.Stderr,
+		Redactor:  redactor,
+		Logger:    logx.NewLogger(ioCfg.Stderr, logx.Options{Level: slog.LevelWarn, Redactor: redactor}),
+		Config:    map[string]any{},
+		ConfigDir: ioCfg.ConfigDir,
+		LookupEnv: ioCfg.LookupEnv,
+	}
+
+	if err := app.Validate(); err != nil {
+		writeError(rt, uai.RuntimeError("invalid app configuration", err))
+		return uai.ExitRuntime
+	}
+	cmd, err := Build(rt, surfaces...)
+	if err != nil {
+		writeError(rt, uai.NormalizeError(err))
+		return uai.NormalizeError(err).Code.ExitCode()
+	}
+
+	err = cmd.Run(ctx, args)
+	return MapExitError(ctx, rt, err)
+}
+
+// Build assembles the root urfave/cli/v3 Command with merged surface groups.
+func Build(rt *Runtime, surfaces ...Surface) (*cli.Command, error) {
+	prefix := rt.EnvPrefix
+	root := &cli.Command{
+		Name:                  rt.App.Name,
+		Usage:                 rt.App.Description,
+		Version:               rt.App.Version,
+		Writer:                rt.Stdout,
+		ErrWriter:             rt.Stderr,
+		EnableShellCompletion: true,
+		ExitErrHandler:        func(_ context.Context, _ *cli.Command, _ error) {},
+		OnUsageError: func(_ context.Context, _ *cli.Command, err error, _ bool) error {
+			return uai.UsageError(err.Error())
+		},
+		CommandNotFound: func(_ context.Context, _ *cli.Command, cmdName string) {
+			writeError(rt, uai.UsageError(fmt.Sprintf("unknown command %q", cmdName)))
+		},
+		Flags: []cli.Flag{
+			&cli.StringFlag{
+				Name:    "config",
+				Usage:   "Explicit YAML config file path (CWD configs are never auto-loaded)",
+				Sources: cli.EnvVars(prefix + "_CONFIG"),
+			},
+			&cli.StringFlag{
+				Name:    "format",
+				Value:   "json",
+				Usage:   "Output format: json (default) or text",
+				Sources: cli.EnvVars(prefix + "_FORMAT"),
+				Validator: func(v string) error {
+					if v != "json" && v != "text" {
+						return uai.UsageError(fmt.Sprintf("invalid --format %q (expected json or text)", v))
+					}
+					return nil
+				},
+			},
+			&cli.BoolFlag{
+				Name:  "pretty",
+				Usage: "Indent JSON output for interactive reading",
+			},
+			&cli.BoolFlag{
+				Name:  "jsonl",
+				Usage: "Emit one compact JSON object per line for paged list items",
+			},
+			&cli.StringFlag{
+				Name:  "color",
+				Value: "auto",
+				Usage: "Color mode for --format text: auto, always, or never",
+				Validator: func(v string) error {
+					if v != "auto" && v != "always" && v != "never" {
+						return uai.UsageError(fmt.Sprintf("invalid --color %q (expected auto, always, or never)", v))
+					}
+					return nil
+				},
+			},
+			&cli.BoolFlag{
+				Name:  "no-color",
+				Usage: "Disable ANSI color in --format text (alias for --color=never)",
+			},
+			&cli.BoolFlag{
+				Name:  "no-input",
+				Usage: "Fail fast instead of prompting interactively",
+			},
+			&cli.StringFlag{
+				Name:    "log-level",
+				Value:   "warn",
+				Usage:   "Diagnostic slog level on stderr: debug, info, warn, error",
+				Sources: cli.EnvVars(prefix + "_LOG_LEVEL"),
+			},
+			&cli.DurationFlag{
+				Name:    "timeout",
+				Value:   uai.DefaultOpTimeout,
+				Usage:   "Bounded execution timeout",
+				Sources: cli.EnvVars(prefix + "_TIMEOUT"),
+			},
+			&cli.StringFlag{
+				Name:  "secret-stdin",
+				Usage: "Explicitly read the named secret from stdin (mutually exclusive with --input -)",
+			},
+		},
+		Before: func(ctx context.Context, c *cli.Command) (context.Context, error) {
+			return initRuntime(ctx, rt, c)
+		},
+	}
+
+	if err := mountSurfaces(root, rt, surfaces); err != nil {
+		return nil, err
+	}
+	return root, nil
+}
+
+func initRuntime(ctx context.Context, rt *Runtime, c *cli.Command) (context.Context, error) {
+	rt.FormatText = c.String("format") == "text"
+	rt.NoInput = c.Bool("no-input")
+	rt.ColorEnabled = resolveColorEnabled(rt, c)
+	lvl, ok := parseLogLevel(c.String("log-level"))
+	if !ok {
+		return ctx, uai.UsageError("invalid --log-level (expected debug, info, warn, or error)")
+	}
+	rt.Logger = logx.NewLogger(rt.Stderr, logx.Options{Level: lvl, Redactor: rt.Redactor})
+
+	cfgDir := rt.ConfigDir
+	if cfgDir == "" {
+		if base, err := os.UserConfigDir(); err == nil {
+			cfgDir = filepath.Join(base, rt.App.Name)
+		}
+	}
+	secretsDir := ""
+	if cfgDir != "" {
+		secretsDir = filepath.Join(cfgDir, "secrets")
+	}
+	rt.Secrets = &secrets.Resolver{
+		EnvPrefix:     rt.EnvPrefix,
+		SecretsDir:    secretsDir,
+		Stdin:         rt.Stdin,
+		AllowStdinFor: strings.TrimSpace(c.String("secret-stdin")),
+		Redactor:      rt.Redactor,
+		LookupEnv:     rt.LookupEnv,
+	}
+	if err := loadSafeConfig(rt, c.String("config"), cfgDir); err != nil {
+		return ctx, err
+	}
+	return ctx, nil
+}
+
+func resolveColorEnabled(rt *Runtime, c *cli.Command) bool {
+	if !rt.FormatText || c.Bool("no-color") {
+		return false
+	}
+	switch c.String("color") {
+	case "never":
+		return false
+	case "always":
+		return true
+	}
+	if v, ok := rt.LookupEnv("NO_COLOR"); ok && v != "" {
+		return false
+	}
+	if v, ok := rt.LookupEnv("TERM"); ok && strings.EqualFold(strings.TrimSpace(v), "dumb") {
+		return false
+	}
+	if v, ok := rt.LookupEnv("CLICOLOR"); ok && strings.TrimSpace(v) == "0" {
+		return false
+	}
+	if v, ok := rt.LookupEnv("FORCE_COLOR"); ok && v != "" && v != "0" {
+		return true
+	}
+	return false
+}
+
+func mountSurfaces(root *cli.Command, rt *Runtime, surfaces []Surface) error {
+	merged := make(map[string]*cli.Command)
+	var order []string
+	for _, s := range surfaces {
+		if s == nil {
+			continue
+		}
+		cmds, err := s.Commands(rt)
+		if err != nil {
+			return fmt.Errorf("surface %q: %w", s.Name(), err)
+		}
+		for _, c := range cmds {
+			if existing, ok := merged[c.Name]; ok {
+				existing.Commands = append(existing.Commands, c.Commands...)
+				continue
+			}
+			merged[c.Name] = c
+			order = append(order, c.Name)
+		}
+	}
+	slices.Sort(order)
+	for _, name := range order {
+		root.Commands = append(root.Commands, merged[name])
+	}
+	return nil
+}
+
+// MapExitError converts execution errors and signal causes to semantic exit
+// codes while emitting redacted stderr envelopes.
+func MapExitError(ctx context.Context, rt *Runtime, err error) int {
+	if err == nil || errors.Is(err, syscall.EPIPE) {
+		return uai.ExitOK
+	}
+	if errors.Is(err, context.Canceled) {
+		cause := context.Cause(ctx)
+		if errors.Is(cause, errSIGTERM) {
+			return uai.ExitSIGTERM
+		}
+		if errors.Is(cause, errSIGINT) {
+			return uai.ExitSIGINT
+		}
+	}
+	if uerr, ok := errors.AsType[*uai.Error](err); ok {
+		writeError(rt, uerr)
+		return uerr.Code.ExitCode()
+	}
+	if exitErr, ok := errors.AsType[cli.ExitCoder](err); ok {
+		if exitErr.ExitCode() != 0 {
+			uerr := uai.UsageError(err.Error())
+			if exitErr.ExitCode() != uai.ExitUsage {
+				uerr = uai.RuntimeError(err.Error(), err)
+			}
+			writeError(rt, uerr)
+		}
+		return exitErr.ExitCode()
+	}
+	uerr := uai.NormalizeError(err)
+	writeError(rt, uerr)
+	return uerr.Code.ExitCode()
+}
+
+// WriteError emits one redacted error envelope (JSON default, single line in text mode) on stderr.
+func writeError(rt *Runtime, uerr *uai.Error) {
+	env := uerr.Envelope(rt.Redactor.RedactString)
+	if rt.FormatText {
+		if env.Hint != "" {
+			_, _ = fmt.Fprintf(rt.Stderr, "%s: %s (%s)\n", rt.App.Name, env.Message, env.Hint)
+			return
+		}
+		_, _ = fmt.Fprintf(rt.Stderr, "%s: %s\n", rt.App.Name, env.Message)
+		return
+	}
+	raw, err := json.Marshal(env, json.Deterministic(true))
+	if err != nil {
+		_, _ = fmt.Fprintf(rt.Stderr, `{"error_code":"runtime_error","message":"marshal error failed","retryable":false}`+"\n")
+		return
+	}
+	_, _ = rt.Stderr.Write(append(raw, '\n'))
+}
+
+// loadSafeConfig loads ONLY an explicit --config file or the user's XDG config
+// file (<XDG_CONFIG_HOME>/<app>/config.yaml), never auto-loading from CWD.
+func loadSafeConfig(rt *Runtime, explicitPath, xdgDir string) error {
+	var data []byte
+	var err error
+	switch {
+	case strings.TrimSpace(explicitPath) != "":
+		data, err = readBoundedConfigFile(explicitPath)
+		if err != nil {
+			return err
+		}
+	case xdgDir != "":
+		root, openErr := os.OpenRoot(xdgDir)
+		if openErr != nil {
+			if os.IsNotExist(openErr) {
+				return nil
+			}
+			return uai.IOError("open XDG config directory", openErr)
+		}
+		defer func() { _ = root.Close() }()
+		data, err = readBoundedRootConfig(root, "config.yaml")
+		if err != nil {
+			return err
+		}
+	default:
+		return nil
+	}
+	if len(data) == 0 {
+		return nil
+	}
+	var cfg map[string]any
+	if err := safeyaml.UnmarshalStrict(data, &cfg); err != nil {
+		return uai.UsageError(fmt.Sprintf("invalid config YAML: %v", err))
+	}
+	rt.Config = cfg
+	return nil
+}
+
+func readBoundedConfigFile(path string) ([]byte, error) {
+	f, err := os.Open(path) //nolint:gosec // explicit user-provided --config path
+	if err != nil {
+		return nil, uai.UsageError("cannot read explicit --config file")
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, uai.UsageError("--config must reference a regular file")
+	}
+	return readBoundedYAMLBytes(f)
+}
+
+func readBoundedRootConfig(root *os.Root, name string) ([]byte, error) {
+	f, err := root.Open(name)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, uai.IOError("open XDG config.yaml", err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil, uai.UsageError("XDG config.yaml must be a regular file")
+	}
+	return readBoundedYAMLBytes(f)
+}
+
+func readBoundedYAMLBytes(r io.Reader) ([]byte, error) {
+	limited := &io.LimitedReader{R: r, N: safeyaml.MaxYAMLBytes + 1}
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, uai.IOError("read config YAML", err)
+	}
+	if limited.N == 0 {
+		return nil, uai.UsageError(fmt.Sprintf("config YAML exceeds %d byte cap", safeyaml.MaxYAMLBytes))
+	}
+	return data, nil
+}
+
+func parseLogLevel(raw string) (slog.Level, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "debug":
+		return slog.LevelDebug, true
+	case "info":
+		return slog.LevelInfo, true
+	case "warn", "warning", "":
+		return slog.LevelWarn, true
+	case "error":
+		return slog.LevelError, true
+	default:
+		return slog.LevelWarn, false
+	}
+}
+
+func toEnvPrefix(name string) string {
+	upper := strings.ToUpper(strings.TrimSpace(name))
+	return strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(upper)
+}

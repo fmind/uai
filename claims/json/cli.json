@@ -1,0 +1,100 @@
+{
+  "claims": [
+    {
+      "cases": [
+        {
+          "params": {},
+          "reason": null,
+          "records": [
+            {
+              "key": "default_compact_json",
+              "value": true
+            },
+            {
+              "key": "jsonl_items_streamed",
+              "value": 3
+            }
+          ],
+          "status": "implemented",
+          "steps": [
+            {
+              "status": "passed",
+              "title": "Emit compact deterministic JSON on stdout by default, plus --pretty and --format text"
+            },
+            {
+              "status": "passed",
+              "title": "Stream NDJSON with --jsonl --all-pages --max-pages and emit semantic error envelopes on stderr"
+            }
+          ]
+        }
+      ],
+      "declared_status": "implemented",
+      "id": "CLI-JSON-AND-STREAMS",
+      "id_explicit": true,
+      "qualname": "TestCLIJSONDefaultAndStreams",
+      "section": null,
+      "source": {
+        "path": "claim_cli_test.go"
+      },
+      "status": "implemented",
+      "summary": "Default stdout never auto-flips on TTY, supports --pretty, --format text, and bounded --jsonl (--max-pages), maps EPIPE to exit 0, and maps SIGINT/SIGTERM to 130/143.",
+      "tags": [
+        "cli",
+        "tokens"
+      ],
+      "title": "CLI emits compact deterministic JSON by default on stdout and redacted errors/slog on stderr"
+    },
+    {
+      "cases": [
+        {
+          "params": {},
+          "reason": null,
+          "records": [
+            {
+              "key": "cli_safety_verified",
+              "value": true
+            }
+          ],
+          "status": "implemented",
+          "steps": [
+            {
+              "status": "passed",
+              "title": "Inspect schema catalog and operation tri-schema, plus skill and prompt subcommands"
+            },
+            {
+              "status": "passed",
+              "title": "Merge --input with flags, enforce destructive --yes/--dry-run, reject --secret-stdin + --input -, and ignore CWD config"
+            }
+          ]
+        }
+      ],
+      "declared_status": "implemented",
+      "id": "CLI-SCHEMA-AND-INPUT",
+      "id_explicit": true,
+      "qualname": "TestCLISchemaInputAndConfigSafety",
+      "section": null,
+      "source": {
+        "path": "claim_cli_test.go"
+      },
+      "status": "implemented",
+      "summary": "schema [op] emits full JSON Schema 2020-12 contracts, --input merges with flags before validation under 1 MiB/depth-64 caps, --dry-run invokes DryRunHandler, --secret-stdin rejects --input -, and CWD configs are never auto-loaded.",
+      "tags": [
+        "cli",
+        "schema",
+        "security"
+      ],
+      "title": "CLI exposes runtime schema introspection, JSON-AST flag merging, dry-run previews, and safe XDG config"
+    }
+  ],
+  "counts": {
+    "broken": 0,
+    "implemented": 2,
+    "skipped": 0,
+    "todo": 0,
+    "total": 2
+  },
+  "description": "Deterministic JSON stdout, NDJSON streaming, runtime schema introspection, input AST merging, dry-run safety, and non-hijackable config precedence.",
+  "schema_version": 1,
+  "slug": "cli",
+  "title": "Agent-First CLI Surface"
+}

@@ -1,0 +1,564 @@
+package uai
+
+import (
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"net/mail"
+	"net/url"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"uuid"
+
+	"github.com/google/jsonschema-go/jsonschema"
+)
+
+// JSONSchema202012 is the canonical JSON Schema draft URI stamped on all UAI schemas.
+const JSONSchema202012 = "https://json-schema.org/draft/2020-12/schema"
+
+// MaxJSONDepth caps JSON object and array nesting depth during validation.
+const MaxJSONDepth = 64
+
+// SchemaCustomizer mutates a compiled JSON Schema 2020-12 object before resolution.
+type SchemaCustomizer func(*jsonschema.Schema)
+
+// FalseSchema returns the canonical JSON Schema representation of boolean false
+// (`additionalProperties: false`) for google/jsonschema-go.
+func FalseSchema() *jsonschema.Schema {
+	return &jsonschema.Schema{Not: &jsonschema.Schema{}}
+}
+
+// CompileInputSchema derives a strict JSON Schema 2020-12 input schema from t,
+// enforcing additionalProperties: false, applying uai struct tag constraints
+// and customizers, and resolving the schema for runtime validation.
+func CompileInputSchema(t reflect.Type, customizers ...SchemaCustomizer) (*jsonschema.Schema, *jsonschema.Resolved, error) {
+	t = derefType(t)
+	if t.Kind() != reflect.Struct {
+		return nil, nil, fmt.Errorf("input type %s must be a struct", t)
+	}
+	s, err := jsonschema.ForType(t, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("infer input schema for %s: %w", t, err)
+	}
+	s.Schema = JSONSchema202012
+	if err := applyStructConstraints(t, s, true); err != nil {
+		return nil, nil, err
+	}
+	for _, fn := range customizers {
+		if fn != nil {
+			fn(s)
+		}
+	}
+	res, err := s.Resolve(nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve input schema for %s: %w", t, err)
+	}
+	return s, res, nil
+}
+
+// CompileOutputSchema derives a JSON Schema 2020-12 output schema from t.
+// When projectable is true, required properties on the projected object (the
+// item schema of a Page[T] or the root object) are trimmed to keepRequired so
+// --fields projected structuredContent stays schema-valid.
+func CompileOutputSchema(t reflect.Type, projectable bool, keepRequired []string, customizers ...SchemaCustomizer) (*jsonschema.Schema, *jsonschema.Resolved, error) {
+	t = derefType(t)
+	if t.Kind() != reflect.Struct {
+		return nil, nil, fmt.Errorf("output type %s must be a struct", t)
+	}
+	s, err := jsonschema.ForType(t, nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("infer output schema for %s: %w", t, err)
+	}
+	s.Schema = JSONSchema202012
+	if err := applyStructConstraints(t, s, false); err != nil {
+		return nil, nil, err
+	}
+	if projectable {
+		target := projectionTargetSchema(s)
+		if target != nil {
+			keep := make([]string, 0, len(keepRequired))
+			for _, req := range target.Required {
+				if slices.Contains(keepRequired, req) {
+					keep = append(keep, req)
+				}
+			}
+			target.Required = keep
+		}
+	}
+	for _, fn := range customizers {
+		if fn != nil {
+			fn(s)
+		}
+	}
+	res, err := s.Resolve(nil)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve output schema for %s: %w", t, err)
+	}
+	return s, res, nil
+}
+
+// ErrorSchema returns the canonical compiled JSON Schema 2020-12 for ErrorEnvelope.
+func ErrorSchema() (*jsonschema.Schema, *jsonschema.Resolved, error) {
+	return CompileOutputSchema(reflect.TypeFor[ErrorEnvelope](), false, nil, func(s *jsonschema.Schema) {
+		s.Title = "UAI Error Envelope"
+		if ec, ok := s.Properties["error_code"]; ok {
+			enum := make([]any, 0, len(allErrorCodes))
+			for _, code := range allErrorCodes {
+				enum = append(enum, string(code))
+			}
+			ec.Enum = enum
+		}
+	})
+}
+
+// DryRunSchema returns the canonical compiled JSON Schema 2020-12 for DryRunResult.
+func DryRunSchema() (*jsonschema.Schema, *jsonschema.Resolved, error) {
+	return CompileOutputSchema(reflect.TypeFor[DryRunResult](), false, nil, func(s *jsonschema.Schema) {
+		s.Title = "UAI Dry-Run Result"
+	})
+}
+
+// ValidateValue enforces JSON nesting depth (<= MaxJSONDepth), resolved JSON
+// Schema 2020-12 validation, and explicit UAI format checks, returning a
+// redacted *Error (CodeUsage) with JSON Pointer field errors.
+func ValidateValue(s *jsonschema.Schema, res *jsonschema.Resolved, value any) error {
+	if err := checkJSONDepth(value, 0); err != nil {
+		return UsageError("invalid input payload", FieldError{Pointer: "", Message: err.Error()})
+	}
+	var fields []FieldError
+	if err := res.Validate(value); err != nil {
+		ptr, msg := parseSchemaErr(err)
+		fields = append(fields, FieldError{Pointer: ptr, Message: msg})
+	}
+	fields = append(fields, validateFormats(s, value, "")...)
+	if len(fields) > 0 {
+		return UsageError("input validation failed", fields...)
+	}
+	return nil
+}
+
+// AllowedFieldSet returns the set of projectable JSON property names for an
+// output schema (Page.items properties for paged responses, or root properties).
+func AllowedFieldSet(s *jsonschema.Schema) map[string]struct{} {
+	target := projectionTargetSchema(s)
+	if target == nil || len(target.Properties) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(target.Properties))
+	for name := range target.Properties {
+		out[name] = struct{}{}
+	}
+	return out
+}
+
+func projectionTargetSchema(s *jsonschema.Schema) *jsonschema.Schema {
+	if s == nil {
+		return nil
+	}
+	if itemsProp, ok := s.Properties["items"]; ok && itemsProp != nil && itemsProp.Items != nil && len(itemsProp.Items.Properties) > 0 {
+		return itemsProp.Items
+	}
+	return s
+}
+
+func derefType(t reflect.Type) reflect.Type {
+	for t != nil && t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t
+}
+
+func applyStructConstraints(t reflect.Type, s *jsonschema.Schema, strictObjects bool) error {
+	return applyStructConstraintsVisited(t, s, strictObjects, make(map[reflect.Type]bool))
+}
+
+func applyStructConstraintsVisited(t reflect.Type, s *jsonschema.Schema, strictObjects bool, visited map[reflect.Type]bool) error {
+	t = derefType(t)
+	if t == nil || s == nil || t.Kind() != reflect.Struct {
+		return nil
+	}
+	if visited[t] {
+		return nil
+	}
+	visited[t] = true
+	defer delete(visited, t)
+
+	if strictObjects && s.AdditionalProperties == nil {
+		s.AdditionalProperties = FalseSchema()
+	}
+	for f := range t.Fields() {
+		if err := applyFieldConstraint(f, s, strictObjects, visited); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func applyFieldConstraint(f reflect.StructField, s *jsonschema.Schema, strictObjects bool, visited map[reflect.Type]bool) error {
+	if !f.IsExported() {
+		return nil
+	}
+	if f.Anonymous {
+		return applyStructConstraintsVisited(f.Type, s, strictObjects, visited)
+	}
+	propName := jsonFieldName(f)
+	if propName == "" || propName == "-" {
+		return nil
+	}
+	prop, ok := s.Properties[propName]
+	if !ok || prop == nil {
+		return nil
+	}
+	if tag := f.Tag.Get("uai"); tag != "" {
+		if err := applyUAITag(prop, tag); err != nil {
+			return fmt.Errorf("field %s uai tag: %w", f.Name, err)
+		}
+	}
+	return applyTypeConstraints(f.Type, prop, strictObjects, visited)
+}
+
+func applyTypeConstraints(ft reflect.Type, prop *jsonschema.Schema, strictObjects bool, visited map[reflect.Type]bool) error {
+	ft = derefType(ft)
+	if ft == nil || prop == nil {
+		return nil
+	}
+	switch ft.Kind() {
+	case reflect.Struct:
+		if ft != reflect.TypeFor[time.Time]() {
+			return applyStructConstraintsVisited(ft, prop, strictObjects, visited)
+		}
+	case reflect.Slice, reflect.Array:
+		if prop.Items != nil {
+			return applyTypeConstraints(ft.Elem(), prop.Items, strictObjects, visited)
+		}
+	case reflect.Map:
+		if prop.AdditionalProperties != nil {
+			return applyTypeConstraints(ft.Elem(), prop.AdditionalProperties, strictObjects, visited)
+		}
+	}
+	return nil
+}
+
+func jsonFieldName(f reflect.StructField) string {
+	raw := f.Tag.Get("json")
+	if raw == "-" {
+		return "-"
+	}
+	if name, _, ok := strings.Cut(raw, ","); ok {
+		if name != "" {
+			return name
+		}
+		return f.Name
+	}
+	if raw != "" {
+		return raw
+	}
+	return f.Name
+}
+
+// applyUAITag parses semicolon-separated key=value directives in `uai:"..."`.
+// Supported keys: title, enum (pipe-separated), pattern, format, min, max,
+// minlen, maxlen, default, example, deprecated, nonnull.
+func applyUAITag(prop *jsonschema.Schema, tag string) error {
+	for rawPart := range strings.SplitSeq(tag, ";") {
+		part := strings.TrimSpace(rawPart)
+		if part == "" {
+			continue
+		}
+		if part == "deprecated" {
+			prop.Deprecated = true
+			continue
+		}
+		if part == "nonnull" {
+			normalizeNonNullArray(prop)
+			continue
+		}
+		k, v, ok := strings.Cut(part, "=")
+		if !ok {
+			return fmt.Errorf("invalid directive %q (expected key=value)", part)
+		}
+		if err := applyUAIDirective(prop, strings.TrimSpace(k), strings.TrimSpace(v)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func normalizeNonNullArray(prop *jsonschema.Schema) {
+	if slices.Contains(prop.Types, "array") {
+		prop.Types = nil
+		prop.Type = "array"
+	}
+}
+
+func applyUAIDirective(prop *jsonschema.Schema, k, v string) error {
+	switch k {
+	case "title":
+		prop.Title = v
+	case "pattern":
+		prop.Pattern = v
+	case "format":
+		prop.Format = v
+	case "enum":
+		parts := strings.Split(v, "|")
+		vals := make([]any, 0, len(parts))
+		for _, p := range parts {
+			vals = append(vals, p)
+		}
+		prop.Enum = vals
+	case "min":
+		n, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return fmt.Errorf("parse min %q: %w", v, err)
+		}
+		prop.Minimum = new(n)
+	case "max":
+		n, err := strconv.ParseFloat(v, 64)
+		if err != nil {
+			return fmt.Errorf("parse max %q: %w", v, err)
+		}
+		prop.Maximum = new(n)
+	case "minlen":
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("parse minlen %q: %w", v, err)
+		}
+		prop.MinLength = new(n)
+	case "maxlen":
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("parse maxlen %q: %w", v, err)
+		}
+		prop.MaxLength = new(n)
+	case "default":
+		raw, err := marshalTagScalar(prop, v)
+		if err != nil {
+			return fmt.Errorf("encode default %q: %w", v, err)
+		}
+		prop.Default = raw
+	case "example":
+		prop.Examples = append(prop.Examples, coerceTagExample(prop, v))
+	default:
+		return fmt.Errorf("unsupported uai schema directive %q", k)
+	}
+	return nil
+}
+
+func coerceTagExample(prop *jsonschema.Schema, v string) any {
+	switch prop.Type {
+	case "integer":
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return n
+		}
+	case "number":
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
+		}
+	case "boolean":
+		if b, err := strconv.ParseBool(v); err == nil {
+			return b
+		}
+	}
+	return v
+}
+
+func marshalTagScalar(prop *jsonschema.Schema, v string) ([]byte, error) {
+	return json.Marshal(coerceTagExample(prop, v))
+}
+
+func checkJSONDepth(v any, depth int) error {
+	if depth > MaxJSONDepth {
+		return fmt.Errorf("JSON nesting depth exceeds maximum of %d", MaxJSONDepth)
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		for _, child := range x {
+			if err := checkJSONDepth(child, depth+1); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, child := range x {
+			if err := checkJSONDepth(child, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func validateFormats(s *jsonschema.Schema, v any, pointer string) []FieldError {
+	if s == nil || v == nil {
+		return nil
+	}
+	var errs []FieldError
+	if str, ok := v.(string); ok && s.Format != "" {
+		if err := validateFormatString(s.Format, str); err != nil {
+			errs = append(errs, FieldError{Pointer: pointer, Message: err.Error()})
+		}
+	}
+	if obj, ok := v.(map[string]any); ok && len(s.Properties) > 0 {
+		for k, prop := range s.Properties {
+			if child, exists := obj[k]; exists {
+				errs = append(errs, validateFormats(prop, child, pointer+"/"+escapeJSONPointer(k))...)
+			}
+		}
+	}
+	if arr, ok := v.([]any); ok && s.Items != nil {
+		for i, elem := range arr {
+			errs = append(errs, validateFormats(s.Items, elem, pointer+"/"+strconv.Itoa(i))...)
+		}
+	}
+	return errs
+}
+
+func validateFormatString(format, val string) error {
+	switch format {
+	case "date-time":
+		if _, err := time.Parse(time.RFC3339, val); err != nil {
+			return errors.New("must be a valid RFC 3339 date-time")
+		}
+	case "date":
+		if _, err := time.Parse(time.DateOnly, val); err != nil {
+			return errors.New("must be a valid YYYY-MM-DD date")
+		}
+	case "uuid":
+		if _, err := uuid.Parse(val); err != nil {
+			return errors.New("must be a valid UUID")
+		}
+	case "uri":
+		u, err := url.ParseRequestURI(val)
+		if err != nil || u.Scheme == "" {
+			return errors.New("must be a valid absolute URI")
+		}
+	case "email":
+		if _, err := mail.ParseAddress(val); err != nil {
+			return errors.New("must be a valid email address")
+		}
+	}
+	return nil
+}
+
+func escapeJSONPointer(token string) string {
+	token = strings.ReplaceAll(token, "~", "~0")
+	return strings.ReplaceAll(token, "/", "~1")
+}
+
+// parseSchemaErr extracts any leading JSON Pointer path and strips raw
+// instance values from jsonschema-go validation errors so field_errors never
+// reflect untrusted inputs.
+func parseSchemaErr(err error) (pointer, message string) {
+	if err == nil {
+		return "", ""
+	}
+	msg := err.Error()
+	ptr := ""
+	// google/jsonschema-go formats errors like `validating /properties/foo: ...` or `at "/foo": ...`.
+	if after, ok := strings.CutPrefix(msg, "validating "); ok {
+		if pathPart, rest, found := strings.Cut(after, ": "); found {
+			if strings.HasPrefix(pathPart, "/") {
+				ptr = normalizeSchemaPathToPointer(pathPart)
+				msg = rest
+			}
+		}
+	}
+	if before, _, found := strings.Cut(msg, ": got "); found {
+		msg = before
+	}
+	if before, _, found := strings.Cut(msg, " does not match "); found && strings.Contains(before, "\"") {
+		msg = "value does not match schema constraint"
+	}
+	if before, _, found := strings.Cut(msg, "has value "); found {
+		msg = strings.TrimSpace(before) + " failed schema constraint"
+	}
+	return ptr, strings.TrimSpace(msg)
+}
+
+func normalizeSchemaPathToPointer(p string) string {
+	// Convert schema path `/properties/foo/items/properties/bar` to `/foo/bar`.
+	segs := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	out := make([]string, 0, len(segs))
+	for i := 0; i < len(segs); i++ {
+		if segs[i] == "properties" && i+1 < len(segs) {
+			out = append(out, segs[i+1])
+			i++
+			continue
+		}
+		if segs[i] != "" && segs[i] != "root" && segs[i] != "items" {
+			out = append(out, segs[i])
+		}
+	}
+	if len(out) == 0 {
+		return ""
+	}
+	return "/" + strings.Join(out, "/")
+}
+
+var forbiddenSecretFieldTokens = []string{
+	"password",
+	"passwd",
+	"secret",
+	"api_key",
+	"apikey",
+	"access_token",
+	"refresh_token",
+	"bearer",
+	"private_key",
+	"credential",
+	"authorization",
+}
+
+// hasSecretInputField reports the first JSON property name in t that looks like
+// a credential field, preventing secrets from entering CLI --input argv or logs.
+func hasSecretInputField(t reflect.Type) string {
+	return hasSecretInputFieldVisited(t, make(map[reflect.Type]bool))
+}
+
+func hasSecretInputFieldVisited(t reflect.Type, visited map[reflect.Type]bool) string {
+	t = derefType(t)
+	if t == nil {
+		return ""
+	}
+	switch t.Kind() {
+	case reflect.Slice, reflect.Array, reflect.Map:
+		return hasSecretInputFieldVisited(t.Elem(), visited)
+	case reflect.Struct:
+		if t == reflect.TypeFor[time.Time]() || visited[t] {
+			return ""
+		}
+		visited[t] = true
+		defer delete(visited, t)
+		for f := range t.Fields() {
+			if hit := checkFieldSecret(f, visited); hit != "" {
+				return hit
+			}
+		}
+	}
+	return ""
+}
+
+func checkFieldSecret(f reflect.StructField, visited map[reflect.Type]bool) string {
+	if !f.IsExported() {
+		return ""
+	}
+	if f.Anonymous {
+		return hasSecretInputFieldVisited(f.Type, visited)
+	}
+	name := jsonFieldName(f)
+	if name == "" || name == "-" {
+		return ""
+	}
+	lower := strings.ToLower(name)
+	for _, tok := range forbiddenSecretFieldTokens {
+		if strings.Contains(lower, tok) {
+			return name
+		}
+	}
+	if hit := hasSecretInputFieldVisited(f.Type, visited); hit != "" {
+		return name + "." + hit
+	}
+	return ""
+}

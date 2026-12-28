@@ -1,0 +1,517 @@
+// Package httpclient provides an SSRF-hardened net/http client with explicit
+// timeouts, Proxy: nil default, TLS 1.2+, connect-time IP pinning, manual
+// same-origin redirect validation, bounded decompression, and capped retries.
+package httpclient
+
+import (
+	"compress/gzip"
+	"context"
+	"crypto/tls"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"path"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/fmind/uai"
+)
+
+// Default client safety limits.
+const (
+	DefaultTimeout          = 30 * time.Second
+	DefaultMaxResponseBytes = 4 << 20
+	DefaultMaxRetries       = 2
+	DefaultMaxRetrySleep    = 5 * time.Second
+	DefaultMaxRedirects     = 3
+)
+
+var (
+	prefixCGNAT      = netip.MustParsePrefix("100.64.0.0/10")
+	prefixNAT64Well  = netip.MustParsePrefix("64:ff9b::/96")
+	prefixNAT64Local = netip.MustParsePrefix("64:ff9b:1::/48")
+	prefix6to4       = netip.MustParsePrefix("2002::/16")
+	prefixTeredo     = netip.MustParsePrefix("2001::/32")
+	prefixDocV4A     = netip.MustParsePrefix("192.0.2.0/24")
+	prefixDocV4B     = netip.MustParsePrefix("198.51.100.0/24")
+	prefixDocV4C     = netip.MustParsePrefix("203.0.113.0/24")
+	prefixBenchV4    = netip.MustParsePrefix("198.18.0.0/15")
+	prefixThisNet    = netip.MustParsePrefix("0.0.0.0/8")
+	prefixReservedV4 = netip.MustParsePrefix("240.0.0.0/4")
+	prefixDocV6      = netip.MustParsePrefix("2001:db8::/32")
+	prefixDiscardV6  = netip.MustParsePrefix("100::/64")
+	addrAWSMetadata  = netip.MustParseAddr("fd00:ec2::254")
+)
+
+// Config configures a hardened outbound HTTP Client.
+type Config struct {
+	AllowedHosts            []string
+	AllowedPathPrefixes     []string
+	AllowLoopbackForTesting bool
+	AllowHTTPForTesting     bool
+	Timeout                 time.Duration
+	MaxResponseBytes        int64
+	MaxRetries              int
+	MaxRetrySleep           time.Duration
+	UserAgent               string
+	Logger                  *slog.Logger
+}
+
+// Client is a hardened outbound HTTP client enforcing SSRF and budget bounds.
+type Client struct {
+	cfg        Config
+	httpClient *http.Client
+	hosts      map[string]struct{}
+}
+
+// New constructs a hardened Client. AllowedHosts must contain at least one host.
+func New(cfg Config) (*Client, error) {
+	if len(cfg.AllowedHosts) == 0 {
+		return nil, uai.UsageError("httpclient requires at least one allowed host")
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = DefaultTimeout
+	}
+	if cfg.MaxResponseBytes <= 0 {
+		cfg.MaxResponseBytes = DefaultMaxResponseBytes
+	}
+	if cfg.MaxRetries < 0 {
+		cfg.MaxRetries = 0
+	}
+	if cfg.MaxRetrySleep <= 0 {
+		cfg.MaxRetrySleep = DefaultMaxRetrySleep
+	}
+	if cfg.UserAgent == "" {
+		cfg.UserAgent = "uai-httpclient/" + uai.ContractVersion
+	}
+
+	hosts := make(map[string]struct{}, len(cfg.AllowedHosts))
+	for _, h := range cfg.AllowedHosts {
+		clean := strings.ToLower(strings.TrimSpace(h))
+		if clean != "" {
+			hosts[clean] = struct{}{}
+		}
+	}
+	if len(hosts) == 0 {
+		return nil, uai.UsageError("httpclient requires at least one non-empty allowed host")
+	}
+
+	c := &Client{cfg: cfg, hosts: hosts}
+	transport := &http.Transport{
+		Proxy:                 nil, // Explicitly nil so ambient HTTP_PROXY never bypasses SSRF checks.
+		DialContext:           c.pinnedDialContext,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   8,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		DisableCompression:    true, // Handle gzip explicitly so decompressed bytes are strictly bounded.
+	}
+	c.httpClient = &http.Client{
+		Transport:     transport,
+		Timeout:       cfg.Timeout,
+		CheckRedirect: c.checkRedirect,
+	}
+	return c, nil
+}
+
+// ValidateIP rejects any private, loopback (unless allowLoopback), link-local,
+// CGNAT, NAT64, metadata, 6to4, Teredo, multicast, unspecified, or zoned IP.
+func ValidateIP(addr netip.Addr, allowLoopback bool) error {
+	if !addr.IsValid() {
+		return uai.UsageError("invalid IP address")
+	}
+	if addr.Zone() != "" {
+		return uai.UsageError("zoned IP addresses are forbidden")
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() {
+		if allowLoopback {
+			return nil
+		}
+		return uai.UsageError("loopback IP addresses are forbidden")
+	}
+	if addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		addr.IsInterfaceLocalMulticast() ||
+		addr == addrAWSMetadata ||
+		prefixCGNAT.Contains(addr) ||
+		prefixNAT64Well.Contains(addr) ||
+		prefixNAT64Local.Contains(addr) ||
+		prefix6to4.Contains(addr) ||
+		prefixTeredo.Contains(addr) ||
+		prefixDocV4A.Contains(addr) ||
+		prefixDocV4B.Contains(addr) ||
+		prefixDocV4C.Contains(addr) ||
+		prefixBenchV4.Contains(addr) ||
+		prefixThisNet.Contains(addr) ||
+		prefixReservedV4.Contains(addr) ||
+		prefixDocV6.Contains(addr) ||
+		prefixDiscardV6.Contains(addr) {
+		return uai.UsageError("target IP address is in a blocked range")
+	}
+	return nil
+}
+
+// ValidateURL enforces scheme, port, userinfo, host allowlist, and path prefix.
+func (c *Client) ValidateURL(rawURL string) (*url.URL, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, uai.UsageError("invalid upstream URL")
+	}
+	if u.User != nil {
+		return nil, uai.UsageError("userinfo in upstream URL is forbidden")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
+	case "https":
+		if p := u.Port(); p != "" && p != "443" && !c.cfg.AllowHTTPForTesting {
+			return nil, uai.UsageError("non-443 HTTPS ports are forbidden")
+		}
+	case "http":
+		if !c.cfg.AllowHTTPForTesting {
+			return nil, uai.UsageError("plain HTTP is forbidden; HTTPS is required")
+		}
+	default:
+		return nil, uai.UsageError("unsupported URL scheme")
+	}
+	host := strings.ToLower(u.Hostname())
+	if _, ok := c.hosts[host]; !ok {
+		return nil, uai.UsageError("upstream host is not in allowlist")
+	}
+	if len(c.cfg.AllowedPathPrefixes) > 0 {
+		if err := validateURLPathAllowed(u, c.cfg.AllowedPathPrefixes); err != nil {
+			return nil, err
+		}
+	}
+	return u, nil
+}
+
+func validateURLPathAllowed(u *url.URL, prefixes []string) error {
+	rawEscaped := strings.ToLower(u.EscapedPath())
+	for _, bad := range []string{"..", "%2e", "%2f", "%5c", `\`, ";", "%3b"} {
+		if strings.Contains(rawEscaped, bad) {
+			return uai.UsageError("upstream URL path contains disallowed traversal or encoding")
+		}
+	}
+	for _, r := range u.Path {
+		if r < 0x20 || r == 0x7F || r == '\\' || r == ';' {
+			return uai.UsageError("upstream URL path contains disallowed control or delimiter character")
+		}
+	}
+	cleaned := path.Clean("/" + strings.TrimPrefix(u.Path, "/"))
+	for _, prefix := range prefixes {
+		p := path.Clean("/" + strings.TrimPrefix(prefix, "/"))
+		if p == "/" || cleaned == p || strings.HasPrefix(cleaned, p+"/") {
+			return nil
+		}
+	}
+	return uai.UsageError("upstream path is outside allowed prefixes")
+}
+
+// Response holds a bounded, decompressed upstream HTTP response.
+type Response struct {
+	StatusCode int
+	Headers    http.Header
+	Body       []byte
+}
+
+// Do executes req with URL validation, W3C traceparent propagation, bounded
+// compressed/decompressed reads, and safe retries for idempotent requests.
+func (c *Client) Do(ctx context.Context, req *http.Request) (Response, error) {
+	if req == nil || req.URL == nil {
+		return Response{}, uai.UsageError("request and URL must not be nil")
+	}
+	if _, err := c.ValidateURL(req.URL.String()); err != nil {
+		return Response{}, err
+	}
+	req = req.Clone(ctx)
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", c.cfg.UserAgent)
+	}
+	if req.Header.Get("Accept-Encoding") == "" {
+		req.Header.Set("Accept-Encoding", "gzip")
+	}
+
+	canRetry := isIdempotentRequest(req) && (req.Body == nil || req.Body == http.NoBody || req.GetBody != nil)
+	attempts := 1
+	if canRetry {
+		attempts += c.cfg.MaxRetries
+	}
+
+	var lastErr error
+	for attempt := range attempts {
+		if err := rewindRequestBody(req, attempt); err != nil {
+			return Response{}, err
+		}
+		resp, retryDelay, shouldRetry, err := c.doOnce(ctx, req)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if !canRetry || !shouldRetry || attempt+1 >= attempts {
+			return Response{}, lastErr
+		}
+		if err := c.waitBeforeRetry(ctx, attempt, retryDelay, lastErr); err != nil {
+			return Response{}, err
+		}
+	}
+	return Response{}, lastErr
+}
+
+func rewindRequestBody(req *http.Request, attempt int) error {
+	if attempt == 0 || req.GetBody == nil {
+		return nil
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return uai.RuntimeError("rewind request body", err)
+	}
+	req.Body = body
+	return nil
+}
+
+// GetJSON performs a bounded GET request and decodes JSON into dst.
+func (c *Client) GetJSON(ctx context.Context, rawURL string, headers map[string]string, dst any) (http.Header, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
+	if err != nil {
+		return nil, uai.UsageError("construct HTTP request")
+	}
+	req.Header.Set("Accept", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.Do(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		return resp.Headers, mapHTTPStatusError(resp.StatusCode, resp.Headers)
+	}
+	if err := json.Unmarshal(resp.Body, dst); err != nil {
+		return resp.Headers, uai.UpstreamError("decode upstream JSON response", err)
+	}
+	return resp.Headers, nil
+}
+
+// Transport exposes the SSRF-pinned http.RoundTripper for hardened proxies.
+func (c *Client) Transport() http.RoundTripper {
+	return c.httpClient.Transport
+}
+
+func (c *Client) waitBeforeRetry(ctx context.Context, attempt int, retryDelay time.Duration, lastErr error) error {
+	if retryDelay > c.cfg.MaxRetrySleep {
+		return lastErr
+	}
+	if dl, hasDL := ctx.Deadline(); hasDL && time.Until(dl) <= retryDelay {
+		return lastErr
+	}
+	if c.cfg.Logger != nil {
+		c.cfg.Logger.WarnContext(ctx, "retrying upstream request", "attempt", attempt+1, "delay_ms", retryDelay.Milliseconds())
+	}
+	if err := sleepContext(ctx, retryDelay); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return uai.RuntimeError("request canceled during retry backoff", err)
+		}
+		return uai.TimeoutError("request timed out during retry backoff", err)
+	}
+	return nil
+}
+
+func (c *Client) doOnce(ctx context.Context, req *http.Request) (Response, time.Duration, bool, error) {
+	httpResp, err := c.httpClient.Do(req)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			return Response{}, 0, false, uai.RuntimeError("upstream request canceled", err)
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return Response{}, 0, true, uai.TimeoutError("upstream request timed out", err)
+		}
+		if uerr, ok := errors.AsType[*uai.Error](err); ok {
+			return Response{}, 0, false, uerr
+		}
+		return Response{}, 100 * time.Millisecond, true, uai.UpstreamError("upstream network error", err)
+	}
+	defer func() { _ = httpResp.Body.Close() }()
+
+	if httpResp.StatusCode == http.StatusTooManyRequests {
+		wait := parseRetryAfter(httpResp.Header.Get("Retry-After"))
+		uerr := uai.RateLimitedError("upstream API rate limit exceeded", wait)
+		if wait > c.cfg.MaxRetrySleep {
+			return Response{}, wait, false, uerr
+		}
+		if wait <= 0 {
+			wait = 250 * time.Millisecond
+		}
+		return Response{}, wait, true, uerr
+	}
+	if httpResp.StatusCode >= 500 {
+		return Response{}, 200 * time.Millisecond, true, uai.UpstreamError(fmt.Sprintf("upstream returned HTTP %d", httpResp.StatusCode), nil)
+	}
+
+	body, err := readBoundedResponseBody(httpResp, c.cfg.MaxResponseBytes)
+	if err != nil {
+		return Response{}, 0, false, err
+	}
+	return Response{
+		StatusCode: httpResp.StatusCode,
+		Headers:    httpResp.Header.Clone(),
+		Body:       body,
+	}, 0, false, nil
+}
+
+func readBoundedResponseBody(resp *http.Response, maxBytes int64) ([]byte, error) {
+	wireLimited := &io.LimitedReader{R: resp.Body, N: maxBytes + 1}
+	var reader io.Reader = wireLimited
+	if strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		gz, err := gzip.NewReader(wireLimited)
+		if err != nil {
+			return nil, uai.UpstreamError("invalid gzip response from upstream", err)
+		}
+		defer func() { _ = gz.Close() }()
+		reader = &io.LimitedReader{R: gz, N: maxBytes + 1}
+	}
+	data, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, uai.UpstreamError("read upstream response body", err)
+	}
+	if int64(len(data)) > maxBytes || wireLimited.N == 0 {
+		return nil, uai.UpstreamError("upstream response exceeded byte limit", nil)
+	}
+	return data, nil
+}
+
+func (c *Client) pinnedDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, uai.UsageError("invalid target host:port")
+	}
+	if _, ok := c.hosts[strings.ToLower(host)]; !ok {
+		return nil, uai.UsageError("dial host is not in allowlist")
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil || len(ips) == 0 {
+		return nil, uai.UpstreamError("resolve upstream host", err)
+	}
+	var valid []netip.Addr
+	for _, ip := range ips {
+		if err := ValidateIP(ip, c.cfg.AllowLoopbackForTesting); err != nil {
+			return nil, err
+		}
+		valid = append(valid, ip.Unmap())
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	var lastErr error
+	for _, ip := range valid {
+		conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if dErr == nil {
+			return conn, nil
+		}
+		lastErr = dErr
+	}
+	return nil, uai.UpstreamError("connect to upstream host", lastErr)
+}
+
+var safeCrossOriginRedirectHeaders = []string{
+	"Accept",
+	"Accept-Encoding",
+	"Accept-Language",
+	"User-Agent",
+	"Traceparent",
+}
+
+func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) > DefaultMaxRedirects {
+		return uai.UpstreamError("too many upstream redirects", nil)
+	}
+	prev := via[len(via)-1]
+	if strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+		return uai.UpstreamError("HTTPS downgrade redirect rejected", nil)
+	}
+	if _, err := c.ValidateURL(req.URL.String()); err != nil {
+		return err
+	}
+	if !sameOrigin(prev.URL, req.URL) {
+		clean := make(http.Header)
+		for _, hdr := range safeCrossOriginRedirectHeaders {
+			if vals := req.Header.Values(hdr); len(vals) > 0 {
+				clean[http.CanonicalHeaderKey(hdr)] = slices.Clone(vals)
+			}
+		}
+		req.Header = clean //nolint:gosec // G119: replaces req.Header with explicit non-sensitive allowlist on cross-origin redirect
+	}
+	return nil
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+}
+
+func isIdempotentRequest(req *http.Request) bool {
+	if slices.Contains([]string{http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete}, req.Method) {
+		return true
+	}
+	return req.Method == http.MethodPost && req.Header.Get("Idempotency-Key") != ""
+}
+
+func parseRetryAfter(raw string) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(raw); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+func mapHTTPStatusError(status int, hdrs http.Header) *uai.Error {
+	switch status {
+	case http.StatusUnauthorized:
+		return uai.AuthError("upstream rejected credentials", "check configured API key or token")
+	case http.StatusForbidden:
+		return uai.ForbiddenError("upstream denied access")
+	case http.StatusNotFound:
+		return uai.NotFoundError("upstream resource not found")
+	case http.StatusConflict:
+		return uai.ConflictError("upstream state conflict")
+	case http.StatusTooManyRequests:
+		return uai.RateLimitedError("upstream API rate limit exceeded", parseRetryAfter(hdrs.Get("Retry-After")))
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		return uai.UsageError(fmt.Sprintf("upstream rejected request with HTTP %d", status))
+	default:
+		return uai.UpstreamError(fmt.Sprintf("upstream returned HTTP %d", status), nil)
+	}
+}
+
+func sleepContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}

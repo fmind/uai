@@ -1,0 +1,97 @@
+{
+  "claims": [
+    {
+      "cases": [
+        {
+          "params": {},
+          "reason": null,
+          "records": [
+            {
+              "key": "idempotency_principal_isolated",
+              "value": true
+            }
+          ],
+          "status": "implemented",
+          "steps": [
+            {
+              "status": "passed",
+              "title": "Verify pre-auth /health & Server Card vs auth-gated discovery (/openapi.json, RFC 9727, /llms.txt, v0.2.0 archive)"
+            },
+            {
+              "status": "passed",
+              "title": "Verify field masks, RateLimit headers, principal-scoped Idempotency-Key, and Content-Type 415"
+            }
+          ]
+        }
+      ],
+      "declared_status": "implemented",
+      "id": "HTTP-AGENT-DISCOVERY",
+      "id_explicit": true,
+      "qualname": "TestHTTPAgentDiscoveryAndHardening",
+      "section": null,
+      "source": {
+        "path": "claim_http_test.go"
+      },
+      "status": "implemented",
+      "summary": "Serves /openapi.json, /schemas/{op}.json, /llms.txt, RFC 9727 api-catalog with profile, Agent Skills Discovery v0.2.0, HTTPMount co-mounting, explicit --public-url, authenticated private no-store caching, and opt-in principal-scoped Idempotency-Key and RateLimit middleware.",
+      "tags": [
+        "http",
+        "schema",
+        "security"
+      ],
+      "title": "api-agent emits OpenAPI 3.1.0, RFC 9457 errors, auth-aware .well-known discovery, and baseline security headers"
+    },
+    {
+      "cases": [
+        {
+          "params": {},
+          "reason": null,
+          "records": [
+            {
+              "key": "proxy_invariants_verified",
+              "value": true
+            }
+          ],
+          "status": "implemented",
+          "steps": [
+            {
+              "status": "passed",
+              "title": "Refuse non-loopback bind without inbound AuthVerifier when secrets are injected"
+            },
+            {
+              "status": "passed",
+              "title": "Enforce per-origin secret isolation, header scrubbing, HTML sandboxing, redirect stripping, and pre-mux traversal rejection"
+            }
+          ]
+        }
+      ],
+      "declared_status": "implemented",
+      "id": "HTTP-NATIVE-PROXY",
+      "id_explicit": true,
+      "qualname": "TestHTTPNativeProxyHardening",
+      "section": null,
+      "source": {
+        "path": "claim_http_test.go"
+      },
+      "status": "implemented",
+      "summary": "Rejects traversal encodings (%2e, %25, backslash, semicolon) outside ServeMux, isolates multi-origin credentials by prefix, strips Access-Control-Allow-* and Set-Cookie, disables automatic 3xx redirects, sandboxes HTML/SVG, and blocks loopback DNS rebinding and unauthenticated non-loopback credential injection.",
+      "tags": [
+        "http",
+        "proxy",
+        "security"
+      ],
+      "title": "Opt-in api-native proxy enforces pre-mux raw path checks, per-origin isolation, allowlist headers, and zero auto-redirects"
+    }
+  ],
+  "counts": {
+    "broken": 0,
+    "implemented": 2,
+    "skipped": 0,
+    "todo": 0,
+    "total": 2
+  },
+  "description": "Stdlib ServeMux + google/jsonschema-go OpenAPI 3.1.0 api-agent discovery stack and opt-in hardened api-native pass-through proxy.",
+  "schema_version": 1,
+  "slug": "http",
+  "title": "Dual HTTP Surfaces (api-agent & api-native)"
+}
