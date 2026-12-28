@@ -1,6 +1,6 @@
 # UAI (`github.com/fmind/uai`) Plan
 
-> **Status**: Phase 0, Phase 1, and Phase 2 Complete (`v0`, 15/15 `go-claims` implemented, 0 `todo`, 0 `broken`, `mise run all` green) — **Ready for Phase 3 Pilot (`fmind/data-gouv-fr-uai`)**.
+> **Status**: Phase 0, Phase 1, Phase 2, and Phase 3 Complete (`v0`, private repos `fmind/uai` + `fmind/data-gouv-fr-uai`, all living specs green).
 
 ## Goal
 
@@ -104,7 +104,7 @@ github.com/fmind/uai/
 
 ---
 
-## Phase 3: End-to-End Validation & First Pilot (`fmind/data-gouv-fr-uai`)
+## Phase 3: End-to-End Validation & First Pilot (`fmind/data-gouv-fr-uai`) (Completed)
 
 - Verify `fmind/uai` with `mise run all` (build, lint, format, `-race -shuffle=on`, coverage gates, `go-claims check` zero drift, `govulncheck`, `capslock`, `betterleaks`, `lychee`).
 - Build **`github.com/fmind/data-gouv-fr-uai`** outside `fmind/uai`, migrating the `data.gouv.fr` Catalog + Tabular client from `~/med-hur` (including binary dataset resource downloads with JSON receipts).

@@ -75,7 +75,7 @@ Generate `plugin.json`, `mcp.json`, and `server.json` via `github.com/fmind/uai/
 
 ```go
 pluginJSON, err := manifest.GeneratePluginJSON(app)
-mcpJSON, err := manifest.GenerateMCPJSON(app, app.Name, []string{"mcp", "stdio"})
+mcpJSON, err := manifest.GenerateMCPJSON(app, app.Name)
 serverJSON, err := manifest.GenerateServerJSON(app, "io.github.fmind/<service>-uai", "")
 // Assert byte equality against checked-in files via manifest.VerifyNoDrift(...)
 ```
