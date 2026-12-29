@@ -3,7 +3,7 @@ module github.com/fmind/uai
 go 1.27
 
 require (
-	github.com/fmind/go-claims v0.6.0
+	github.com/fmind/go-claims v0.7.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/jsonschema-go v0.4.4
 	github.com/modelcontextprotocol/go-sdk v1.9.1

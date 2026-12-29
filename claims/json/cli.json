@@ -94,7 +94,7 @@
     "total": 2
   },
   "description": "Deterministic JSON stdout, NDJSON streaming, runtime schema introspection, input AST merging, dry-run safety, and non-hijackable config precedence.",
-  "schema_version": 1,
+  "schema_version": 2,
   "slug": "cli",
   "title": "Agent-First CLI Surface"
 }

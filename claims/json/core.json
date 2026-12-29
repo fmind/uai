@@ -287,7 +287,7 @@
     "total": 6
   },
   "description": "Canonical error taxonomy, reserved CLI namespaces, tri-schema compilation, response byte budgets, secrets, and SSRF-safe HTTP egress.",
-  "schema_version": 1,
+  "schema_version": 2,
   "slug": "core",
   "title": "Core Contract & Primitives"
 }

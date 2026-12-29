@@ -135,7 +135,7 @@
     "total": 3
   },
   "description": "Embedded single-skill bundles, parameterized prompt templates, and deterministic Agent Plugin and MCP Registry manifests.",
-  "schema_version": 1,
+  "schema_version": 2,
   "slug": "bundles",
   "title": "Skills, Prompts & Generated Manifests"
 }

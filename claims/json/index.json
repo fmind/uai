@@ -6,10 +6,7 @@
     "todo": 0,
     "total": 15
   },
-  "formats": [
-    "json",
-    "markdown"
-  ],
+  "markdown": true,
   "modules": [
     {
       "counts": {
@@ -83,7 +80,7 @@
     }
   ],
   "open_items": [],
-  "schema_version": 1,
+  "schema_version": 2,
   "tags": [
     {
       "counts": {

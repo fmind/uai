@@ -105,7 +105,7 @@
     "total": 2
   },
   "description": "Official modelcontextprotocol/go-sdk projection across stdio and Streamable HTTP modes with OAuth 2.1 RS security and validated structuredContent.",
-  "schema_version": 1,
+  "schema_version": 2,
   "slug": "mcp",
   "title": "MCP Surface (2026-07-28 & 2025-11-25)"
 }
