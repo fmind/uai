@@ -21,8 +21,7 @@ import (
 
 	"github.com/fmind/uai"
 	"github.com/fmind/uai/httpclient"
-	"github.com/fmind/uai/internal/httpsec"
-	"github.com/fmind/uai/secrets"
+	"github.com/fmind/uai/httpsec"
 )
 
 // Default proxy payload ceilings.
@@ -66,12 +65,13 @@ type Config struct {
 	Origins                 []uai.Origin
 	ListenAddr              string
 	AllowedHosts            []string
+	AllowedOrigins          []string
 	AllowMutations          bool
 	AllowLoopbackForTesting bool
 	AllowHTTPForTesting     bool
 	MaxRequestBytes         int64
 	MaxResponseBytes        int64
-	Secrets                 *secrets.Resolver
+	Secrets                 uai.SecretLookup
 	AuthVerifier            AuthVerifier
 	Logger                  *slog.Logger
 }
@@ -117,7 +117,10 @@ func NewHandler(cfg Config) (http.Handler, error) {
 	})
 
 	handler = httpsec.RejectCompressed(handler)
-	handler = httpsec.GuardHostAndOrigin(cfg.AllowedHosts, handler)
+	handler = httpsec.GuardHostAndOriginWithOptions(httpsec.GuardOptions{
+		AllowedHosts:   cfg.AllowedHosts,
+		AllowedOrigins: cfg.AllowedOrigins,
+	}, handler)
 	handler = httpsec.PropagateTraceparent(handler)
 	handler = httpsec.BaselineHeadersMiddleware(handler)
 	return handler, nil
@@ -264,6 +267,7 @@ func makeReverseProxy(orig uai.Origin, target *url.URL, rt http.RoundTripper, cf
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
 			pr.Out.Host = target.Host
+			scrubAuthQueryParams(pr.Out.URL)
 			// Build outbound headers strictly from an explicit allowlist, ignoring Connection-nominated headers.
 			connDrop := parseConnectionTokens(pr.In.Header.Values("Connection"))
 			cleanHdrs := make(http.Header)
@@ -383,7 +387,37 @@ func originSecretFromContext(ctx context.Context) string {
 	return s
 }
 
-func resolveOriginSecret(ctx context.Context, orig uai.Origin, resolver *secrets.Resolver) (string, error) {
+var forbiddenProxyQueryAuthKeys = []string{
+	"api_key",
+	"apikey",
+	"x-api-key",
+	"access_token",
+	"token",
+	"auth",
+	"authorization",
+	"secret",
+	"password",
+	"client_secret",
+}
+
+func scrubAuthQueryParams(u *url.URL) {
+	if u == nil || u.RawQuery == "" {
+		return
+	}
+	q := u.Query()
+	changed := false
+	for k := range q {
+		if slices.Contains(forbiddenProxyQueryAuthKeys, strings.ToLower(strings.TrimSpace(k))) {
+			q.Del(k)
+			changed = true
+		}
+	}
+	if changed {
+		u.RawQuery = q.Encode()
+	}
+}
+
+func resolveOriginSecret(ctx context.Context, orig uai.Origin, resolver uai.SecretLookup) (string, error) {
 	if orig.SecretName == "" || resolver == nil {
 		return "", nil
 	}

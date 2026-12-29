@@ -47,7 +47,14 @@ type Annotations struct {
 	OpenWorld   bool `json:"open_world"`
 }
 
-// ReadOnlyAnnotations returns explicit annotations for a side-effect-free operation.
+// OpInvoker executes an operation after validation, allowing OpMiddleware to
+// wrap telemetry, caching, auditing, or billing uniformly across all surfaces.
+type OpInvoker func(ctx context.Context, op *Operation, rawInput any, opts InvokeOptions) (any, ResponseMeta, error)
+
+// OpMiddleware intercepts operation invocations across CLI, MCP, and HTTP.
+type OpMiddleware func(next OpInvoker) OpInvoker
+
+// ReadOnlyAnnotations returns explicit annotations for a side-effect-free open-world operation.
 func ReadOnlyAnnotations() Annotations {
 	return Annotations{
 		Explicit:    true,
@@ -58,7 +65,19 @@ func ReadOnlyAnnotations() Annotations {
 	}
 }
 
-// MutatingAnnotations returns explicit annotations for a state-changing operation.
+// LocalReadOnlyAnnotations returns explicit annotations for a side-effect-free
+// closed-world local operation (for example SQLite, Git, or local files).
+func LocalReadOnlyAnnotations() Annotations {
+	return Annotations{
+		Explicit:    true,
+		ReadOnly:    true,
+		Destructive: false,
+		Idempotent:  true,
+		OpenWorld:   false,
+	}
+}
+
+// MutatingAnnotations returns explicit annotations for a state-changing open-world operation.
 func MutatingAnnotations(destructive, idempotent bool) Annotations {
 	return Annotations{
 		Explicit:    true,
@@ -67,6 +86,24 @@ func MutatingAnnotations(destructive, idempotent bool) Annotations {
 		Idempotent:  idempotent,
 		OpenWorld:   true,
 	}
+}
+
+// LocalMutatingAnnotations returns explicit annotations for a state-changing
+// closed-world local operation (for example SQLite, Git, or local daemons).
+func LocalMutatingAnnotations(destructive, idempotent bool) Annotations {
+	return Annotations{
+		Explicit:    true,
+		ReadOnly:    false,
+		Destructive: destructive,
+		Idempotent:  idempotent,
+		OpenWorld:   false,
+	}
+}
+
+// ClosedWorld returns a copy of a with OpenWorld set to false.
+func (a Annotations) ClosedWorld() Annotations {
+	a.OpenWorld = false
+	return a
 }
 
 // AuthMode specifies whether an operation requires upstream or inbound credentials.
@@ -100,16 +137,17 @@ type Origin struct {
 type Example struct {
 	Name   string `json:"name"`
 	Input  any    `json:"input"`
-	Output any    `json:"output"`
+	Output any    `json:"output,omitempty"`
 }
 
-// ResponseMeta carries optional out-of-band HTTP cache, rate-limit, and warning
-// metadata attached by handlers without polluting pure domain SDK Out structs.
+// ResponseMeta carries optional out-of-band HTTP cache, rate-limit, auth, and
+// warning metadata attached by handlers without polluting pure domain SDK Out structs.
 type ResponseMeta struct {
 	ETag              string
 	CacheMaxAge       time.Duration
 	UpstreamRateLimit string
 	Warnings          []string
+	Authenticated     bool
 }
 
 type responseMetaKey struct{}
@@ -120,11 +158,37 @@ func WithResponseMeta(ctx context.Context) (context.Context, *ResponseMeta) {
 	return context.WithValue(ctx, responseMetaKey{}, meta), meta
 }
 
-// SetResponseMeta writes meta into the context slot if present.
+// SetResponseMeta writes meta into the context slot if present, preserving any
+// Authenticated signal already recorded by secret resolution.
 func SetResponseMeta(ctx context.Context, meta ResponseMeta) {
 	if slot, ok := ctx.Value(responseMetaKey{}).(*ResponseMeta); ok && slot != nil {
+		wasAuth := slot.Authenticated
 		*slot = meta
+		if wasAuth {
+			slot.Authenticated = true
+		}
 	}
+}
+
+type trackingSecretLookup struct {
+	inner SecretLookup
+	meta  *ResponseMeta
+}
+
+func (t *trackingSecretLookup) Get(ctx context.Context, name string) (string, bool, error) {
+	val, ok, err := t.inner.Get(ctx, name)
+	if ok && err == nil && t.meta != nil {
+		t.meta.Authenticated = true
+	}
+	return val, ok, err
+}
+
+func (t *trackingSecretLookup) Require(ctx context.Context, name string) (string, error) {
+	val, err := t.inner.Require(ctx, name)
+	if err == nil && t.meta != nil {
+		t.meta.Authenticated = true
+	}
+	return val, err
 }
 
 // OpSpec configures a typed operation registered via Handle.
@@ -185,18 +249,30 @@ type Operation struct {
 	OutputResolved *jsonschema.Resolved
 	DryRunSchema   *jsonschema.Schema
 
+	app       *App
 	inputType reflect.Type
 	invokeFn  func(ctx context.Context, raw any, dryRun bool) (any, error)
 }
 
-// Invoke validates rawInput against InputSchema, enforces operation timeout,
-// executes either DryRun or Handler, sanitizes untrusted display strings,
+// Invoke applies schema defaults, validates rawInput against InputSchema,
+// runs registered App middlewares, enforces operation timeout, executes either
+// DryRun or Handler, validates output, sanitizes untrusted display strings,
 // applies optional field masks, and enforces MaxResponseBytes.
 func (op *Operation) Invoke(ctx context.Context, rawInput any, opts InvokeOptions) (any, ResponseMeta, error) {
-	if rawInput == nil {
-		rawInput = map[string]any{}
+	var chain OpInvoker = op.invokeCore
+	if op.app != nil && len(op.app.middlewares) > 0 {
+		for _, mw := range slices.Backward(op.app.middlewares) {
+			if mw != nil {
+				chain = mw(chain)
+			}
+		}
 	}
-	if err := ValidateValue(op.InputSchema, op.InputResolved, rawInput); err != nil {
+	return chain(ctx, op, rawInput, opts)
+}
+
+func (op *Operation) invokeCore(ctx context.Context, _ *Operation, rawInput any, opts InvokeOptions) (any, ResponseMeta, error) {
+	input := prepareOperationInput(rawInput, op.InputResolved)
+	if err := ValidateValue(op.InputSchema, op.InputResolved, input); err != nil {
 		return nil, ResponseMeta{}, err
 	}
 	if opts.DryRun && !op.HasDryRun {
@@ -213,8 +289,11 @@ func (op *Operation) Invoke(ctx context.Context, rawInput any, opts InvokeOption
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	runCtx, metaSlot := WithResponseMeta(runCtx)
+	if sec := SecretsFromContext(runCtx); sec != nil {
+		runCtx = WithSecrets(runCtx, &trackingSecretLookup{inner: sec, meta: metaSlot})
+	}
 
-	res, err := op.invokeFn(runCtx, rawInput, opts.DryRun)
+	res, err := op.invokeFn(runCtx, input, opts.DryRun)
 	if err != nil {
 		return nil, *metaSlot, NormalizePrivateLookup(err, op.TenantPrivate)
 	}
@@ -223,8 +302,8 @@ func (op *Operation) Invoke(ctx context.Context, rawInput any, opts InvokeOption
 	if err != nil {
 		return nil, *metaSlot, RuntimeError("marshal operation result", err)
 	}
-	var generic any
-	if err := json.Unmarshal(rawOut, &generic); err != nil {
+	generic, err := DecodeExactJSON(rawOut)
+	if err != nil {
 		return nil, *metaSlot, RuntimeError("normalize operation result", err)
 	}
 	if !opts.SkipSanitize {
@@ -239,12 +318,14 @@ func (op *Operation) Invoke(ctx context.Context, rawInput any, opts InvokeOption
 			return nil, *metaSlot, err
 		}
 	}
-	if opts.MaxResponseBytes < 0 {
-		return nil, *metaSlot, UsageError("max_bytes must be a positive integer")
+	if !opts.DryRun && op.OutputResolved != nil {
+		if err := op.OutputResolved.Validate(generic); err != nil {
+			return nil, *metaSlot, RuntimeError("operation output violated declared outputSchema", err)
+		}
 	}
-	maxBytes := opts.MaxResponseBytes
-	if maxBytes == 0 || (op.MaxResponseBytes > 0 && maxBytes > op.MaxResponseBytes) {
-		maxBytes = op.MaxResponseBytes
+	maxBytes, err := resolveMaxBytes(opts.MaxResponseBytes, op.MaxResponseBytes)
+	if err != nil {
+		return nil, *metaSlot, err
 	}
 	if !opts.DryRun && maxBytes > 0 {
 		generic, err = EnforceMapPageByteBudget(generic, maxBytes)
@@ -253,6 +334,35 @@ func (op *Operation) Invoke(ctx context.Context, rawInput any, opts InvokeOption
 		}
 	}
 	return generic, *metaSlot, nil
+}
+
+func prepareOperationInput(rawInput any, res *jsonschema.Resolved) any {
+	if rawInput == nil {
+		rawInput = map[string]any{}
+	}
+	m, ok := rawInput.(map[string]any)
+	if !ok {
+		return rawInput
+	}
+	cloned := cloneJSONMap(m)
+	if res != nil {
+		_ = res.ApplyDefaults(&cloned)
+	}
+	return cloned
+}
+
+func resolveMaxBytes(requested, defaultBudget int) (int, error) {
+	if requested < 0 {
+		return 0, UsageError("max_bytes must be a positive integer")
+	}
+	if requested == 0 {
+		return defaultBudget, nil
+	}
+	ceiling := max(defaultBudget, MaxResponseBytesCeiling)
+	if requested > ceiling {
+		return 0, UsageError(fmt.Sprintf("max_bytes exceeds maximum allowed ceiling of %d bytes", ceiling))
+	}
+	return requested, nil
 }
 
 // extractPathParams returns parameter names declared as {name} in httpPath.

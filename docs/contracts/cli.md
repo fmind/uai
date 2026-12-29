@@ -11,7 +11,9 @@ Domain operations mount directly at the root for short, token-efficient Unix erg
 <tool> mcp stdio                         # Local MCP server over stdio
 <tool> mcp http [--mode stateless-json|streamable-sse|stateful]
 <tool> api agent                         # Curated agent HTTP API (OpenAPI 3.1.0, .well-known, llms.txt)
-<tool> api native                        # Hardened upstream pass-through proxy (opt-in)
+<tool> api native                        # Hardened upstream pass-through proxy
+<tool> utcp [--base-url <url>]           # Deterministic UTCP JSON manual
+<tool> manifest [generate|check]         # Agent Plugins 1.1.0 & MCP Registry server.json
 <tool> skill [show|list|export|check]    # Embedded Agent Skill
 <tool> prompt [list|schema|render|check] # Embedded Prompts
 <tool> schema [op-id]                    # Runtime JSON Schema 2020-12 introspection
@@ -19,7 +21,7 @@ Domain operations mount directly at the root for short, token-efficient Unix erg
 <tool> --version / --help                # Side-effect-free metadata
 ```
 
-- **Reserved root names**: `mcp`, `api`, `skill`, `prompt`, `schema`, `completion`, `help`, `version`. `App.Validate()` fails fast if a domain resource collides with any reserved name.
+- **Reserved root names**: `api`, `completion`, `help`, `manifest`, `mcp`, `prompt`, `schema`, `skill`, `utcp`, `version`. `App.Validate()` fails fast if a domain resource collides with any reserved name.
 - **Extensible mounting**: Future `runner.Surface` plugins (such as `utcp`) register cleanly as peer top-level protocol groups (and sibling subcommands like `api agent` and `api native` merge cleanly under their shared parent group).
 
 ## 2. Output Format (Locked: Compact Deterministic JSON Default)

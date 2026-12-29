@@ -48,25 +48,32 @@ func buildTestMCPApp(t *testing.T) *uai.App {
 
 	app := uai.NewApp("data-gouv-fr", "0.1.0", "data.gouv.fr MCP test service")
 	app.Homepage = "https://github.com/fmind/data-gouv-fr-uai"
+	app.Repository = app.Homepage
 	app.SkillFS = fstest.MapFS{
-		"skills/data-gouv-fr/SKILL.md": {Data: []byte("---\nname: data-gouv-fr\ndescription: Query data.gouv.fr safely.\n---\n# data.gouv.fr\n")},
+		"skills/data-gouv-fr/SKILL.md":        {Data: []byte("---\nname: data-gouv-fr\ndescription: Query data.gouv.fr safely.\n---\n# data.gouv.fr\n")},
+		"skills/data-gouv-fr/assets/cfg.json": {Data: []byte(`{"limit":20}` + "\n")},
 	}
 	app.PromptsFS = fstest.MapFS{
 		"prompts/inspect.md": {Data: []byte("---\nname: inspect\ntitle: Inspect\ndescription: Inspect dataset\narguments:\n  - name: id\n    description: Dataset ID\n    required: true\n---\nInspect {{.id}}\n")},
 	}
 	if err := uai.Handle(app, uai.OpSpec[getIn, getOut]{
-		ID:             "datasets.get",
-		Summary:        "Fetch dataset metadata",
-		CLIPath:        []string{"datasets", "get"},
-		HTTPMethod:     http.MethodGet,
-		HTTPPath:       "/v1/datasets/{id}",
-		Annotations:    uai.ReadOnlyAnnotations(),
-		Auth:           uai.AuthSpec{Mode: uai.AuthOptional, Scopes: []string{"datasets:read"}},
-		SupportsFields: true,
-		KeepRequired:   []string{"id"},
-	}, func(_ context.Context, in getIn) (getOut, error) {
+		ID:               "datasets.get",
+		Summary:          "Fetch dataset metadata",
+		CLIPath:          []string{"datasets", "get"},
+		HTTPMethod:       http.MethodGet,
+		HTTPPath:         "/v1/datasets/{id}",
+		Annotations:      uai.ReadOnlyAnnotations(),
+		Auth:             uai.AuthSpec{Mode: uai.AuthOptional, Scopes: []string{"datasets:read"}},
+		SupportsFields:   true,
+		KeepRequired:     []string{"id"},
+		MaxResponseBytes: 4096,
+	}, func(ctx context.Context, in getIn) (getOut, error) {
+		uai.ReportProgress(ctx, 1, 1, "fetched dataset")
 		if in.ID == "missing" {
 			return getOut{}, uai.NotFoundError("dataset not found")
+		}
+		if in.ID == "huge" {
+			return getOut{ID: in.ID, Title: "DVF", Notes: strings.Repeat("z", 8192)}, nil
 		}
 		return getOut{ID: in.ID, Title: "DVF" + string(rune(0xE0041)), Notes: "large-notes"}, nil
 	}); err != nil {
@@ -79,6 +86,12 @@ func buildTestMCPApp(t *testing.T) *uai.App {
 		HTTPMethod:  http.MethodDelete,
 		HTTPPath:    "/v1/datasets/{id}",
 		Annotations: uai.MutatingAnnotations(true, true),
+		DryRun: func(_ context.Context, in delIn) (uai.DryRunResult, error) {
+			return uai.DryRunResult{
+				DryRun:         true,
+				PlannedActions: []uai.DryRunAction{{Action: "DELETE", Target: in.ID, Summary: "delete dataset"}},
+			}, nil
+		},
 	}, func(_ context.Context, _ delIn) (delOut, error) {
 		return delOut{Deleted: true}, nil
 	}); err != nil {
@@ -146,6 +159,55 @@ func TestMCPTransportsAndHTTPModes(t *testing.T) {
 				if !strings.Contains(string(raw), `"title":"DVF"`) || strings.Contains(string(raw), `"notes"`) || uai.HasUnsafeUnicode(string(raw)) {
 					c.Fatalf("unexpected projected/sanitized structuredContent: %s", raw)
 				}
+			}
+			// Deprecated 2024-11-05 protocol version MUST be excluded from SupportedProtocolVersions and rejected with 400 on HTTP header.
+			for _, v := range uaimcp.SupportedProtocolVersions() {
+				if v == "2024-11-05" {
+					c.Fatal("SupportedProtocolVersions() must exclude deprecated 2024-11-05")
+				}
+			}
+			oldReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL, strings.NewReader(`{"jsonrpc":"2.0","id":8,"method":"tools/list","params":{}}`))
+			oldReq.Header.Set("Content-Type", "application/json")
+			oldReq.Header.Set("Accept", "application/json, text/event-stream")
+			oldReq.Header.Set("Mcp-Protocol-Version", "2024-11-05")
+			oldResp, err := ts.Client().Do(oldReq)
+			if err != nil {
+				c.Fatal(err)
+			}
+			_ = oldResp.Body.Close()
+			if oldResp.StatusCode != http.StatusBadRequest {
+				c.Fatalf("expected 400 for deprecated MCP-Protocol-Version 2024-11-05, got %d", oldResp.StatusCode)
+			}
+			// SEP-2640 skills/list and skills/get work over Streamable HTTP (2026-07-28).
+			skillsReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL, strings.NewReader(`{"jsonrpc":"2.0","id":9,"method":"skills/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`))
+			skillsReq.Header.Set("Content-Type", "application/json")
+			skillsReq.Header.Set("Accept", "application/json, text/event-stream")
+			skillsReq.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+			skillsReq.Header.Set("Mcp-Method", "skills/list")
+			sResp, err := ts.Client().Do(skillsReq)
+			if err != nil {
+				c.Fatal(err)
+			}
+			var sBuf bytes.Buffer
+			_, _ = sBuf.ReadFrom(sResp.Body)
+			_ = sResp.Body.Close()
+			if sResp.StatusCode != http.StatusOK || !strings.Contains(sBuf.String(), `"resultType":"complete"`) || !strings.Contains(sBuf.String(), `"skill://data-gouv-fr"`) {
+				c.Fatalf("expected SEP-2640 skills/list result, got %d %s", sResp.StatusCode, sBuf.String())
+			}
+			getSkillReq, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL, strings.NewReader(`{"jsonrpc":"2.0","id":10,"method":"skills/get","params":{"uri":"skill://data-gouv-fr","_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}`))
+			getSkillReq.Header.Set("Content-Type", "application/json")
+			getSkillReq.Header.Set("Accept", "application/json, text/event-stream")
+			getSkillReq.Header.Set("Mcp-Protocol-Version", "2026-07-28")
+			getSkillReq.Header.Set("Mcp-Method", "skills/get")
+			gsResp, err := ts.Client().Do(getSkillReq)
+			if err != nil {
+				c.Fatal(err)
+			}
+			var gsBuf bytes.Buffer
+			_, _ = gsBuf.ReadFrom(gsResp.Body)
+			_ = gsResp.Body.Close()
+			if gsResp.StatusCode != http.StatusOK || !strings.Contains(gsBuf.String(), `"frontmatter"`) || !strings.Contains(gsBuf.String(), `"skill://data-gouv-fr/SKILL.md"`) {
+				c.Fatalf("expected SEP-2640 skills/get result, got %d %s", gsResp.StatusCode, gsBuf.String())
 			}
 			c.Record("stateless_json_versions_verified", []string{"2026-07-28", "2025-11-25"})
 		})
@@ -302,19 +364,59 @@ func TestMCPSecurityAndStructuredOutputs(t *testing.T) {
 			defer func() { _ = session.Close() }()
 
 			toolsRes, err := session.ListTools(t.Context(), nil)
-			if err != nil || len(toolsRes.Tools) != 1 || toolsRes.Tools[0].Name != "data_gouv_fr_datasets_get" {
-				c.Fatalf("expected only read-only tool in tools/list, got %+v (err=%v)", toolsRes, err)
+			if err != nil || len(toolsRes.Tools) != 2 {
+				c.Fatalf("expected read-only tool + read-only dry_run preview tool, got %+v (err=%v)", toolsRes, err)
+			}
+			// Verify Tool.Title and read-only <tool>_dry_run preview execution.
+			var sawMain, sawDryRun bool
+			for _, tool := range toolsRes.Tools {
+				if tool.Title == "" {
+					c.Fatalf("tool %q missing Title", tool.Name)
+				}
+				if tool.Name == "data_gouv_fr_datasets_get" {
+					sawMain = true
+				}
+				if tool.Name == "data_gouv_fr_datasets_delete_dry_run" {
+					sawDryRun = true
+				}
+			}
+			if !sawMain || !sawDryRun {
+				c.Fatalf("expected main read-only tool and delete_dry_run preview tool: %+v", toolsRes.Tools)
+			}
+			dryRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "data_gouv_fr_datasets_delete_dry_run", Arguments: map[string]any{"id": "ds-9"}})
+			if err != nil || dryRes.IsError || len(dryRes.Content) == 0 {
+				c.Fatalf("expected delete_dry_run preview success, got res=%+v err=%v", dryRes, err)
+			}
+			dryText, ok := dryRes.Content[0].(*sdkmcp.TextContent)
+			if !ok || !strings.Contains(dryText.Text, `"dry_run":true`) {
+				c.Fatalf("unexpected delete_dry_run content: %+v", dryRes.Content[0])
 			}
 			// Direct call to disabled mutating tool or unknown tool returns JSON-RPC error.
 			if _, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "data_gouv_fr_datasets_delete", Arguments: map[string]any{"id": "1"}}); err == nil {
 				c.Fatal("expected direct call to disabled mutating tool to fail")
 			}
-			// Domain not_found returns CallToolResult{IsError: true} with structured error_code.
+			// Domain not_found AND runtime output byte-budget overflow return CallToolResult{IsError: true} (NOT -32602).
 			nfRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "data_gouv_fr_datasets_get", Arguments: map[string]any{"id": "missing"}})
 			if err != nil || !nfRes.IsError {
 				c.Fatalf("expected isError:true for not_found, got res=%+v err=%v", nfRes, err)
 			}
-			// Read skill:// resource and render MCP prompt.
+			hugeRes, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{Name: "data_gouv_fr_datasets_get", Arguments: map[string]any{"id": "huge"}})
+			if err != nil || !hugeRes.IsError {
+				c.Fatalf("expected isError:true (not -32602) on output max_bytes overflow, got res=%+v err=%v", hugeRes, err)
+			}
+			// Read skill:// resources with real MIME type and Size metadata.
+			resList, err := session.ListResources(t.Context(), nil)
+			if err != nil || len(resList.Resources) != 2 {
+				c.Fatalf("expected 2 skill:// resources, got %+v err=%v", resList, err)
+			}
+			for _, r := range resList.Resources {
+				if r.Size <= 0 {
+					c.Fatalf("expected positive Resource.Size on %s", r.URI)
+				}
+				if strings.HasSuffix(r.URI, ".json") && r.MIMEType != "application/json" {
+					c.Fatalf("expected application/json MIME on %s, got %q", r.URI, r.MIMEType)
+				}
+			}
 			resRead, err := session.ReadResource(t.Context(), &sdkmcp.ReadResourceParams{URI: "skill://data-gouv-fr/SKILL.md"})
 			if err != nil || len(resRead.Contents) == 0 || !strings.Contains(resRead.Contents[0].Text, "# data.gouv.fr") {
 				c.Fatalf("expected skill:// resource, got %+v err=%v", resRead, err)
@@ -323,9 +425,14 @@ func TestMCPSecurityAndStructuredOutputs(t *testing.T) {
 			if err != nil || len(pRes.Messages) == 0 {
 				c.Fatalf("expected rendered MCP prompt, got %+v err=%v", pRes, err)
 			}
+			// SEP-2127 Final Server Card: remotes[].supportedProtocolVersions, reverse-DNS name, omits authentication when unconfigured.
 			card, err := srv.RenderServerCard("https://mcp.example.com")
-			if err != nil || !strings.Contains(string(card), uaimcp.ServerCardSchema) {
-				c.Fatalf("unexpected server card: %s err=%v", card, err)
+			if err != nil || !strings.Contains(string(card), uaimcp.ServerCardSchema) || !strings.Contains(string(card), `"supportedProtocolVersions"`) || !strings.Contains(string(card), `"io.github.fmind/data-gouv-fr-uai"`) || strings.Contains(string(card), `"authentication"`) {
+				c.Fatalf("unexpected SEP-2127 server card: %s err=%v", card, err)
+			}
+			aiCat, err := srv.RenderAICatalog("https://mcp.example.com")
+			if err != nil || !strings.Contains(string(aiCat), "https://mcp.example.com/mcp/server-card") {
+				c.Fatalf("unexpected ai-catalog.json: %s err=%v", aiCat, err)
 			}
 		})
 

@@ -5,21 +5,26 @@ package runner
 
 import (
 	"context"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
+	"text/tabwriter"
+	"time"
 
 	"github.com/urfave/cli/v3"
 
 	"github.com/fmind/uai"
+	"github.com/fmind/uai/httpsec"
 	"github.com/fmind/uai/internal/safeyaml"
 	"github.com/fmind/uai/logx"
 	"github.com/fmind/uai/secrets"
@@ -50,20 +55,75 @@ type IO struct {
 // Runtime carries validated app metadata, streams, logging, secrets, and
 // safe configuration state shared across mounted surfaces.
 type Runtime struct {
-	App          *uai.App
-	EnvPrefix    string
-	Stdin        io.Reader
-	Stdout       io.Writer
-	Stderr       io.Writer
-	Redactor     *logx.Redactor
-	Logger       *slog.Logger
-	Config       map[string]any
-	ConfigDir    string
-	LookupEnv    func(string) (string, bool)
-	Secrets      *secrets.Resolver
-	FormatText   bool
-	NoInput      bool
-	ColorEnabled bool
+	App            *uai.App
+	EnvPrefix      string
+	Stdin          io.Reader
+	Stdout         io.Writer
+	Stderr         io.Writer
+	Redactor       *logx.Redactor
+	Logger         *slog.Logger
+	Config         map[string]any
+	ConfigDir      string
+	LookupEnv      func(string) (string, bool)
+	Secrets        *secrets.Resolver
+	FormatText     bool
+	NoInput        bool
+	ColorEnabled   bool
+	DefaultTimeout time.Duration
+
+	unknownCmdErr *uai.Error
+}
+
+// EnableServerLogging switches rt.Logger to JSON structured logs at LevelInfo
+// (unless the user explicitly configured --log-level) for long-running HTTP
+// and MCP server modes.
+func (rt *Runtime) EnableServerLogging(c *cli.Command) {
+	if rt == nil {
+		return
+	}
+	lvl := slog.LevelInfo
+	if c != nil && c.Root().IsSet("log-level") {
+		if parsed, ok := parseLogLevel(c.Root().String("log-level")); ok {
+			lvl = parsed
+		}
+	}
+	rt.Logger = logx.NewLogger(rt.Stderr, logx.Options{Level: lvl, JSON: true, Redactor: rt.Redactor})
+}
+
+// ServeHTTP serves handler on addr with UAI's hardened timeouts, h2c support,
+// and graceful shutdown so custom surfaces share the exact server baseline.
+func ServeHTTP(ctx context.Context, addr string, handler http.Handler) error {
+	return httpsec.ServeGraceful(ctx, addr, handler)
+}
+
+// WriteOutput writes val to rt.Stdout honoring --format, --pretty, and ANSI
+// color settings (never emitting ANSI escapes in JSON mode).
+func WriteOutput(rt *Runtime, c *cli.Command, val any) error {
+	if rt.FormatText || (c != nil && c.Root().String("format") == "text") {
+		return writeTextOutput(rt.Stdout, val, rt.ColorEnabled)
+	}
+	var raw []byte
+	var err error
+	if c != nil && c.Root().Bool("pretty") {
+		raw, err = json.Marshal(val, json.Deterministic(true), jsontext.WithIndent("  "))
+	} else {
+		raw, err = json.Marshal(val, json.Deterministic(true))
+	}
+	if err != nil {
+		return uai.RuntimeError("marshal JSON output", err)
+	}
+	_, err = rt.Stdout.Write(append(raw, '\n'))
+	return err
+}
+
+// WriteJSONLine writes one compact deterministic JSON line to w.
+func WriteJSONLine(w io.Writer, val any) error {
+	raw, err := json.Marshal(val, json.Deterministic(true))
+	if err != nil {
+		return uai.RuntimeError("marshal JSONL item", err)
+	}
+	_, err = w.Write(append(raw, '\n'))
+	return err
 }
 
 // SignalContext returns a context canceled on SIGINT or SIGTERM, restoring
@@ -132,6 +192,9 @@ func Execute(ctx context.Context, app *uai.App, args []string, ioCfg IO, surface
 	}
 
 	err = cmd.Run(ctx, args)
+	if err == nil && rt.unknownCmdErr != nil {
+		err = rt.unknownCmdErr
+	}
 	return MapExitError(ctx, rt, err)
 }
 
@@ -150,7 +213,7 @@ func Build(rt *Runtime, surfaces ...Surface) (*cli.Command, error) {
 			return uai.UsageError(err.Error())
 		},
 		CommandNotFound: func(_ context.Context, _ *cli.Command, cmdName string) {
-			writeError(rt, uai.UsageError(fmt.Sprintf("unknown command %q", cmdName)))
+			rt.unknownCmdErr = uai.UsageError(fmt.Sprintf("unknown command %q", cmdName))
 		},
 		Flags: []cli.Flag{
 			&cli.StringFlag{
@@ -256,9 +319,38 @@ func initRuntime(ctx context.Context, rt *Runtime, c *cli.Command) (context.Cont
 	if err := loadSafeConfig(rt, c.String("config"), cfgDir); err != nil {
 		return ctx, err
 	}
+	applyConfigDefaults(rt, c)
 	ctx = uai.WithSecrets(ctx, rt.Secrets)
 	ctx = uai.WithLogger(ctx, rt.Logger)
 	return ctx, nil
+}
+
+func applyConfigDefaults(rt *Runtime, c *cli.Command) {
+	if len(rt.Config) == 0 {
+		return
+	}
+	if !c.IsSet("format") {
+		if f, ok := rt.Config["format"].(string); ok {
+			if strings.EqualFold(strings.TrimSpace(f), "text") {
+				rt.FormatText = true
+				rt.ColorEnabled = resolveColorEnabled(rt, c)
+			}
+		}
+	}
+	if !c.IsSet("log-level") {
+		if rawLvl, ok := rt.Config["log_level"].(string); ok {
+			if lvl, valid := parseLogLevel(rawLvl); valid {
+				rt.Logger = logx.NewLogger(rt.Stderr, logx.Options{Level: lvl, Redactor: rt.Redactor})
+			}
+		}
+	}
+	if !c.IsSet("timeout") {
+		if rawDur, ok := rt.Config["timeout"].(string); ok {
+			if d, err := time.ParseDuration(strings.TrimSpace(rawDur)); err == nil && d > 0 {
+				rt.DefaultTimeout = d
+			}
+		}
+	}
 }
 
 func resolveColorEnabled(rt *Runtime, c *cli.Command) bool {
@@ -316,6 +408,9 @@ func mountSurfaces(root *cli.Command, rt *Runtime, surfaces []Surface) error {
 // MapExitError converts execution errors and signal causes to semantic exit
 // codes while emitting redacted stderr envelopes.
 func MapExitError(ctx context.Context, rt *Runtime, err error) int {
+	if err == nil && rt != nil && rt.unknownCmdErr != nil {
+		err = rt.unknownCmdErr
+	}
 	if err == nil || errors.Is(err, syscall.EPIPE) {
 		return uai.ExitOK
 	}
@@ -463,4 +558,56 @@ func parseLogLevel(raw string) (slog.Level, bool) {
 func toEnvPrefix(name string) string {
 	upper := strings.ToUpper(strings.TrimSpace(name))
 	return strings.NewReplacer("-", "_", ".", "_", " ", "_").Replace(upper)
+}
+
+func writeTextOutput(w io.Writer, val any, color bool) error {
+	tw := tabwriter.NewWriter(w, 0, 2, 2, ' ', 0)
+	formatKey := func(k string) string {
+		esc := uai.EscapeTTYText(k)
+		if color {
+			return "\x1b[1m" + esc + "\x1b[0m"
+		}
+		return esc
+	}
+	switch x := val.(type) {
+	case map[string]any:
+		if items, ok := x["items"].([]any); ok {
+			for i, item := range items {
+				if m, ok := item.(map[string]any); ok {
+					writeMapRow(tw, i, m, formatKey)
+				} else {
+					_, _ = fmt.Fprintf(tw, "%d\t%s\n", i+1, uai.EscapeTTYText(fmt.Sprint(item)))
+				}
+			}
+			if trunc, _ := x["truncated"].(bool); trunc {
+				_, _ = fmt.Fprintln(tw, "(truncated; refine --limit or --fields)")
+			}
+			return tw.Flush()
+		}
+		for _, k := range sortedMapKeys(x) {
+			_, _ = fmt.Fprintf(tw, "%s\t%s\n", formatKey(k), uai.EscapeTTYText(fmt.Sprint(x[k])))
+		}
+		return tw.Flush()
+	default:
+		_, err := fmt.Fprintln(w, uai.EscapeTTYText(fmt.Sprint(val)))
+		return err
+	}
+}
+
+func writeMapRow(tw *tabwriter.Writer, idx int, m map[string]any, formatKey func(string) string) {
+	keys := sortedMapKeys(m)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, formatKey(k)+"="+uai.EscapeTTYText(fmt.Sprint(m[k])))
+	}
+	_, _ = fmt.Fprintf(tw, "%d\t%s\n", idx+1, strings.Join(parts, "\t"))
+}
+
+func sortedMapKeys(m map[string]any) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	return keys
 }

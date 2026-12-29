@@ -27,15 +27,17 @@ type App struct {
 	AuthorEmail string
 	AuthorURL   string
 	Keywords    []string
+	Groups      map[string]string
 	Origins     []Origin
 	SkillFS     fs.FS
 	PromptsFS   fs.FS
 
-	ops     []*Operation
-	byID    map[string]*Operation
-	byCLI   map[string]*Operation
-	byRoute map[string]*Operation
-	regErrs []error
+	ops         []*Operation
+	byID        map[string]*Operation
+	byCLI       map[string]*Operation
+	byRoute     map[string]*Operation
+	middlewares []OpMiddleware
+	regErrs     []error
 }
 
 // NewApp constructs a new App with initialized lookup maps.
@@ -110,11 +112,17 @@ func Handle[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out
 		maxBytes = DefaultMaxResponseBytes
 	}
 
+	id := strings.TrimSpace(spec.ID)
+	cliPath := slices.Clone(spec.CLIPath)
+	if spec.CLIPath == nil && id != "" {
+		cliPath = strings.Split(id, ".")
+	}
+
 	op := &Operation{
-		ID:               strings.TrimSpace(spec.ID),
+		ID:               id,
 		Summary:          strings.TrimSpace(spec.Summary),
 		Description:      strings.TrimSpace(spec.Description),
-		CLIPath:          slices.Clone(spec.CLIPath),
+		CLIPath:          cliPath,
 		HTTPMethod:       method,
 		HTTPPath:         strings.TrimSpace(spec.HTTPPath),
 		PathParams:       extractPathParams(spec.HTTPPath),
@@ -134,6 +142,7 @@ func Handle[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out
 		OutputSchema:     outSchema,
 		OutputResolved:   outRes,
 		DryRunSchema:     dryRunSchema,
+		app:              app,
 		inputType:        inType,
 		invokeFn: func(ctx context.Context, raw any, dryRun bool) (any, error) {
 			in, decErr := decodeTypedInput[In](raw)
@@ -152,6 +161,39 @@ func Handle[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out
 		return err
 	}
 	return nil
+}
+
+// HandleRead registers a read-only operation with explicit ReadOnlyAnnotations
+// (and auto-derived CLIPath from ID when omitted).
+func HandleRead[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out]) error {
+	if !spec.Annotations.Explicit {
+		spec.Annotations = ReadOnlyAnnotations()
+	}
+	if spec.HTTPMethod == "" {
+		spec.HTTPMethod = http.MethodGet
+	}
+	return Handle(app, spec, handler)
+}
+
+// HandleWrite registers a mutating operation with explicit destructive and
+// idempotent flags (and POST default when HTTPMethod is omitted).
+func HandleWrite[In, Out any](app *App, destructive, idempotent bool, spec OpSpec[In, Out], handler Handler[In, Out]) error {
+	if !spec.Annotations.Explicit {
+		spec.Annotations = MutatingAnnotations(destructive, idempotent)
+	}
+	if spec.HTTPMethod == "" {
+		spec.HTTPMethod = http.MethodPost
+	}
+	return Handle(app, spec, handler)
+}
+
+// Use appends operation middlewares invoked in registration order across CLI,
+// MCP, and HTTP without adding external dependencies to core uai.
+func (a *App) Use(mw ...OpMiddleware) {
+	if a == nil {
+		return
+	}
+	a.middlewares = append(a.middlewares, mw...)
 }
 
 // Operations returns a defensive slice of all registered operations in
@@ -253,6 +295,11 @@ func validateOperation(op *Operation) []error {
 	}
 	if len(op.CLIPath) > 0 && IsReservedRootCommand(op.CLIPath[0]) {
 		errs = append(errs, fmt.Errorf("operation %q: CLI root %q shadows a reserved UAI command", op.ID, op.CLIPath[0]))
+	}
+	if op.SupportsFields && op.InputSchema != nil {
+		if _, collides := op.InputSchema.Properties["fields"]; collides {
+			errs = append(errs, fmt.Errorf("operation %q: input property %q collides with reserved projection parameter when SupportsFields is true", op.ID, "fields"))
+		}
 	}
 	for _, param := range op.PathParams {
 		if _, ok := op.InputSchema.Properties[param]; !ok {

@@ -14,7 +14,7 @@ import (
 // buildOpenAPI310 emits a deterministic OpenAPI 3.1.0 document directly from
 // uai.App and google/jsonschema-go, auto-partitioning path/query parameters
 // from body schemas with zero dual-engine drift.
-func buildOpenAPI310(app *uai.App, publicURL string, allowMutations bool) ([]byte, error) {
+func buildOpenAPI310(app *uai.App, cfg Config, hasPrompts bool) ([]byte, error) {
 	title := app.Title
 	if title == "" {
 		title = app.Name
@@ -26,17 +26,52 @@ func buildOpenAPI310(app *uai.App, publicURL string, allowMutations bool) ([]byt
 	components := map[string]any{
 		"ErrorEnvelope": errSchema,
 	}
-	paths := make(map[string]map[string]any)
+	paths := map[string]map[string]any{
+		"/health": {
+			"get": map[string]any{
+				"operationId": "health",
+				"summary":     "Service liveness check",
+				"responses": map[string]any{
+					"200": map[string]any{
+						"description": "Service is healthy",
+						"content": map[string]any{
+							"application/json": map[string]any{
+								"schema": map[string]any{"type": "object"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
 
+	needsBearer := cfg.AuthVerifier != nil
 	for _, op := range app.Operations() {
-		if op.HTTPPath == "" || (!op.Annotations.ReadOnly && !allowMutations) {
+		if op.HTTPPath == "" || (!op.Annotations.ReadOnly && !cfg.AllowMutations) {
 			continue
 		}
-		opDoc := buildOpenAPIOperation(op, components)
+		if op.Auth.Mode == uai.AuthRequired || len(op.Auth.Scopes) > 0 {
+			needsBearer = true
+		}
+		opDoc := buildOpenAPIOperation(op, components, cfg.IdempotencyStore != nil)
 		if paths[op.HTTPPath] == nil {
 			paths[op.HTTPPath] = make(map[string]any)
 		}
 		paths[op.HTTPPath][strings.ToLower(op.HTTPMethod)] = opDoc
+	}
+	if hasPrompts {
+		addOpenAPIPromptPaths(paths)
+	}
+
+	compObj := map[string]any{"schemas": components}
+	if needsBearer {
+		compObj["securitySchemes"] = map[string]any{
+			"bearerAuth": map[string]any{
+				"type":         "http",
+				"scheme":       "bearer",
+				"bearerFormat": "JWT",
+			},
+		}
 	}
 
 	doc := map[string]any{
@@ -48,19 +83,77 @@ func buildOpenAPI310(app *uai.App, publicURL string, allowMutations bool) ([]byt
 			"description": app.Description,
 		},
 		"paths":      paths,
-		"components": map[string]any{"schemas": components},
+		"components": compObj,
 	}
-	if publicURL != "" {
-		doc["servers"] = []map[string]any{{"url": publicURL}}
+	if cfg.PublicURL != "" {
+		doc["servers"] = []map[string]any{{"url": cfg.PublicURL}}
+	}
+	if needsBearer {
+		doc["security"] = []map[string]any{{"bearerAuth": []string{}}}
 	}
 	return marshalPretty(doc)
 }
 
-func buildOpenAPIOperation(op *uai.Operation, components map[string]any) map[string]any {
+func addOpenAPIPromptPaths(paths map[string]map[string]any) {
+	paths["/v1/prompts"] = map[string]any{
+		"get": map[string]any{
+			"operationId": "prompts.list",
+			"summary":     "List embedded prompt templates",
+			"parameters": []map[string]any{
+				{"name": "limit", "in": "query", "schema": map[string]any{"type": "integer", "minimum": 1}},
+				{"name": "cursor", "in": "query", "schema": map[string]any{"type": "string"}},
+			},
+			"responses": map[string]any{
+				"200": map[string]any{"description": "Prompt list"},
+			},
+		},
+	}
+	paths["/v1/prompts/{name}"] = map[string]any{
+		"get": map[string]any{
+			"operationId": "prompts.get",
+			"summary":     "Inspect a prompt template and its argument schema",
+			"parameters": []map[string]any{
+				{"name": "name", "in": "path", "required": true, "schema": map[string]any{"type": "string"}},
+			},
+			"responses": map[string]any{
+				"200": map[string]any{"description": "Prompt template details"},
+			},
+		},
+	}
+	paths["/v1/prompts/{name}/render"] = map[string]any{
+		"post": map[string]any{
+			"operationId": "prompts.render",
+			"summary":     "Validate arguments and render a prompt template",
+			"parameters": []map[string]any{
+				{"name": "name", "in": "path", "required": true, "schema": map[string]any{"type": "string"}},
+			},
+			"requestBody": map[string]any{
+				"required": true,
+				"content": map[string]any{
+					"application/json": map[string]any{
+						"schema": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+					},
+				},
+			},
+			"responses": map[string]any{
+				"200": map[string]any{"description": "Rendered prompt text"},
+			},
+		},
+	}
+}
+
+func buildOpenAPIOperation(op *uai.Operation, components map[string]any, idempotencyEnabled bool) map[string]any {
 	outRefName := schemaComponentName(op.ID, "Output")
 	components[outRefName] = op.OutputSchema
 
-	params, bodySchema := partitionInputSchema(op)
+	params, bodySchema := partitionInputSchema(op, idempotencyEnabled)
+	respMedia := map[string]any{
+		"schema": map[string]any{"$ref": "#/components/schemas/" + outRefName},
+	}
+	if outExamples := buildOpenAPIExamples(op.Examples, false); len(outExamples) > 0 {
+		respMedia["examples"] = outExamples
+	}
+
 	opDoc := map[string]any{
 		"operationId": op.ID,
 		"summary":     op.Summary,
@@ -68,9 +161,7 @@ func buildOpenAPIOperation(op *uai.Operation, components map[string]any) map[str
 			"200": map[string]any{
 				"description": "Success",
 				"content": map[string]any{
-					"application/json": map[string]any{
-						"schema": map[string]any{"$ref": "#/components/schemas/" + outRefName},
-					},
+					"application/json": respMedia,
 				},
 			},
 			"default": map[string]any{
@@ -89,21 +180,43 @@ func buildOpenAPIOperation(op *uai.Operation, components map[string]any) map[str
 	if len(params) > 0 {
 		opDoc["parameters"] = params
 	}
+	if len(op.Auth.Scopes) > 0 {
+		opDoc["security"] = []map[string]any{{"bearerAuth": op.Auth.Scopes}}
+	}
 	if bodySchema != nil {
 		inRefName := schemaComponentName(op.ID, "Input")
 		components[inRefName] = bodySchema
+		reqMedia := map[string]any{
+			"schema": map[string]any{"$ref": "#/components/schemas/" + inRefName},
+		}
+		if inExamples := buildOpenAPIExamples(op.Examples, true); len(inExamples) > 0 {
+			reqMedia["examples"] = inExamples
+		}
 		opDoc["requestBody"] = map[string]any{
 			"required": len(bodySchema.Required) > 0,
 			"content": map[string]any{
-				"application/json": map[string]any{
-					"schema": map[string]any{"$ref": "#/components/schemas/" + inRefName},
-				},
+				"application/json": reqMedia,
 			},
 		}
 	}
 	hoistDefs(op.OutputSchema, components)
 	hoistDefs(bodySchema, components)
 	return opDoc
+}
+
+func buildOpenAPIExamples(examples []uai.Example, wantInput bool) map[string]any {
+	out := make(map[string]any)
+	for _, ex := range examples {
+		if ex.Name == "" {
+			continue
+		}
+		if wantInput && ex.Input != nil {
+			out[ex.Name] = map[string]any{"value": ex.Input}
+		} else if !wantInput && ex.Output != nil {
+			out[ex.Name] = map[string]any{"value": ex.Output}
+		}
+	}
+	return out
 }
 
 func hoistDefs(s *jsonschema.Schema, components map[string]any) {
@@ -117,7 +230,7 @@ func hoistDefs(s *jsonschema.Schema, components map[string]any) {
 	}
 }
 
-func partitionInputSchema(op *uai.Operation) ([]map[string]any, *jsonschema.Schema) {
+func partitionInputSchema(op *uai.Operation, idempotencyEnabled bool) ([]map[string]any, *jsonschema.Schema) {
 	if op.InputSchema == nil {
 		return nil, nil
 	}
@@ -149,24 +262,11 @@ func partitionInputSchema(op *uai.Operation) ([]map[string]any, *jsonschema.Sche
 				"schema":   op.InputSchema.Properties[name],
 			})
 		}
-		if op.SupportsFields {
-			params = append(params, map[string]any{
-				"name":   "fields",
-				"in":     "query",
-				"schema": map[string]any{"type": "string", "description": "Comma-separated allowlisted output fields"},
-			})
-		}
+		params = appendCommonQueryParams(params, op, false)
 		return params, nil
 	}
 
-	// Write method: body-only schema excluding path params.
-	if op.SupportsFields {
-		params = append(params, map[string]any{
-			"name":   "fields",
-			"in":     "query",
-			"schema": map[string]any{"type": "string", "description": "Comma-separated allowlisted output fields"},
-		})
-	}
+	params = appendCommonQueryParams(params, op, idempotencyEnabled)
 	bodyProps := make(map[string]*jsonschema.Schema, len(op.InputSchema.Properties))
 	maps.Copy(bodyProps, op.InputSchema.Properties)
 	for p := range pathSet {
@@ -185,6 +285,37 @@ func partitionInputSchema(op *uai.Operation) ([]map[string]any, *jsonschema.Sche
 	cp.Properties = bodyProps
 	cp.Required = bodyReq
 	return params, &cp
+}
+
+func appendCommonQueryParams(params []map[string]any, op *uai.Operation, idempotencyEnabled bool) []map[string]any {
+	if op.SupportsFields {
+		params = append(params, map[string]any{
+			"name":   "fields",
+			"in":     "query",
+			"schema": map[string]any{"type": "string", "description": "Comma-separated allowlisted output fields"},
+		})
+	}
+	params = append(params, map[string]any{
+		"name":   "max_bytes",
+		"in":     "query",
+		"schema": map[string]any{"type": "integer", "minimum": 1, "description": "Optional serialized response byte ceiling"},
+	})
+	if op.HasDryRun {
+		params = append(params, map[string]any{
+			"name":   "dry_run",
+			"in":     "query",
+			"schema": map[string]any{"type": "boolean", "description": "Preview planned mutations without side effects"},
+		})
+	}
+	if idempotencyEnabled && op.HTTPMethod == http.MethodPost && !op.Annotations.ReadOnly {
+		params = append(params, map[string]any{
+			"name":     "Idempotency-Key",
+			"in":       "header",
+			"required": true,
+			"schema":   map[string]any{"type": "string", "maxLength": MaxIdempotencyKeyBytes},
+		})
+	}
+	return params
 }
 
 func schemaComponentName(opID, suffix string) string {

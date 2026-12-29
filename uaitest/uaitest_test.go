@@ -56,6 +56,12 @@ func TestUAITestConformanceHelpers(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	uaitest.VerifyCLI(t, app, uaitest.CLIOptions{
+		SampleArgs:       []string{"items", "ping", "--q", "ok"},
+		ExpectOutputText: "hi:ok",
+		SchemaOpID:       "items.ping",
+	})
+
 	uaitest.VerifyMCPMatrix(t, app, uaitest.MCPMatrixOptions{
 		ToolName:         "harness_demo_items_ping",
 		ToolArgs:         map[string]any{"q": "ok"},

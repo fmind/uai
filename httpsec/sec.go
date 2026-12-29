@@ -1,10 +1,13 @@
 // Package httpsec provides shared fail-closed HTTP security middlewares used
-// across transport/mcp, transport/httpapi, and transport/proxy.
+// across transport/mcp, transport/httpapi, transport/proxy, and custom UAI
+// protocol surfaces.
 package httpsec
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
@@ -12,10 +15,19 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/fmind/uai"
 )
 
 // DefaultLoopbackHosts is the default Host allowlist for local servers.
 var DefaultLoopbackHosts = []string{"127.0.0.1", "localhost", "::1"}
+
+// GuardOptions configures Host, Origin, and explicit cross-origin allowlists
+// for GuardHostAndOriginWithOptions.
+type GuardOptions struct {
+	AllowedHosts   []string
+	AllowedOrigins []string
+}
 
 // ApplyBaselineHeaders sets baseline defense-in-depth HTTP security headers.
 func ApplyBaselineHeaders(w http.ResponseWriter, isHTTPS bool) {
@@ -44,21 +56,43 @@ func BaselineHeadersMiddleware(next http.Handler) http.Handler {
 // strict same-origin Sec-Fetch-Site and Origin validation across ALL HTTP
 // methods (including GET and HEAD), layered with stdlib http.CrossOriginProtection.
 func GuardHostAndOrigin(allowedHosts []string, next http.Handler) http.Handler {
-	hosts := normalizeHosts(allowedHosts)
+	return GuardHostAndOriginWithOptions(GuardOptions{AllowedHosts: allowedHosts}, next)
+}
+
+// GuardHostAndOriginWithOptions enforces Host allowlisting plus same-origin
+// Sec-Fetch-Site/Origin protection while honoring explicit trusted origins
+// (for example MCP Inspector at http://localhost:6274) with scoped CORS headers.
+func GuardHostAndOriginWithOptions(opts GuardOptions, next http.Handler) http.Handler {
+	hosts := normalizeHosts(opts.AllowedHosts)
+	trustedOrigins := normalizeOrigins(opts.AllowedOrigins)
 	cop := http.NewCrossOriginProtection()
+	for _, orig := range trustedOrigins {
+		_ = cop.AddTrustedOrigin(orig)
+	}
 	guarded := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqHost := ExtractHost(r.Host)
 		if reqHost == "" || !slices.Contains(hosts, reqHost) {
 			http.Error(w, "Invalid Host header", http.StatusForbidden)
 			return
 		}
+		origin := strings.TrimSpace(r.Header.Get("Origin"))
+		trustedOrigin := origin != "" && matchesTrustedOrigin(origin, trustedOrigins)
 		if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
-			http.Error(w, "Cross-site or same-site request rejected", http.StatusForbidden)
-			return
+			if !trustedOrigin {
+				http.Error(w, "Cross-site or same-site request rejected", http.StatusForbidden)
+				return
+			}
 		}
-		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if origin != "" && !trustedOrigin {
 			if !isSameOriginHeader(origin, r, hosts) {
 				http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
+				return
+			}
+		}
+		if trustedOrigin {
+			applyScopedCORSHeaders(w, origin)
+			if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusNoContent)
 				return
 			}
 		}
@@ -67,54 +101,24 @@ func GuardHostAndOrigin(allowedHosts []string, next http.Handler) http.Handler {
 	return cop.Handler(guarded)
 }
 
-func isSameOriginHeader(origin string, r *http.Request, allowedHosts []string) bool {
-	if strings.EqualFold(origin, "null") {
-		return false
+// AutoAllowPublicHost returns an effective Host allowlist that includes the
+// hostname from publicURL alongside allowedHosts (or DefaultLoopbackHosts when
+// allowedHosts is empty).
+func AutoAllowPublicHost(allowedHosts []string, publicURL string) []string {
+	hosts := normalizeHosts(allowedHosts)
+	pub := strings.TrimSpace(publicURL)
+	if pub == "" {
+		return hosts
 	}
-	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return false
+	u, err := url.Parse(pub)
+	if err != nil || u.Host == "" {
+		return hosts
 	}
-	if u.Path != "" && u.Path != "/" {
-		return false
+	pubHost := ExtractHost(u.Host)
+	if pubHost != "" && !slices.Contains(hosts, pubHost) {
+		hosts = append(hosts, pubHost)
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return false
-	}
-	if r.TLS != nil && scheme != "https" {
-		return false
-	}
-	originHost := ExtractHost(u.Host)
-	if !slices.Contains(allowedHosts, originHost) {
-		return false
-	}
-	return normalizeHostPort(u.Host, scheme) == normalizeHostPort(r.Host, requestScheme(r))
-}
-
-func requestScheme(r *http.Request) string {
-	if r.TLS != nil {
-		return "https"
-	}
-	return "http"
-}
-
-func normalizeHostPort(hostPort, scheme string) string {
-	trimmed := strings.TrimSpace(hostPort)
-	host, port, err := net.SplitHostPort(trimmed)
-	if err != nil {
-		host = strings.Trim(trimmed, "[]")
-		port = ""
-	}
-	host = strings.ToLower(strings.Trim(host, "[]"))
-	if port == "" {
-		if scheme == "https" {
-			port = "443"
-		} else {
-			port = "80"
-		}
-	}
-	return host + ":" + port
+	return hosts
 }
 
 // RejectCompressed rejects requests carrying any non-identity Content-Encoding
@@ -227,6 +231,37 @@ func NewServer(addr string, handler http.Handler) *http.Server {
 	}
 }
 
+// ServeGraceful binds addr on a hardened http.Server and shuts down cleanly
+// within 10 seconds when ctx is canceled.
+func ServeGraceful(ctx context.Context, addr string, handler http.Handler) error {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return uai.UsageError("--listen address must not be empty")
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", trimmed)
+	if err != nil {
+		return uai.RuntimeError("listen on "+trimmed, err)
+	}
+	srv := NewServer(trimmed, handler)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.Serve(ln)
+	}()
+	select {
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(shutCtx)
+		return nil
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return uai.RuntimeError("serve HTTP", err)
+	}
+}
+
 // RandomHexID returns n random bytes encoded as lowercase hex (>= 16 bytes for 128-bit IDs).
 func RandomHexID(n int) (string, error) {
 	if n < 16 {
@@ -259,14 +294,114 @@ func (w *StatusWriter) Unwrap() http.ResponseWriter {
 }
 
 // PropagateTraceparent echoes a valid W3C traceparent header onto the response
-// when present without importing OpenTelemetry.
+// AND stores it on r.Context() so outbound httpclient requests propagate it
+// without importing OpenTelemetry.
 func PropagateTraceparent(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if tp := strings.TrimSpace(r.Header.Get("Traceparent")); isValidTraceparent(tp) {
 			w.Header().Set("Traceparent", tp)
+			r = r.WithContext(uai.WithTraceparent(r.Context(), tp))
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func applyScopedCORSHeaders(w http.ResponseWriter, origin string) {
+	h := w.Header()
+	h.Set("Access-Control-Allow-Origin", origin)
+	h.Add("Vary", "Origin")
+	h.Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+	h.Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, Idempotency-Key, Mcp-Session-Id, MCP-Protocol-Version, Last-Event-ID, Traceparent")
+	h.Set("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version, RateLimit, RateLimit-Policy, Retry-After, Link")
+	h.Set("Cross-Origin-Resource-Policy", "cross-origin")
+}
+
+func normalizeOrigins(origins []string) []string {
+	out := make([]string, 0, len(origins))
+	for _, raw := range origins {
+		norm, ok := canonicalOrigin(raw)
+		if ok && !slices.Contains(out, norm) {
+			out = append(out, norm)
+		}
+	}
+	return out
+}
+
+func canonicalOrigin(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "null") {
+		return "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", false
+	}
+	if u.Path != "" && u.Path != "/" {
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", false
+	}
+	return scheme + "://" + normalizeHostPort(u.Host, scheme), true
+}
+
+func matchesTrustedOrigin(origin string, trusted []string) bool {
+	if len(trusted) == 0 {
+		return false
+	}
+	norm, ok := canonicalOrigin(origin)
+	return ok && slices.Contains(trusted, norm)
+}
+
+func isSameOriginHeader(origin string, r *http.Request, allowedHosts []string) bool {
+	if strings.EqualFold(origin, "null") {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	if u.Path != "" && u.Path != "/" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	if r.TLS != nil && scheme != "https" {
+		return false
+	}
+	originHost := ExtractHost(u.Host)
+	if !slices.Contains(allowedHosts, originHost) {
+		return false
+	}
+	return normalizeHostPort(u.Host, scheme) == normalizeHostPort(r.Host, requestScheme(r))
+}
+
+func requestScheme(r *http.Request) string {
+	if r.TLS != nil {
+		return "https"
+	}
+	return "http"
+}
+
+func normalizeHostPort(hostPort, scheme string) string {
+	trimmed := strings.TrimSpace(hostPort)
+	host, port, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		host = strings.Trim(trimmed, "[]")
+		port = ""
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return host + ":" + port
 }
 
 func isValidTraceparent(tp string) bool {

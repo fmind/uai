@@ -278,6 +278,37 @@ func TestCLISchemaInputAndConfigSafety(t *testing.T) {
 			if code != uai.ExitUsage {
 				c.Fatalf("expected exit 2 when combining --secret-stdin and --input -, got %d (%s)", code, errBuf.String())
 			}
+			// Unknown command MUST exit 2 with usage_error envelope (never exit 0).
+			out.Reset()
+			errBuf.Reset()
+			code = runner.Execute(t.Context(), app, []string{"demo-cli", "nonexistent"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			if code != uai.ExitUsage || !strings.Contains(errBuf.String(), `"usage_error"`) {
+				c.Fatalf("expected exit 2 on unknown command, got code=%d stderr=%s", code, errBuf.String())
+			}
+
+			// --input null with a flag MUST fail cleanly with exit 2 (never nil-map panic).
+			out.Reset()
+			errBuf.Reset()
+			code = runner.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--input", "null", "--q", "dvf"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			if code != uai.ExitUsage {
+				c.Fatalf("expected exit 2 on --input null, got code=%d stderr=%s", code, errBuf.String())
+			}
+
+			// Unexpected positional arguments MUST fail with exit 2.
+			out.Reset()
+			errBuf.Reset()
+			code = runner.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--q", "dvf", "stray-arg"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			if code != uai.ExitUsage {
+				c.Fatalf("expected exit 2 on stray positional arg, got code=%d stderr=%s", code, errBuf.String())
+			}
+
+			// Non-field, non-paged op hides irrelevant --fields and --all-pages flags in --help.
+			out.Reset()
+			code = runner.Execute(t.Context(), app, []string{"demo-cli", "items", "delete", "--help"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			if code != uai.ExitOK || strings.Contains(out.String(), "--fields") || strings.Contains(out.String(), "--all-pages") {
+				c.Fatalf("expected non-field/non-paged op --help to hide irrelevant flags: %s", out.String())
+			}
+
 			// Untrusted CWD config.yaml is ignored; explicit --config loads strictly.
 			badCfg := filepath.Join(cfgDir, "explicit.yaml")
 			if err := os.WriteFile(badCfg, []byte("a: &x 1\nb: *x\n"), 0o600); err != nil {

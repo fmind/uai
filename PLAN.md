@@ -55,7 +55,7 @@ Reference: `~/fmind/dot` skills (`fmind-repositories`, `go/foundation`, `go/craf
 - **Living specs & coverage harness**:
   - [claims/CONTEXT.md](claims/CONTEXT.md) + 15 black-box acceptance specs across `claim_{core,cli,mcp,http,skills_prompts}_test.go` (2 implemented baseline claims + 13 `claims.Todo` Phase 2 specs) generated under [claims/](claims/README.md).
   - Single-pass `mise run test` (`gotestsum` + `go tool go-claims check -test-json -race ./... -- -shuffle=on`).
-  - `internal/covcheck` enforcing `>= 80%` total and `>= 70%` per-package coverage (`mise run coverage`).
+  - `cmd/covcheck` enforcing `>= 80%` total and `>= 70%` per-package coverage (`mise run coverage`).
 - **Security & CI**:
   - SHA-pinned GitHub Actions (`.github/workflows/{ci,cd,security}.yml`, `.github/arbitre.yaml`, `.github/dependabot.yml`) plus isolated `tools/{govulncheck,capslock}.mod` for `mise run secure`.
   - Downstream `.goreleaser.yaml` template (`CGO_ENABLED=0`, `-trimpath`, `checksums.txt`, `actions/attest`, SBOM, `fmind/homebrew-tap` Casks, `fmind/scoop-bucket`, `nfpms` with completions, optional `ko`) lands with Slice 6.
@@ -68,19 +68,24 @@ Implement in strict, acyclic vertical slices:
 
 ```text
 github.com/fmind/uai/
-├── app.go, op.go, error.go, page.go, fields.go, schema.go  # Core contract + tri-schema compiler (zero transport deps)
+├── app.go, op.go, error.go, page.go, schema.go  # Core contract + tri-schema compiler + OpMiddleware (zero transport deps)
 ├── logx/                 # log/slog setup + recursive Group/URL/secret redactor
 ├── secrets/              # Env, os.Root/O_NOFOLLOW 0600 XDG files, SecretProvider hook, opt-in --secret-stdin
-├── httpclient/           # Hardened net/http client (Proxy: nil, TLS 1.2+, SSRF DialContext, bounded reads, capped retries)
+├── httpclient/           # Hardened net/http client (Proxy: nil, TLS 1.2+, SSRF DialContext, NewForOrigin, streaming Download)
+├── httpsec/              # Exported HTTP security middlewares (Host/Origin/CORS, traceparent, graceful serve, headers)
 ├── skill/                # Embedded skills/<slug>/ parser, YAML limits, SHA-256 index/archive, os.Root 0644 exporter
 ├── prompt/               # Embedded prompts/*.md parser, JSON Schema validator, map[string]string text/template renderer
-├── manifest/             # Deterministic plugin.json, mcp.json, and server.json generator + CI drift checker
-├── runner/               # Unified urfave/cli/v3 entrypoint + pluggable Surface registry (with parent-group merging)
+├── manifest/             # Deterministic Agent Plugins 1.1.0 (plugin.json, mcp.json) and server.json generator + validator
+├── runner/               # Unified urfave/cli/v3 entrypoint + pluggable Surface registry + shared output/serve helpers
+├── surfaces/             # Out-of-the-box composition (surfaces.Main / surfaces.Default) + CLI JWKS/origin flags
+├── cmd/{uai,covcheck}/   # Project scaffolder (uai init [--from-openapi]) and coverage gate helper
+├── examples/             # Runnable HTTP quickstart and closed-world local non-HTTP adapter examples
 └── transport/
     ├── cli/              # Agent-first CLI (JSON/JSONL, --fields, --input, schema, dry-run, semantic exits)
-    ├── mcp/              # modelcontextprotocol/go-sdk (stdio, stateless-json, streamable-sse, opt-in stateful, OAuth 2.1 RS)
-    ├── httpapi/          # Stdlib ServeMux + google/jsonschema-go (OpenAPI 3.1.0, RFC 9457, HTTPMount, .well-known, llms.txt)
-    └── proxy/            # Opt-in hardened api-native reverse proxy (pre-mux path checks, per-origin prefixes, allowlist headers)
+    ├── mcp/              # modelcontextprotocol/go-sdk (2026-07-28, SEP-2127/2549/2640, JWKS, <tool>_dry_run)
+    ├── httpapi/          # Stdlib ServeMux + google/jsonschema-go (OpenAPI 3.1.0, Markdown GET /, RFC 9457, .well-known)
+    ├── proxy/            # Hardened api-native reverse proxy (pre-mux path checks, per-origin prefixes, query/header scrubbing)
+    └── utcp/             # Deterministic UTCP JSON manual export (CLI + /.well-known/utcp, zero extra deps)
 ```
 
 ### Vertical Slices

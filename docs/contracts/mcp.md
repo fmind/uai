@@ -60,16 +60,18 @@ UAI's `transport/mcp` acts strictly as an **OAuth 2.1 Resource Server** (never a
   - Return both validated `structuredContent` and a compact JSON text fallback.
 - **Context controls**: Expose `limit`, `cursor`, and `fields` directly in tool input schemas and enforce `MaxResponseBytes`.
 - **Clean error split**:
-  - Protocol/schema errors (unknown tool, malformed JSON-RPC, schema mismatch) -> JSON-RPC error (`-32602`).
-  - Recoverable domain errors -> `CallToolResult{IsError: true}` carrying the canonical redacted `{error_code, message, retryable, hint, retry_after_ms, field_errors}` JSON envelope.
+  - Protocol/input-schema errors (unknown tool, malformed JSON-RPC, input schema mismatch) -> JSON-RPC error (`-32602`).
+  - Recoverable domain errors AND runtime output byte-budget overflow -> `CallToolResult{IsError: true}` carrying the canonical redacted `{error_code, message, retryable, hint, retry_after_ms, field_errors}` JSON envelope.
+- **Dedicated dry-run preview tools (`<tool>_dry_run`)**: Every operation with a `DryRun` handler also registers a read-only `<tool>_dry_run` tool (`ReadOnlyHint: true`, `OutputSchema: DryRunSchema`), exposed even when `--allow-mutations=false` so read-only MCP agents can safely preview mutations with strict `outputSchema` compatibility.
 
 ## 5. Skills, Prompts, Discovery & Registry
 
 - **Concise `ServerOptions.Instructions`**: Point clients to `skill://<slug>/SKILL.md` in 2–3 sentences instead of stuffing manuals into startup context.
-- **Skills**: Expose embedded `skills/<slug>/SKILL.md` and `references/*` as read-only MCP Resources under the normative `skill://<slug>/...` URI scheme (aligning cleanly with SEP-2640 `io.modelcontextprotocol/skills`; adopt `skills/list` and `skills/get` RPCs as `modelcontextprotocol/go-sdk` stabilizes them; see [skills.md](skills.md)).
+- **Skills (SEP-2640 + `skill://` resources)**: Advertise `capabilities.extensions["io.modelcontextprotocol/skills"]`, serve `skills/list` and `skills/get` custom RPCs via `AddReceivingCustomMethod`, and expose embedded `skills/<slug>/SKILL.md` and supporting files as read-only MCP Resources with `Resource.Size` and real MIME types (see [skills.md](skills.md)).
 - **Prompts**: Register every `prompts/*.md` template as a native MCP Prompt (`prompts/list`, `prompts/get`; see [prompts.md](prompts.md)).
-- **Pre-auth Server Card**: Serve static metadata (using configured `--public-url`) at both `/mcp/server-card` (SEP-2127, `$schema: https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json`) and `/.well-known/mcp/server-card.json` (SEP-1649 compatibility).
-- **Generated Registry & Plugin Manifests**: Generate `server.json` (MCP Registry) and `mcp.json` (Agent Plugins 1.0) deterministically from `uai.App` via `uai/manifest` and verify zero drift in CI.
+- **Auth-safe caching (SEP-2549)**: Wire `SetCacheable` on static catalog/skill responses using `cacheScope: "private"` whenever inbound auth is active and `"public"` only for unauthenticated responses.
+- **Pre-auth Server Card & AI Catalog (SEP-2127 Final)**: Serve static metadata (using configured `--public-url`, reverse-DNS `name`, `remotes[].supportedProtocolVersions`, omitting `authentication` when unconfigured) at `/mcp/server-card`, `/.well-known/mcp/server-card.json`, and `/.well-known/ai-catalog.json`.
+- **Generated Registry & Plugin Manifests**: Generate `server.json` (MCP Registry `2025-12-11` with `packages` and secret `environmentVariables`) and `plugin.json`/`mcp.json` (Agent Plugins `1.1.0` with matching `$schema`) deterministically from `uai.App` via `uai/manifest` and verify zero drift in CI.
 
 ## 6. Protocol Conformance Tests
 

@@ -109,11 +109,15 @@ func (r *Resolver) lookupEnv(name string) (string, bool) {
 	}
 	if r.EnvPrefix != "" {
 		if val, ok := lookup(r.EnvPrefix + "_" + name); ok {
-			return strings.TrimSpace(val), true
+			if trimmed := strings.TrimSpace(val); trimmed != "" {
+				return trimmed, true
+			}
 		}
 	}
 	if val, ok := lookup(name); ok {
-		return strings.TrimSpace(val), true
+		if trimmed := strings.TrimSpace(val); trimmed != "" {
+			return trimmed, true
+		}
 	}
 	return "", false
 }

@@ -60,8 +60,8 @@ Every registered `Op` declares:
 `App.Validate()` runs at startup and in unit tests, refusing to boot if:
 
 - Any operation omits explicit `Annotations`, marks `ReadOnly && Destructive`, or registers a non-explicit `POST`/`PUT`/`PATCH`/`DELETE` without explicit mutation/read-only intent.
-- Any `CLIPath` root token shadows a reserved command (`mcp`, `api`, `skill`, `prompt`, `schema`, `completion`, `help`, `version`).
-- Any `Op` schema fails compilation or contains credential-named fields.
+- Any `CLIPath` root token shadows a reserved command (`api`, `completion`, `help`, `manifest`, `mcp`, `prompt`, `schema`, `skill`, `utcp`, `version`).
+- Any `Op` schema fails compilation, contains credential-named fields, or declares an input property named `fields` when `SupportsFields` is true.
 
 ### Optional Response Metadata Channel (`ResponseMeta`)
 
@@ -131,11 +131,11 @@ Every handler returns `*uai.Error` (with wrapped stdlib errors normalized to `ti
 
 Go has no Python-style extras syntax (`pkg[cli,api]`); Go compiles **only imported packages** while tracking module requirements per `go.mod`:
 
-- **Single lean `go.mod` in `github.com/fmind/uai`**: Dropping `huma/v2` (whose `go.mod` lists 17 direct dependencies including 9 router/framework adapters) keeps `fmind/uai` at **4 direct runtime dependencies** (`google/jsonschema-go`, `urfave/cli/v3`, `modelcontextprotocol/go-sdk`, `go.yaml.in/yaml/v4`) with clean single-tag releases.
+- **Single lean `go.mod` in `github.com/fmind/uai`**: Dropping `huma/v2` (whose `go.mod` lists 17 direct dependencies including 9 router/framework adapters) keeps `fmind/uai` at **5 direct runtime dependencies** (`google/jsonschema-go`, `urfave/cli/v3`, `modelcontextprotocol/go-sdk`, `go.yaml.in/yaml/v4`, `golang-jwt/jwt/v5`) with clean single-tag releases.
 - **Strict acyclic layering**:
-  - Core (`uai`, `logx`, `secrets`, `httpclient`, `skill`, `prompt`, `manifest`) imports **zero** transport SDKs or `urfave/cli/v3`.
-  - Protocol packages (`transport/mcp`, `transport/httpapi`, `transport/proxy`) expose pure protocol constructors (`mcp.NewServer`, `mcp.NewHTTPHandler`, `httpapi.NewHandler(app, mounts...)`) with **zero** CLI dependency. `httpapi` accepts generic `HTTPMount{Pattern, Handler, WellKnown}` descriptors so `/mcp` + Server Card co-mount without cross-transport imports.
-  - `runner/` owns the `urfave/cli/v3` root binary and defines the pluggable `runner.Surface` interface (including parent-group merging so `api agent` and `api native` compose cleanly under `api`).
+  - Core (`uai`, `logx`, `secrets`, `httpclient`, `httpsec`, `skill`, `prompt`, `manifest`) imports **zero** transport SDKs or `urfave/cli/v3`.
+  - Protocol packages (`transport/mcp`, `transport/httpapi`, `transport/proxy`, `transport/utcp`) expose pure protocol constructors with **zero** CLI dependency. `httpapi` accepts generic `HTTPMount` descriptors so `/mcp` + Server Card co-mount without cross-transport imports.
+  - `runner/` owns the `urfave/cli/v3` root binary and defines the pluggable `runner.Surface` interface, while `surfaces/` composes all built-in surfaces out of the box via `surfaces.Main(app)` and `surfaces.Default()`.
 - **Downstream SDK isolation**: In `fmind/<service>-uai`, keep the pure domain Go SDK package independent of `runner` and `transport/*` (wiring the binary in `internal/app/` + `cmd/<slug>/`). Evaluate splitting `transport/mcp` into a companion submodule prior to `uai v1.0.0` if `modelcontextprotocol/go-sdk` continues frequent major churn, and keep heavy optional extensions (such as OTLP exporters or gRPC) in companion submodules.
 
 ## References

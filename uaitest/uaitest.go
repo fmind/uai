@@ -5,6 +5,7 @@
 package uaitest
 
 import (
+	"bytes"
 	"encoding/json/v2"
 	"net/http"
 	"net/http/httptest"
@@ -20,7 +21,8 @@ import (
 
 	"github.com/fmind/uai"
 	"github.com/fmind/uai/manifest"
-	"github.com/fmind/uai/secrets"
+	"github.com/fmind/uai/runner"
+	"github.com/fmind/uai/surfaces"
 	"github.com/fmind/uai/transport/httpapi"
 	uaimcp "github.com/fmind/uai/transport/mcp"
 	"github.com/fmind/uai/transport/proxy"
@@ -30,10 +32,12 @@ var forbiddenPureSDKDeps = []string{
 	"github.com/urfave/cli/v3",
 	"github.com/modelcontextprotocol/go-sdk/mcp",
 	"github.com/fmind/uai/runner",
+	"github.com/fmind/uai/surfaces",
 	"github.com/fmind/uai/transport/cli",
 	"github.com/fmind/uai/transport/mcp",
 	"github.com/fmind/uai/transport/httpapi",
 	"github.com/fmind/uai/transport/proxy",
+	"github.com/fmind/uai/transport/utcp",
 }
 
 // VerifyPureSDKIsolation runs `go list` on pkgPattern (typically ".") and fails
@@ -54,6 +58,67 @@ func VerifyPureSDKIsolation(t *testing.T, pkgPattern string) int {
 		}
 	}
 	return len(deps)
+}
+
+// CLIOptions configures black-box CLI conformance checks for any HTTP or
+// local non-HTTP UAI app.
+type CLIOptions struct {
+	SampleArgs       []string
+	ExpectOutputText string
+	SchemaOpID       string
+}
+
+// VerifyCLI verifies UAI's CLI contract across schema introspection, UTCP
+// manual export, unknown-command exit 2, --input null rejection, optional
+// embedded skill/prompt checks, and a caller-provided sample invocation.
+func VerifyCLI(t *testing.T, app *uai.App, opts CLIOptions) {
+	t.Helper()
+	cfgDir := t.TempDir()
+	run := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		argv := append([]string{app.Name}, args...)
+		code := surfaces.Execute(t.Context(), app, argv, runner.IO{
+			Stdin:     strings.NewReader(""),
+			Stdout:    &out,
+			Stderr:    &errBuf,
+			ConfigDir: cfgDir,
+		})
+		return code, out.String(), errBuf.String()
+	}
+
+	if code, out, errOut := run("schema"); code != uai.ExitOK || !strings.Contains(out, `"operations"`) {
+		t.Fatalf("uaitest: cli schema failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if opts.SchemaOpID != "" {
+		if code, out, errOut := run("schema", opts.SchemaOpID); code != uai.ExitOK || !strings.Contains(out, `"input_schema"`) {
+			t.Fatalf("uaitest: cli schema %s failed: code=%d out=%s err=%s", opts.SchemaOpID, code, out, errOut)
+		}
+	}
+	if code, out, errOut := run("utcp"); code != uai.ExitOK || !strings.Contains(out, `"manual_version"`) {
+		t.Fatalf("uaitest: cli utcp failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if code, _, errOut := run("nonexistent-command-xyz"); code != uai.ExitUsage || !strings.Contains(errOut, `"usage_error"`) {
+		t.Fatalf("uaitest: unknown command expected exit 2 + usage_error, got code=%d err=%s", code, errOut)
+	}
+	if app.SkillFS != nil {
+		if code, _, errOut := run("skill", "check"); code != uai.ExitOK {
+			t.Fatalf("uaitest: skill check failed: code=%d err=%s", code, errOut)
+		}
+	}
+	if app.PromptsFS != nil {
+		if code, _, errOut := run("prompt", "check"); code != uai.ExitOK {
+			t.Fatalf("uaitest: prompt check failed: code=%d err=%s", code, errOut)
+		}
+	}
+	if len(opts.SampleArgs) > 0 {
+		code, out, errOut := run(opts.SampleArgs...)
+		if code != uai.ExitOK {
+			t.Fatalf("uaitest: sample cli %v failed: code=%d err=%s", opts.SampleArgs, code, errOut)
+		}
+		if opts.ExpectOutputText != "" && !strings.Contains(out, opts.ExpectOutputText) {
+			t.Fatalf("uaitest: sample cli output missing %q: %s", opts.ExpectOutputText, out)
+		}
+	}
 }
 
 // MCPMatrixOptions configures live MCP client conformance verification across
@@ -162,7 +227,7 @@ func VerifyAgentHTTP(t *testing.T, app *uai.App, opts AgentHTTPOptions) {
 		t.Fatalf("uaitest: httpapi.NewHandler: %v", err)
 	}
 
-	paths := []string{"/health", "/openapi.json", "/schemas/error.json", "/llms.txt", "/.well-known/api-catalog"}
+	paths := []string{"/", "/health", "/openapi.json", "/schemas/error.json", "/llms.txt", "/.well-known/api-catalog", "/.well-known/ai-catalog.json", "/.well-known/utcp"}
 	if opts.OpSchemaID != "" {
 		paths = append(paths, "/schemas/"+opts.OpSchemaID+".json")
 	}
@@ -180,6 +245,19 @@ func VerifyAgentHTTP(t *testing.T, app *uai.App, opts AgentHTTPOptions) {
 			t.Fatalf("uaitest: api-agent GET %s missing baseline headers: %v", p, rec.Header())
 		}
 	}
+	// Verify Markdown for Agents negotiation on GET / and RFC 9457 on 404.
+	mdReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:8080/", http.NoBody)
+	mdReq.Host = "127.0.0.1:8080"
+	mdReq.Header.Set("Accept", "text/markdown")
+	mdRec := httptest.NewRecorder()
+	h.ServeHTTP(mdRec, mdReq)
+	if mdRec.Code != http.StatusOK || !strings.Contains(mdRec.Header().Get("Content-Type"), "text/markdown") {
+		t.Fatalf("uaitest: GET / Accept: text/markdown expected 200 markdown, got %d ct=%q", mdRec.Code, mdRec.Header().Get("Content-Type"))
+	}
+	nfRec := doLoopbackGet(t, h, "/does-not-exist-404")
+	if nfRec.Code != http.StatusNotFound || !strings.Contains(nfRec.Header().Get("Content-Type"), "application/problem+json") {
+		t.Fatalf("uaitest: 404 expected application/problem+json, got %d ct=%q", nfRec.Code, nfRec.Header().Get("Content-Type"))
+	}
 	if opts.RejectPath != "" {
 		sep := "?"
 		if strings.Contains(opts.RejectPath, "?") {
@@ -194,7 +272,7 @@ func VerifyAgentHTTP(t *testing.T, app *uai.App, opts AgentHTTPOptions) {
 
 // ProxyOptions configures api-native proxy security conformance checks.
 type ProxyOptions struct {
-	Secrets     *secrets.Resolver
+	Secrets     uai.SecretLookup
 	ValidPaths  []string
 	TraversalAt string
 }
@@ -281,6 +359,9 @@ func VerifyManifests(t *testing.T, app *uai.App, dir string, opts ManifestOption
 	}
 	if err := manifest.VerifyMCPJSON(wantMCP); err != nil {
 		t.Fatalf("uaitest: VerifyMCPJSON: %v", err)
+	}
+	if err := manifest.VerifyServerJSON(wantServer); err != nil {
+		t.Fatalf("uaitest: VerifyServerJSON: %v", err)
 	}
 	for _, tc := range []struct {
 		name string

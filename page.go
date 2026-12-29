@@ -17,17 +17,29 @@ import (
 // DefaultMaxResponseBytes bounds serialized agent responses to 64 KiB by default.
 const DefaultMaxResponseBytes = 64 << 10
 
+// MaxResponseBytesCeiling caps caller-raised --max-bytes / ?max_bytes= overrides at 4 MiB.
+const MaxResponseBytesCeiling = 4 << 20
+
 // MaxFieldsPerRequest caps the number of fields a caller may request in --fields.
 const MaxFieldsPerRequest = 64
 
 // Page is the canonical top-level list envelope shared across SDK, CLI, MCP, and HTTP.
 type Page[T any] struct {
-	Items      []T      `json:"items" uai:"nonnull"`
-	Limit      int      `json:"limit"`
-	Truncated  bool     `json:"truncated"`
-	Total      *int     `json:"total,omitzero"`
-	NextCursor string   `json:"next_cursor,omitzero"`
-	Warnings   []string `json:"warnings,omitempty"`
+	Items      []T            `json:"items" uai:"nonnull"`
+	Limit      int            `json:"limit"`
+	Truncated  bool           `json:"truncated"`
+	Total      *int           `json:"total,omitzero"`
+	NextCursor string         `json:"next_cursor,omitzero"`
+	Meta       map[string]any `json:"meta,omitempty"`
+	Warnings   []string       `json:"warnings,omitempty"`
+}
+
+func outputBudgetError(msg string) *Error {
+	return &Error{
+		Code:         CodeUsage,
+		Message:      msg,
+		OutputBudget: true,
+	}
 }
 
 // EnforceByteBudget trims a Page[T] cleanly at item boundaries until compact
@@ -74,7 +86,7 @@ func EnforceByteBudget[T any](page Page[T], maxBytes int) (Page[T], error) {
 		}
 	}
 	if best < 0 {
-		return Page[T]{}, UsageError("response envelope exceeds max_bytes ceiling; raise max_bytes")
+		return Page[T]{}, outputBudgetError("response envelope exceeds max_bytes ceiling; raise max_bytes")
 	}
 	out.Items = slices.Clone(page.Items[:best])
 	return out, nil
@@ -95,11 +107,11 @@ func EnforceMapPageByteBudget(val any, maxBytes int) (any, error) {
 	}
 	obj, ok := val.(map[string]any)
 	if !ok {
-		return nil, UsageError("response exceeds max_bytes ceiling; pass --fields or raise --max-bytes")
+		return nil, outputBudgetError("response exceeds max_bytes ceiling; pass --fields or raise --max-bytes")
 	}
 	items, ok := obj["items"].([]any)
 	if !ok {
-		return nil, UsageError("response exceeds max_bytes ceiling; pass --fields or raise --max-bytes")
+		return nil, outputBudgetError("response exceeds max_bytes ceiling; pass --fields or raise --max-bytes")
 	}
 
 	const warnMsg = "response truncated to byte budget; pass --fields or lower --limit"
@@ -129,7 +141,7 @@ func EnforceMapPageByteBudget(val any, maxBytes int) (any, error) {
 		}
 	}
 	if best < 0 {
-		return nil, UsageError("response envelope exceeds max_bytes ceiling; raise max_bytes")
+		return nil, outputBudgetError("response envelope exceeds max_bytes ceiling; raise max_bytes")
 	}
 	base["items"] = slices.Clone(items[:best])
 	return base, nil

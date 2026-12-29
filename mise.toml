@@ -70,6 +70,11 @@ run = [
 description = "Verify live external and internal Markdown links (requires network)"
 run = "lychee --no-progress --include-fragments=full --extensions md ."
 
+[tasks."check:schemas"]
+description = "Validate generated manifests against live upstream JSON Schemas (requires network)"
+env = { TZ = "UTC", UAI_ONLINE_SCHEMAS = "1" }
+run = "go test -race -count=1 -run TestUpstreamManifestSchemas ./manifest"
+
 [tasks.claims]
 description = "Regenerate living specifications under claims/"
 env.TZ = "UTC"
@@ -96,11 +101,12 @@ description = "Download Go modules and install Git hooks"
 run = ["go mod download", "lefthook install"]
 
 [tasks.secure]
-description = "Run online security audits (weekly in security.yml)"
+description = "Run online security and upstream schema audits (weekly in security.yml)"
 output = "summary"
 run = [
   { task = "vuln" },
   { task = "caps" },
+  { task = "check:schemas" },
   "arbitre --online=strict --strict-exit",
 ]
 

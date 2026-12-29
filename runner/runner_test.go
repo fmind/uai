@@ -78,3 +78,36 @@ func TestParentGroupMergingConfigAndExitMapping(t *testing.T) {
 		t.Fatalf("expected exit 1 for invalid app, got %d", code)
 	}
 }
+
+func TestConfigDefaultsColorTextAndServerLogging(t *testing.T) {
+	t.Parallel()
+
+	app := uai.NewApp("cfg-demo", "0.1.0", "Config defaults test")
+	cfgDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(cfgDir, "config.yaml"), []byte("format: text\nlog_level: info\ntimeout: 5s\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var sawColor bool
+	s := stubSurface{
+		name: "demo",
+		cmds: []*ufcli.Command{{
+			Name: "show",
+			Action: func(_ context.Context, c *ufcli.Command) error {
+				rt := &runner.Runtime{App: app, Stdout: c.Root().Writer, Stderr: c.Root().ErrWriter, Redactor: logx.NewRedactor(), FormatText: true, ColorEnabled: true}
+				rt.EnableServerLogging(c)
+				sawColor = rt.ColorEnabled
+				return runner.WriteOutput(rt, c, map[string]any{"items": []any{map[string]any{"id": "1"}}, "truncated": true})
+			},
+		}},
+	}
+	var out, errBuf bytes.Buffer
+	code := runner.Execute(t.Context(), app, []string{"cfg-demo", "--color", "always", "show"}, runner.IO{
+		Stdout:    &out,
+		Stderr:    &errBuf,
+		ConfigDir: cfgDir,
+	}, s)
+	if code != uai.ExitOK || !sawColor || !strings.Contains(out.String(), "\x1b[1m") || !strings.Contains(out.String(), "truncated") {
+		t.Fatalf("expected colored text table output, code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+}

@@ -1,0 +1,98 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json/v2"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/fmind/uai"
+	"github.com/fmind/uai/transport/httpapi"
+)
+
+func TestCheckCommandBinaryDirAndURL(t *testing.T) {
+	t.Parallel()
+
+	// 1. Build examples/quickstart binary and verify full black-box conformance via `uai check --bin`.
+	binPath := filepath.Join(t.TempDir(), "weather")
+	buildCmd := exec.CommandContext(t.Context(), "go", "build", "-o", binPath, "../../examples/quickstart")
+	if rawOut, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build quickstart binary failed: %v\n%s", err, rawOut)
+	}
+
+	// Generate manifests in a temp repo directory alongside a valid skill bundle to test `--dir`.
+	repoDir := t.TempDir()
+	if rawOut, err := exec.CommandContext(t.Context(), binPath, "manifest", "generate", "--dir", repoDir).CombinedOutput(); err != nil {
+		t.Fatalf("manifest generate failed: %v\n%s", err, rawOut)
+	}
+	if rawOut, err := exec.CommandContext(t.Context(), binPath, "skill", "export", "--dir", filepath.Join(repoDir, "skills")).CombinedOutput(); err != nil {
+		t.Fatalf("skill export failed: %v\n%s", err, rawOut)
+	}
+
+	var out, errBuf bytes.Buffer
+	code := run(t.Context(), []string{"uai", "check", "--bin", binPath, "--dir", repoDir}, &out, &errBuf)
+	if code != uai.ExitOK {
+		t.Fatalf("uai check --bin --dir failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+	var report checkReport
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil || !report.OK || report.Failed != 0 || report.Passed < 12 {
+		t.Fatalf("unexpected conformance report: err=%v report=%+v", err, report)
+	}
+
+	// Text format report succeeds on valid --dir.
+	out.Reset()
+	errBuf.Reset()
+	if code := run(t.Context(), []string{"uai", "check", "--dir", repoDir, "--format", "text"}, &out, &errBuf); code != uai.ExitOK || !strings.Contains(out.String(), "[PASS]") {
+		t.Fatalf("text check failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	// 2. Live --url conformance against an api-agent server with --allow-loopback.
+	app := uai.NewApp("url-demo", "0.1.0", "URL check demo")
+	h, err := httpapi.NewHandler(app, httpapi.Config{PublicURL: "http://127.0.0.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(h)
+	defer ts.Close()
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run(t.Context(), []string{"uai", "check", "--url", ts.URL, "--allow-loopback"}, &out, &errBuf); code != uai.ExitOK {
+		t.Fatalf("uai check --url failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	// 3. Failure paths: empty target (exit 2), bad format (exit 2), missing binary (exit 2), empty dir (exit 1), bad manifest (exit 1).
+	for _, bad := range [][]string{
+		{"uai", "check"},
+		{"uai", "check", "--dir", repoDir, "--format", "xml"},
+		{"uai", "check", "--bin", "/nonexistent/binary"},
+		{"uai", "check", "--url", ts.URL, "--allow-loopback", "--bearer-env", "UAI_MISSING_BEARER_TEST_ENV"},
+	} {
+		out.Reset()
+		errBuf.Reset()
+		if c := run(t.Context(), bad, &out, &errBuf); c == uai.ExitOK {
+			t.Fatalf("expected non-zero exit for %v, got 0", bad)
+		}
+	}
+
+	emptyDir := t.TempDir()
+	out.Reset()
+	errBuf.Reset()
+	if c := run(t.Context(), []string{"uai", "check", "--dir", emptyDir}, &out, &errBuf); c != uai.ExitRuntime {
+		t.Fatalf("expected exit 1 on empty --dir, got %d (%s)", c, errBuf.String())
+	}
+
+	badDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(badDir, "plugin.json"), []byte(`{"name":"bad","hooks":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if c := run(t.Context(), []string{"uai", "check", "--dir", badDir}, &out, &errBuf); c != uai.ExitRuntime {
+		t.Fatalf("expected exit 1 on unsafe plugin.json, got %d (%s)", c, errBuf.String())
+	}
+}

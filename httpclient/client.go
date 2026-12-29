@@ -4,6 +4,7 @@
 package httpclient
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/tls"
@@ -73,6 +74,37 @@ type Client struct {
 	httpClient *http.Client
 	hosts      map[string]struct{}
 	suffixes   []string
+	origin     *uai.Origin
+	originHost string
+}
+
+// NewForOrigin constructs an SSRF-hardened Client pinned to orig.BaseURL that
+// automatically injects orig.SecretName from uai.SecretsFromContext(ctx) on
+// requests targeting orig's host.
+func NewForOrigin(orig uai.Origin, customize ...func(*Config)) (*Client, error) {
+	u, err := url.Parse(strings.TrimSpace(orig.BaseURL))
+	if err != nil || u.Hostname() == "" {
+		return nil, uai.UsageError(fmt.Sprintf("invalid origin base_url for %q", orig.Name))
+	}
+	cfg := Config{
+		AllowedHosts: []string{u.Hostname()},
+	}
+	if cleaned := path.Clean("/" + strings.TrimPrefix(u.Path, "/")); cleaned != "/" {
+		cfg.AllowedPathPrefixes = []string{cleaned}
+	}
+	for _, fn := range customize {
+		if fn != nil {
+			fn(&cfg)
+		}
+	}
+	c, err := New(cfg)
+	if err != nil {
+		return nil, err
+	}
+	cp := orig
+	c.origin = &cp
+	c.originHost = strings.ToLower(u.Hostname())
+	return c, nil
 }
 
 // New constructs a hardened Client. At least one of AllowedHosts,
@@ -253,6 +285,12 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (Response, error) {
 		return Response{}, uai.UsageError("credential headers are forbidden when AllowPublicHTTPS is enabled")
 	}
 	req = req.Clone(ctx)
+	if err := c.injectOriginAuth(ctx, req); err != nil {
+		return Response{}, err
+	}
+	if tp := uai.TraceparentFromContext(ctx); tp != "" && req.Header.Get("Traceparent") == "" {
+		req.Header.Set("Traceparent", tp)
+	}
 	if req.Header.Get("User-Agent") == "" {
 		req.Header.Set("User-Agent", c.cfg.UserAgent)
 	}
@@ -300,9 +338,51 @@ func rewindRequestBody(req *http.Request, attempt int) error {
 
 // GetJSON performs a bounded GET request and decodes JSON into dst.
 func (c *Client) GetJSON(ctx context.Context, rawURL string, headers map[string]string, dst any) (http.Header, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
+	return c.DoJSON(ctx, http.MethodGet, rawURL, headers, nil, dst)
+}
+
+// PostJSON performs a bounded JSON POST request and decodes JSON into dst.
+func (c *Client) PostJSON(ctx context.Context, rawURL string, headers map[string]string, body, dst any) (http.Header, error) {
+	return c.DoJSON(ctx, http.MethodPost, rawURL, headers, body, dst)
+}
+
+// PutJSON performs a bounded JSON PUT request and decodes JSON into dst.
+func (c *Client) PutJSON(ctx context.Context, rawURL string, headers map[string]string, body, dst any) (http.Header, error) {
+	return c.DoJSON(ctx, http.MethodPut, rawURL, headers, body, dst)
+}
+
+// PatchJSON performs a bounded JSON PATCH request and decodes JSON into dst.
+func (c *Client) PatchJSON(ctx context.Context, rawURL string, headers map[string]string, body, dst any) (http.Header, error) {
+	return c.DoJSON(ctx, http.MethodPatch, rawURL, headers, body, dst)
+}
+
+// DeleteJSON performs a bounded DELETE request and optionally decodes JSON into dst.
+func (c *Client) DeleteJSON(ctx context.Context, rawURL string, headers map[string]string, dst any) (http.Header, error) {
+	return c.DoJSON(ctx, http.MethodDelete, rawURL, headers, nil, dst)
+}
+
+// DoJSON performs a bounded HTTP JSON request with optional JSON body and decodes
+// any response body into dst when dst is non-nil.
+func (c *Client) DoJSON(ctx context.Context, method, rawURL string, headers map[string]string, body, dst any) (http.Header, error) {
+	var bodyReader io.Reader = http.NoBody
+	var rawBody []byte
+	if body != nil {
+		encoded, err := json.Marshal(body, json.Deterministic(true))
+		if err != nil {
+			return nil, uai.UsageError("encode JSON request body")
+		}
+		rawBody = encoded
+		bodyReader = bytes.NewReader(rawBody)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, bodyReader)
 	if err != nil {
 		return nil, uai.UsageError("construct HTTP request")
+	}
+	if body != nil {
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(rawBody)), nil
+		}
+		req.Header.Set("Content-Type", "application/json")
 	}
 	req.Header.Set("Accept", "application/json")
 	for k, v := range headers {
@@ -315,15 +395,101 @@ func (c *Client) GetJSON(ctx context.Context, rawURL string, headers map[string]
 	if resp.StatusCode >= 400 {
 		return resp.Headers, mapHTTPStatusError(resp.StatusCode, resp.Headers)
 	}
-	if err := json.Unmarshal(resp.Body, dst); err != nil {
-		return resp.Headers, uai.UpstreamError("decode upstream JSON response", err)
+	if dst != nil && len(bytes.TrimSpace(resp.Body)) > 0 {
+		if err := json.Unmarshal(resp.Body, dst); err != nil {
+			return resp.Headers, uai.UpstreamError("decode upstream JSON response", err)
+		}
 	}
 	return resp.Headers, nil
+}
+
+// Download streams a bounded upstream response directly into baseDir/relPath via
+// uai.WriteFileConfined without buffering the full payload in memory.
+func (c *Client) Download(ctx context.Context, rawURL string, headers map[string]string, baseDir, relPath string, maxBytes int64, overwrite bool) (uai.DownloadReceipt, error) {
+	if maxBytes <= 0 {
+		return uai.DownloadReceipt{}, uai.UsageError("maxBytes must be positive")
+	}
+	if _, err := c.ValidateURL(rawURL); err != nil {
+		return uai.DownloadReceipt{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
+	if err != nil {
+		return uai.DownloadReceipt{}, uai.UsageError("construct download request")
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	if err := c.injectOriginAuth(ctx, req); err != nil {
+		return uai.DownloadReceipt{}, err
+	}
+	if c.cfg.AllowPublicHTTPS && hasSensitiveRequestHeader(req.Header) {
+		return uai.DownloadReceipt{}, uai.UsageError("credential headers are forbidden when AllowPublicHTTPS is enabled")
+	}
+	if tp := uai.TraceparentFromContext(ctx); tp != "" && req.Header.Get("Traceparent") == "" {
+		req.Header.Set("Traceparent", tp)
+	}
+	if req.Header.Get("User-Agent") == "" {
+		req.Header.Set("User-Agent", c.cfg.UserAgent)
+	}
+	if req.Header.Get("Accept-Encoding") == "" {
+		req.Header.Set("Accept-Encoding", "gzip")
+	}
+	httpResp, err := c.httpClient.Do(req)
+	if err != nil {
+		if uerr, ok := errors.AsType[*uai.Error](err); ok {
+			return uai.DownloadReceipt{}, uerr
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return uai.DownloadReceipt{}, uai.TimeoutError("upstream download timed out", err)
+		}
+		return uai.DownloadReceipt{}, uai.UpstreamError("upstream download network error", err)
+	}
+	defer func() { _ = httpResp.Body.Close() }()
+	if httpResp.StatusCode >= 400 {
+		return uai.DownloadReceipt{}, mapHTTPStatusError(httpResp.StatusCode, httpResp.Header)
+	}
+	wireLimited := &io.LimitedReader{R: httpResp.Body, N: maxBytes + 1}
+	var reader io.Reader = wireLimited
+	if strings.EqualFold(httpResp.Header.Get("Content-Encoding"), "gzip") {
+		gz, gzErr := gzip.NewReader(wireLimited)
+		if gzErr != nil {
+			return uai.DownloadReceipt{}, uai.UpstreamError("invalid gzip stream from upstream", gzErr)
+		}
+		defer func() { _ = gz.Close() }()
+		reader = gz
+	}
+	ct := httpResp.Header.Get("Content-Type")
+	return uai.WriteFileConfined(baseDir, relPath, ct, reader, maxBytes, overwrite)
 }
 
 // Transport exposes the SSRF-pinned http.RoundTripper for hardened proxies.
 func (c *Client) Transport() http.RoundTripper {
 	return c.httpClient.Transport
+}
+
+func (c *Client) injectOriginAuth(ctx context.Context, req *http.Request) error {
+	if c.origin == nil || c.origin.SecretName == "" || !strings.EqualFold(req.URL.Hostname(), c.originHost) {
+		return nil
+	}
+	hdr := c.origin.AuthHeader
+	if hdr == "" {
+		hdr = "Authorization"
+	}
+	if req.Header.Get(hdr) != "" {
+		return nil
+	}
+	lookup := uai.SecretsFromContext(ctx)
+	if lookup == nil {
+		return nil
+	}
+	val, ok, err := lookup.Get(ctx, c.origin.SecretName)
+	if err != nil {
+		return err
+	}
+	if ok && val != "" {
+		req.Header.Set(hdr, c.origin.AuthPrefix+val)
+	}
+	return nil
 }
 
 func (c *Client) waitBeforeRetry(ctx context.Context, attempt int, retryDelay time.Duration, lastErr error) error {

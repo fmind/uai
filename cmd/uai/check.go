@@ -1,0 +1,429 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
+	ufcli "github.com/urfave/cli/v3"
+
+	"github.com/fmind/uai"
+	"github.com/fmind/uai/manifest"
+	"github.com/fmind/uai/prompt"
+	"github.com/fmind/uai/skill"
+)
+
+const defaultCheckTimeout = 15 * time.Second
+
+type checkOptions struct {
+	Bin           string
+	Dir           string
+	URL           string
+	Format        string
+	Timeout       time.Duration
+	AllowLoopback bool
+	BearerEnv     string
+}
+
+type checkItem struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	Detail string `json:"detail,omitzero"`
+}
+
+type checkReport struct {
+	OK      bool        `json:"ok"`
+	Passed  int         `json:"passed"`
+	Failed  int         `json:"failed"`
+	Skipped int         `json:"skipped"`
+	Checks  []checkItem `json:"checks"`
+}
+
+func (r *checkReport) pass(id, detail string) {
+	r.Passed++
+	r.Checks = append(r.Checks, checkItem{ID: id, Status: "pass", Detail: detail})
+}
+
+func (r *checkReport) fail(id, detail string) {
+	r.Failed++
+	r.Checks = append(r.Checks, checkItem{ID: id, Status: "fail", Detail: detail})
+}
+
+func (r *checkReport) skip(id, detail string) {
+	r.Skipped++
+	r.Checks = append(r.Checks, checkItem{ID: id, Status: "skip", Detail: detail})
+}
+
+func buildCheckCommand(stdout io.Writer) *ufcli.Command {
+	return &ufcli.Command{
+		Name:  "check",
+		Usage: "Verify any UAI binary (--bin), repository (--dir), or HTTP endpoint (--url) in read-only black-box mode",
+		Flags: []ufcli.Flag{
+			&ufcli.StringFlag{Name: "bin", Usage: "Path to any compiled UAI binary (Go, Rust, Python, Node, etc.)"},
+			&ufcli.StringFlag{Name: "dir", Usage: "Path to a UAI repository directory containing manifests, skills/, or prompts/"},
+			&ufcli.StringFlag{Name: "url", Usage: "Base URL of a running UAI api-agent server (HTTPS required unless --allow-loopback)"},
+			&ufcli.StringFlag{Name: "format", Value: "json", Usage: "Report format: json (default) or text"},
+			&ufcli.DurationFlag{Name: "timeout", Value: defaultCheckTimeout, Usage: "Overall conformance check timeout"},
+			&ufcli.BoolFlag{Name: "allow-loopback", Usage: "Allow http://127.0.0.1 or localhost URLs on --url"},
+			&ufcli.StringFlag{Name: "bearer-env", Usage: "Environment variable name holding an optional Bearer token for --url"},
+		},
+		Action: func(ctx context.Context, c *ufcli.Command) error {
+			opts := checkOptions{
+				Bin:           strings.TrimSpace(c.String("bin")),
+				Dir:           strings.TrimSpace(c.String("dir")),
+				URL:           strings.TrimSpace(c.String("url")),
+				Format:        strings.ToLower(strings.TrimSpace(c.String("format"))),
+				Timeout:       c.Duration("timeout"),
+				AllowLoopback: c.Bool("allow-loopback"),
+				BearerEnv:     strings.TrimSpace(c.String("bearer-env")),
+			}
+			if opts.Bin == "" && opts.Dir == "" && opts.URL == "" {
+				return uai.UsageError("uai check requires at least one of --bin, --dir, or --url")
+			}
+			if opts.Format != "json" && opts.Format != "text" {
+				return uai.UsageError(fmt.Sprintf("invalid --format %q (expected json or text)", opts.Format))
+			}
+			if opts.Timeout <= 0 {
+				opts.Timeout = defaultCheckTimeout
+			}
+			runCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
+			defer cancel()
+
+			report, err := runConformanceChecks(runCtx, opts)
+			if err != nil {
+				return err
+			}
+			if err := writeCheckReport(stdout, report, opts.Format); err != nil {
+				return err
+			}
+			if !report.OK {
+				return uai.RuntimeError(fmt.Sprintf("conformance check failed (%d failed, %d passed)", report.Failed, report.Passed), nil)
+			}
+			return nil
+		},
+	}
+}
+
+func runConformanceChecks(ctx context.Context, opts checkOptions) (checkReport, error) {
+	report := checkReport{Checks: []checkItem{}}
+	if opts.Bin != "" {
+		if err := checkBinarySurface(ctx, opts.Bin, &report); err != nil {
+			return checkReport{}, err
+		}
+	}
+	if opts.Dir != "" {
+		checkRepoDir(opts.Dir, &report)
+	}
+	if opts.URL != "" {
+		bearer, err := resolveBearerFromEnv(opts.BearerEnv)
+		if err != nil {
+			return checkReport{}, err
+		}
+		checkHTTPURL(ctx, opts.URL, bearer, opts.AllowLoopback, false, &report)
+	}
+	report.OK = report.Failed == 0
+	return report, nil
+}
+
+func resolveBearerFromEnv(envName string) (string, error) {
+	if envName == "" {
+		return "", nil
+	}
+	val, ok := os.LookupEnv(envName)
+	if !ok || strings.TrimSpace(val) == "" {
+		return "", uai.AuthError("environment variable "+envName+" is not set", "export "+envName+" before running uai check --url")
+	}
+	return strings.TrimSpace(val), nil
+}
+
+func checkBinarySurface(ctx context.Context, binPath string, report *checkReport) error {
+	resolved, err := exec.LookPath(binPath)
+	if err != nil {
+		return uai.UsageError("cannot find --bin executable: " + binPath)
+	}
+	checkCLIBasics(ctx, resolved, report)
+	checkMCPStdio(ctx, resolved, report)
+	checkLocalHTTPServer(ctx, resolved, report)
+	return nil
+}
+
+func checkCLIBasics(ctx context.Context, bin string, report *checkReport) {
+	if code, out, errOut := execBin(ctx, bin, "--version"); code != 0 || strings.TrimSpace(out) == "" {
+		report.fail("cli.version", fmt.Sprintf("expected exit 0 with version output, got code=%d err=%s", code, compactLine(errOut)))
+	} else {
+		report.pass("cli.version", strings.TrimSpace(out))
+	}
+
+	if code, out, errOut := execBin(ctx, bin, "--help"); code != 0 {
+		report.fail("cli.help", fmt.Sprintf("expected exit 0, got code=%d err=%s", code, compactLine(errOut)))
+	} else {
+		missing := missingTokens(out, []string{"schema", "mcp", "api", "utcp", "manifest"})
+		if len(missing) > 0 {
+			report.fail("cli.help", "missing standard UAI commands in --help: "+strings.Join(missing, ", "))
+		} else {
+			report.pass("cli.help", "exposes schema, mcp, api, utcp, and manifest")
+		}
+	}
+
+	firstOpID := checkCLISchema(ctx, bin, report)
+	if firstOpID != "" {
+		checkCLISchemaOp(ctx, bin, firstOpID, report)
+	} else {
+		report.skip("cli.schema.op", "no operations declared in schema")
+	}
+
+	checkCLIUnknownCommand(ctx, bin, report)
+	checkCLIUTCP(ctx, bin, report)
+}
+
+func checkCLISchema(ctx context.Context, bin string, report *checkReport) string {
+	code, out, errOut := execBin(ctx, bin, "schema")
+	if code != 0 {
+		report.fail("cli.schema", fmt.Sprintf("schema exited %d: %s", code, compactLine(errOut)))
+		return ""
+	}
+	var doc struct {
+		Service    string `json:"service"`
+		Version    string `json:"version"`
+		Operations []struct {
+			ID string `json:"id"`
+		} `json:"operations"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil || doc.Service == "" {
+		report.fail("cli.schema", "invalid schema JSON catalog (missing service)")
+		return ""
+	}
+	report.pass("cli.schema", fmt.Sprintf("service=%s operations=%d", doc.Service, len(doc.Operations)))
+	if len(doc.Operations) > 0 {
+		return doc.Operations[0].ID
+	}
+	return ""
+}
+
+func checkCLISchemaOp(ctx context.Context, bin, opID string, report *checkReport) {
+	code, out, errOut := execBin(ctx, bin, "schema", opID)
+	if code != 0 {
+		report.fail("cli.schema.op", fmt.Sprintf("schema %s exited %d: %s", opID, code, compactLine(errOut)))
+		return
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		report.fail("cli.schema.op", "invalid JSON from schema "+opID)
+		return
+	}
+	for _, key := range []string{"input_schema", "output_schema", "error_schema", "exit_codes"} {
+		if _, ok := doc[key]; !ok {
+			report.fail("cli.schema.op", "schema "+opID+" missing "+key)
+			return
+		}
+	}
+	report.pass("cli.schema.op", "verified tri-schema contract for "+opID)
+}
+
+func checkCLIUnknownCommand(ctx context.Context, bin string, report *checkReport) {
+	code, out, errOut := execBin(ctx, bin, "__uai_nonexistent_cmd__")
+	if code != uai.ExitUsage {
+		report.fail("cli.unknown_command", fmt.Sprintf("expected semantic exit 2, got %d", code))
+		return
+	}
+	if strings.TrimSpace(out) != "" {
+		report.fail("cli.unknown_command", "stdout must be empty on usage_error")
+		return
+	}
+	var env uai.ErrorEnvelope
+	if err := json.Unmarshal([]byte(strings.TrimSpace(errOut)), &env); err != nil || env.ErrorCode != uai.CodeUsage {
+		report.fail("cli.unknown_command", "stderr missing canonical usage_error JSON envelope")
+		return
+	}
+	report.pass("cli.unknown_command", "exit 2 with redacted usage_error JSON on stderr")
+}
+
+func checkCLIUTCP(ctx context.Context, bin string, report *checkReport) {
+	code, out, errOut := execBin(ctx, bin, "utcp")
+	if code != 0 {
+		report.fail("cli.utcp", fmt.Sprintf("utcp exited %d: %s", code, compactLine(errOut)))
+		return
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		report.fail("cli.utcp", "invalid UTCP manual JSON")
+		return
+	}
+	if doc["manual_version"] == nil || doc["utcp_version"] == nil || doc["tools"] == nil {
+		report.fail("cli.utcp", "UTCP manual missing manual_version, utcp_version, or tools")
+		return
+	}
+	report.pass("cli.utcp", "valid deterministic UTCP manual")
+}
+
+func checkMCPStdio(ctx context.Context, bin string, report *checkReport) {
+	stdioCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(stdioCtx, bin, "mcp", "stdio")
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "uai-check", Version: version}, nil)
+	session, err := client.Connect(stdioCtx, &sdkmcp.CommandTransport{Command: cmd}, nil)
+	if err != nil {
+		report.fail("mcp.stdio", "MCP stdio handshake failed: "+err.Error())
+		return
+	}
+	defer func() { _ = session.Close() }()
+
+	toolsRes, err := session.ListTools(stdioCtx, nil)
+	if err != nil {
+		report.fail("mcp.stdio", "tools/list failed: "+err.Error())
+		return
+	}
+	for _, tool := range toolsRes.Tools {
+		if tool.Annotations == nil {
+			report.fail("mcp.stdio", "tool "+tool.Name+" missing ToolAnnotations")
+			return
+		}
+		if !tool.Annotations.ReadOnlyHint {
+			report.fail("mcp.stdio", "mutating tool "+tool.Name+" exposed by default without --allow-mutations")
+			return
+		}
+	}
+	report.pass("mcp.stdio", fmt.Sprintf("handshake ok, %d read-only tool(s) with annotations", len(toolsRes.Tools)))
+}
+
+func checkRepoDir(dir string, report *checkReport) {
+	found := 0
+	found += checkManifestFile(dir, "plugin.json", "dir.plugin_json", manifest.VerifyPluginJSON, report)
+	found += checkManifestFile(dir, "mcp.json", "dir.mcp_json", manifest.VerifyMCPJSON, report)
+	found += checkManifestFile(dir, "server.json", "dir.server_json", manifest.VerifyServerJSON, report)
+	found += checkRepoSkills(dir, report)
+	found += checkRepoPrompts(dir, report)
+	if found == 0 {
+		report.fail("dir.artifacts", "no UAI manifests (plugin.json/mcp.json/server.json), skills/, or prompts/ found in "+dir)
+	}
+}
+
+func checkManifestFile(dir, filename, id string, verify func([]byte) error, report *checkReport) int {
+	raw, err := os.ReadFile(filepath.Join(dir, filename)) //nolint:gosec // explicit user --dir with fixed manifest filename
+	if err != nil {
+		if os.IsNotExist(err) {
+			report.skip(id, filename+" not present")
+			return 0
+		}
+		report.fail(id, "read "+filename+": "+err.Error())
+		return 1
+	}
+	if err := verify(raw); err != nil {
+		report.fail(id, err.Error())
+		return 1
+	}
+	report.pass(id, filename+" conforms to schema and security rules")
+	return 1
+}
+
+func checkRepoSkills(dir string, report *checkReport) int {
+	entries, err := os.ReadDir(filepath.Join(dir, "skills"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			report.skip("dir.skills", "skills/ directory not present")
+			return 0
+		}
+		report.fail("dir.skills", "read skills/: "+err.Error())
+		return 1
+	}
+	fsys := os.DirFS(dir)
+	validated := 0
+	for _, e := range entries {
+		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		if _, err := skill.Load(fsys, e.Name()); err != nil {
+			report.fail("dir.skills", "skills/"+e.Name()+": "+err.Error())
+			return 1
+		}
+		validated++
+	}
+	if validated == 0 {
+		report.fail("dir.skills", "skills/ contains no skill subdirectories")
+		return 1
+	}
+	report.pass("dir.skills", fmt.Sprintf("validated %d embedded skill bundle(s)", validated))
+	return 1
+}
+
+func checkRepoPrompts(dir string, report *checkReport) int {
+	if _, err := os.Stat(filepath.Join(dir, "prompts")); err != nil {
+		if os.IsNotExist(err) {
+			report.skip("dir.prompts", "prompts/ directory not present")
+			return 0
+		}
+		report.fail("dir.prompts", "stat prompts/: "+err.Error())
+		return 1
+	}
+	cat, err := prompt.Load(os.DirFS(dir))
+	if err != nil {
+		report.fail("dir.prompts", err.Error())
+		return 1
+	}
+	report.pass("dir.prompts", fmt.Sprintf("validated %d prompt template(s)", len(cat.Prompts())))
+	return 1
+}
+
+func execBin(ctx context.Context, bin string, args ...string) (code int, stdout, stderr string) {
+	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // user-selected --bin executable for black-box conformance check
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	err := cmd.Run()
+	if err == nil {
+		return 0, out.String(), errBuf.String()
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return exitErr.ExitCode(), out.String(), errBuf.String()
+	}
+	return 1, out.String(), err.Error()
+}
+
+func missingTokens(haystack string, tokens []string) []string {
+	var missing []string
+	for _, tok := range tokens {
+		if !strings.Contains(haystack, tok) {
+			missing = append(missing, tok)
+		}
+	}
+	slices.Sort(missing)
+	return missing
+}
+
+func compactLine(s string) string {
+	line := strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	if len(line) > 160 {
+		return line[:160] + "..."
+	}
+	return line
+}
+
+func writeCheckReport(w io.Writer, report checkReport, format string) error {
+	if format == "text" {
+		for _, item := range report.Checks {
+			if _, err := fmt.Fprintf(w, "[%s] %s: %s\n", strings.ToUpper(item.Status), item.ID, item.Detail); err != nil {
+				return err
+			}
+		}
+		_, err := fmt.Fprintf(w, "Summary: %d passed, %d failed, %d skipped\n", report.Passed, report.Failed, report.Skipped)
+		return err
+	}
+	raw, err := json.Marshal(report, json.Deterministic(true), jsontext.WithIndent("  "))
+	if err != nil {
+		return uai.RuntimeError("marshal conformance report", err)
+	}
+	_, err = w.Write(append(raw, '\n'))
+	return err
+}

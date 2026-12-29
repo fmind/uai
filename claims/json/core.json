@@ -160,6 +160,7 @@
                 "prompt",
                 "schema",
                 "skill",
+                "utcp",
                 "version"
               ]
             }

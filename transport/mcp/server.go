@@ -26,31 +26,57 @@ import (
 	"github.com/fmind/uai/skill"
 )
 
-// ServerCardSchema is the SEP-2127 MCP Server Card JSON Schema URI.
+// ServerCardSchema is the SEP-2127 Final MCP Server Card JSON Schema URI.
 const ServerCardSchema = "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json"
+
+// SkillsExtensionID is the SEP-2640 MCP Skills extension identifier.
+const SkillsExtensionID = "io.modelcontextprotocol/skills"
+
+// SupportedProtocolVersions returns the MCP protocol versions advertised and
+// accepted by UAI (excluding deprecated 2024-11-05).
+func SupportedProtocolVersions() []string {
+	var out []string
+	for _, v := range sdkmcp.SupportedProtocolVersions() {
+		if v != "2024-11-05" {
+			out = append(out, v)
+		}
+	}
+	if len(out) == 0 {
+		return []string{"2026-07-28", "2025-11-25"}
+	}
+	return out
+}
 
 // ServerOptions configures an MCP Server projected from a uai.App.
 type ServerOptions struct {
 	AllowMutations bool
 	PublicURL      string
+	ServerName     string
+	AuthEnabled    bool
+	AuthServers    []string
 	Logger         *slog.Logger
 	Redactor       *logx.Redactor
 	Secrets        uai.SecretLookup
 }
 
 // Server wraps the configured official SDK *mcp.Server alongside metadata for
-// pre-auth Server Cards and HTTP mounting.
+// pre-auth Server Cards, SEP-2640 skills, and HTTP mounting.
 type Server struct {
 	App            *uai.App
 	SDK            *sdkmcp.Server
 	AllowMutations bool
 	PublicURL      string
+	ServerName     string
+	AuthEnabled    bool
+	AuthServers    []string
 	Logger         *slog.Logger
 	Redactor       *logx.Redactor
 	Secrets        uai.SecretLookup
 
 	knownTools   map[string]*uai.Operation
+	dryRunTools  map[string]*uai.Operation
 	knownPrompts map[string]*prompt.Prompt
+	skillBundle  *skill.Bundle
 	toolNames    []string
 	promptNames  []string
 	resourceURIs []string
@@ -75,6 +101,7 @@ func NewServer(app *uai.App, opts ServerOptions) (*Server, error) {
 	caps := &sdkmcp.ServerCapabilities{Tools: &sdkmcp.ToolCapabilities{}}
 	if app.SkillFS != nil {
 		caps.Resources = &sdkmcp.ResourceCapabilities{}
+		caps.AddExtension(SkillsExtensionID, map[string]any{})
 	}
 	if app.PromptsFS != nil {
 		caps.Prompts = &sdkmcp.PromptCapabilities{}
@@ -89,26 +116,46 @@ func NewServer(app *uai.App, opts ServerOptions) (*Server, error) {
 			WebsiteURL:  app.Homepage,
 		},
 		&sdkmcp.ServerOptions{
-			Instructions: instructions,
-			Capabilities: caps,
-			Logger:       opts.Logger,
+			Instructions:              instructions,
+			Capabilities:              caps,
+			Logger:                    opts.Logger,
+			SupportedProtocolVersions: SupportedProtocolVersions(),
+			SetCacheable: func(ctx context.Context, _ sdkmcp.Request, c *sdkmcp.Cacheable) {
+				c.TTLMs = 300_000
+				if isAuthActive(ctx) {
+					c.CacheScope = "private"
+				} else {
+					c.CacheScope = "public"
+				}
+			},
 		},
 	)
 
+	srvName := strings.TrimSpace(opts.ServerName)
+	if srvName == "" {
+		srvName = deriveReverseDNSName(app)
+	}
 	s := &Server{
 		App:            app,
 		SDK:            sdkSrv,
 		AllowMutations: opts.AllowMutations,
 		PublicURL:      strings.TrimRight(strings.TrimSpace(opts.PublicURL), "/"),
+		ServerName:     srvName,
+		AuthEnabled:    opts.AuthEnabled || len(opts.AuthServers) > 0,
+		AuthServers:    slices.Clone(opts.AuthServers),
 		Logger:         opts.Logger,
 		Redactor:       opts.Redactor,
 		Secrets:        opts.Secrets,
 		knownTools:     make(map[string]*uai.Operation),
+		dryRunTools:    make(map[string]*uai.Operation),
 		knownPrompts:   make(map[string]*prompt.Prompt),
 	}
 
 	s.registerTools()
 	if err := s.registerSkillResources(); err != nil {
+		return nil, err
+	}
+	if err := s.registerSkillsExtension(); err != nil {
 		return nil, err
 	}
 	if err := s.registerPrompts(); err != nil {
@@ -123,9 +170,9 @@ func (s *Server) RunStdio(ctx context.Context) error {
 	return s.SDK.Run(ctx, &sdkmcp.StdioTransport{})
 }
 
-// RenderServerCard renders static pre-auth metadata for /mcp/server-card
-// (SEP-2127) and /.well-known/mcp/server-card.json (SEP-1649) using an
-// explicitly configured publicBaseURL (never r.Host).
+// RenderServerCard renders static SEP-2127 Final pre-auth metadata for
+// /mcp/server-card and /.well-known/mcp/server-card.json using an explicitly
+// configured publicBaseURL (never r.Host).
 func (s *Server) RenderServerCard(publicBaseURL string) ([]byte, error) {
 	base := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
 	if base == "" {
@@ -134,28 +181,41 @@ func (s *Server) RenderServerCard(publicBaseURL string) ([]byte, error) {
 	if base == "" {
 		return nil, uai.UsageError("explicit --public-url is required for MCP Server Card")
 	}
-	versions := sdkmcp.SupportedProtocolVersions()
-	latest := "2026-07-28"
-	if len(versions) > 0 {
-		latest = versions[0]
-	}
+	versions := SupportedProtocolVersions()
 	title := s.App.Title
 	if title == "" {
 		title = s.App.Name
 	}
+	remote := map[string]any{
+		"type":                      "streamable-http",
+		"url":                       base + "/mcp",
+		"supportedProtocolVersions": versions,
+	}
+	if s.AuthEnabled {
+		remote["authentication"] = map[string]any{
+			"type":                   "oauth2",
+			"oauthProtectedResource": base + "/.well-known/oauth-protected-resource",
+		}
+	}
 	card := map[string]any{
-		"$schema":         ServerCardSchema,
-		"version":         "1.0",
-		"protocolVersion": latest,
-		"supported":       versions,
-		"serverInfo":      map[string]any{"name": s.App.Name, "title": title, "version": s.App.Version, "websiteUrl": s.App.Homepage},
-		"description":     s.App.Description,
-		"transport":       map[string]any{"type": "streamable-http", "endpoint": base + "/mcp"},
-		"capabilities":    map[string]any{"tools": len(s.toolNames) > 0, "resources": len(s.resourceURIs) > 0, "prompts": len(s.promptNames) > 0},
-		"authentication":  map[string]any{"oauthProtectedResource": base + "/.well-known/oauth-protected-resource"},
-		"toolsCount":      len(s.toolNames),
-		"resourcesCount":  len(s.resourceURIs),
-		"promptsCount":    len(s.promptNames),
+		"$schema":     ServerCardSchema,
+		"name":        s.ServerName,
+		"title":       title,
+		"version":     s.App.Version,
+		"description": s.App.Description,
+		"remotes":     []map[string]any{remote},
+		"capabilities": map[string]any{
+			"tools":     len(s.toolNames) > 0,
+			"resources": len(s.resourceURIs) > 0,
+			"prompts":   len(s.promptNames) > 0,
+			"skills":    s.skillBundle != nil,
+		},
+	}
+	if s.App.Homepage != "" {
+		card["websiteUrl"] = s.App.Homepage
+	}
+	if s.App.Repository != "" {
+		card["repository"] = map[string]any{"url": s.App.Repository, "source": "github"}
 	}
 	raw, err := json.Marshal(card, json.Deterministic(true), jsontext.WithIndent("  "))
 	if err != nil {
@@ -164,47 +224,102 @@ func (s *Server) RenderServerCard(publicBaseURL string) ([]byte, error) {
 	return append(raw, '\n'), nil
 }
 
+// RenderAICatalog renders a SEP-2127 domain-level /.well-known/ai-catalog.json
+// document pointing clients to this server's MCP Server Card.
+func (s *Server) RenderAICatalog(publicBaseURL string) ([]byte, error) {
+	base := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
+	if base == "" {
+		base = s.PublicURL
+	}
+	if base == "" {
+		return nil, uai.UsageError("explicit --public-url is required for ai-catalog.json")
+	}
+	doc := map[string]any{
+		"servers": []map[string]any{{
+			"name":       s.ServerName,
+			"serverCard": base + "/mcp/server-card",
+			"mediaType":  "application/mcp-server-card+json",
+		}},
+	}
+	raw, err := json.Marshal(doc, json.Deterministic(true), jsontext.WithIndent("  "))
+	if err != nil {
+		return nil, uai.RuntimeError("marshal ai-catalog.json", err)
+	}
+	return append(raw, '\n'), nil
+}
+
 func (s *Server) registerTools() {
 	for _, op := range s.App.Operations() {
-		if !op.Annotations.ReadOnly && !s.AllowMutations {
-			continue
-		}
 		toolName := formatToolName(s.App.Name, op.ID)
-		inSchema := cloneInputSchemaForMCP(op)
-		tool := &sdkmcp.Tool{
-			Name:         toolName,
-			Description:  op.Summary,
-			InputSchema:  inSchema,
-			OutputSchema: op.OutputSchema,
-			Annotations: &sdkmcp.ToolAnnotations{
-				ReadOnlyHint:    op.Annotations.ReadOnly,
-				DestructiveHint: new(op.Annotations.Destructive),
-				IdempotentHint:  op.Annotations.Idempotent,
-				OpenWorldHint:   new(op.Annotations.OpenWorld),
-			},
+		if op.Annotations.ReadOnly || s.AllowMutations {
+			inSchema := cloneInputSchemaForMCP(op)
+			tool := &sdkmcp.Tool{
+				Name:         toolName,
+				Title:        op.Summary,
+				Description:  op.Summary,
+				InputSchema:  inSchema,
+				OutputSchema: op.OutputSchema,
+				Annotations: &sdkmcp.ToolAnnotations{
+					ReadOnlyHint:    op.Annotations.ReadOnly,
+					DestructiveHint: new(op.Annotations.Destructive),
+					IdempotentHint:  op.Annotations.Idempotent,
+					OpenWorldHint:   new(op.Annotations.OpenWorld),
+				},
+			}
+			s.knownTools[toolName] = op
+			s.toolNames = append(s.toolNames, toolName)
+			s.SDK.AddTool(tool, s.makeToolHandler(op, false))
 		}
-		s.knownTools[toolName] = op
-		s.toolNames = append(s.toolNames, toolName)
-		s.SDK.AddTool(tool, s.makeToolHandler(op))
+		if op.HasDryRun && op.DryRunSchema != nil {
+			dryName := toolName + "_dry_run"
+			dryTool := &sdkmcp.Tool{
+				Name:         dryName,
+				Title:        "Dry-run preview: " + op.Summary,
+				Description:  "Preview planned side effects without mutating state: " + op.Summary,
+				InputSchema:  op.InputSchema,
+				OutputSchema: op.DryRunSchema,
+				Annotations: &sdkmcp.ToolAnnotations{
+					ReadOnlyHint:    true,
+					DestructiveHint: new(false),
+					IdempotentHint:  true,
+					OpenWorldHint:   new(op.Annotations.OpenWorld),
+				},
+			}
+			s.dryRunTools[dryName] = op
+			s.toolNames = append(s.toolNames, dryName)
+			s.SDK.AddTool(dryTool, s.makeToolHandler(op, true))
+		}
 	}
 }
 
-func (s *Server) makeToolHandler(op *uai.Operation) sdkmcp.ToolHandler {
+func (s *Server) makeToolHandler(op *uai.Operation, dryRun bool) sdkmcp.ToolHandler {
 	return func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
-		if !op.Annotations.ReadOnly && !s.AllowMutations {
+		if !dryRun && !op.Annotations.ReadOnly && !s.AllowMutations {
 			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "mutating tool is disabled on this server"}
 		}
 		if err := checkTokenScopes(ctx, op.Auth.Scopes); err != nil {
 			return s.errorToolResult(err), nil
 		}
-		args, fields, rpcErr := decodeMCPToolArgs(op, req)
+		args, fields, rpcErr := decodeMCPToolArgs(op, req, dryRun)
 		if rpcErr != nil {
 			return nil, rpcErr
 		}
 		callCtx := uai.WithLogger(uai.WithSecrets(ctx, s.Secrets), s.Logger)
-		res, _, err := op.Invoke(callCtx, args, uai.InvokeOptions{Fields: fields})
+		if req.Session != nil && req.Params != nil {
+			if tok := req.Params.GetProgressToken(); tok != nil {
+				callCtx = uai.WithProgress(callCtx, func(current, total float64, message string) {
+					_ = req.Session.NotifyProgress(ctx, &sdkmcp.ProgressNotificationParams{
+						ProgressToken: tok,
+						Progress:      current,
+						Total:         total,
+						Message:       uai.SanitizeUntrustedText(message),
+					})
+				})
+			}
+		}
+		res, _, err := op.Invoke(callCtx, args, uai.InvokeOptions{DryRun: dryRun, Fields: fields})
 		if err != nil {
-			if uerr, ok := errors.AsType[*uai.Error](err); ok && uerr.Code == uai.CodeUsage {
+			if uerr, ok := errors.AsType[*uai.Error](err); ok && uerr.Code == uai.CodeUsage && !uerr.OutputBudget {
 				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: formatInvalidParams(uerr.Envelope(s.redact))}
 			}
 			return s.errorToolResult(err), nil
@@ -220,14 +335,16 @@ func (s *Server) makeToolHandler(op *uai.Operation) sdkmcp.ToolHandler {
 	}
 }
 
-func decodeMCPToolArgs(op *uai.Operation, req *sdkmcp.CallToolRequest) (map[string]any, []string, error) {
+func decodeMCPToolArgs(op *uai.Operation, req *sdkmcp.CallToolRequest, dryRun bool) (map[string]any, []string, error) {
 	args := map[string]any{}
 	if req.Params != nil && len(req.Params.Arguments) > 0 {
-		if err := json.Unmarshal(req.Params.Arguments, &args); err != nil {
+		decoded, err := uai.DecodeExactJSONObject(req.Params.Arguments)
+		if err != nil {
 			return nil, nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "invalid JSON arguments"}
 		}
+		args = decoded
 	}
-	if !op.SupportsFields {
+	if dryRun || !op.SupportsFields {
 		return args, nil, nil
 	}
 	rawFields, exists := args["fields"]
@@ -250,27 +367,121 @@ func (s *Server) registerSkillResources() error {
 	if err != nil {
 		return err
 	}
+	s.skillBundle = bundle
 	for _, f := range bundle.Files {
 		uri := fmt.Sprintf("skill://%s/%s", bundle.Slug, f.Path)
+		mimeType := skill.MIMETypeForPath(f.Path)
 		content := string(f.Content)
 		res := &sdkmcp.Resource{
 			URI:         uri,
 			Name:        f.Path,
 			Description: bundle.Frontmatter.Description,
-			MIMEType:    "text/markdown",
+			MIMEType:    mimeType,
+			Size:        f.Size,
 		}
 		s.resourceURIs = append(s.resourceURIs, uri)
 		s.SDK.AddResource(res, func(_ context.Context, _ *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
 			return &sdkmcp.ReadResourceResult{
 				Contents: []*sdkmcp.ResourceContents{{
 					URI:      uri,
-					MIMEType: "text/markdown",
+					MIMEType: mimeType,
 					Text:     content,
 				}},
 			}, nil
 		})
 	}
 	return nil
+}
+
+// SkillResourceMeta models one file resource in SEP-2640 skills/list and skills/get.
+type SkillResourceMeta struct {
+	URI      string `json:"uri"`
+	Digest   string `json:"digest"`
+	Size     int64  `json:"size"`
+	MIMEType string `json:"mimeType"`
+}
+
+// SkillEntry models one skill record returned by SEP-2640 skills/list and skills/get.
+type SkillEntry struct {
+	URI         string              `json:"uri"`
+	Frontmatter skill.Frontmatter   `json:"frontmatter"`
+	Resources   []SkillResourceMeta `json:"resources"`
+}
+
+// ListSkillsParams defines parameters for SEP-2640 skills/list.
+type ListSkillsParams struct {
+	sdkmcp.ParamsBase
+}
+
+// ListSkillsResult defines the result payload for SEP-2640 skills/list.
+type ListSkillsResult struct {
+	sdkmcp.ResultBase
+
+	ResultType string       `json:"resultType"`
+	Skills     []SkillEntry `json:"skills"`
+}
+
+// GetSkillParams defines parameters for SEP-2640 skills/get.
+type GetSkillParams struct {
+	sdkmcp.ParamsBase
+
+	URI string `json:"uri"`
+}
+
+// GetSkillResult defines the result payload for SEP-2640 skills/get.
+type GetSkillResult struct {
+	sdkmcp.ResultBase
+
+	SkillEntry
+}
+
+func (s *Server) registerSkillsExtension() error {
+	if s.skillBundle == nil {
+		return nil
+	}
+	entry := s.buildSkillEntry()
+	if err := sdkmcp.AddReceivingCustomMethod(s.SDK, "skills/list", func(_ context.Context, _ *sdkmcp.ServerSession, _ *ListSkillsParams) (*ListSkillsResult, error) {
+		return &ListSkillsResult{
+			ResultType: "complete",
+			Skills:     []SkillEntry{entry},
+		}, nil
+	}); err != nil {
+		return err
+	}
+	return sdkmcp.AddReceivingCustomMethod(s.SDK, "skills/get", func(_ context.Context, _ *sdkmcp.ServerSession, params *GetSkillParams) (*GetSkillResult, error) {
+		if params == nil || (params.URI != entry.URI && params.URI != entry.URI+"/SKILL.md") {
+			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "unknown skill URI"}
+		}
+		return &GetSkillResult{SkillEntry: entry}, nil
+	})
+}
+
+func (s *Server) buildSkillEntry() SkillEntry {
+	b := s.skillBundle
+	resources := make([]SkillResourceMeta, 0, len(b.Files))
+	for _, f := range b.Files {
+		resources = append(resources, SkillResourceMeta{
+			URI:      fmt.Sprintf("skill://%s/%s", b.Slug, f.Path),
+			Digest:   f.SHA256,
+			Size:     f.Size,
+			MIMEType: skill.MIMETypeForPath(f.Path),
+		})
+	}
+	return SkillEntry{
+		URI:         "skill://" + b.Slug,
+		Frontmatter: b.Frontmatter,
+		Resources:   resources,
+	}
+}
+
+func deriveReverseDNSName(app *uai.App) string {
+	repo := strings.TrimRight(strings.TrimSpace(app.Repository), "/")
+	if after, ok := strings.CutPrefix(repo, "https://github.com/"); ok {
+		if owner, name, found := strings.Cut(after, "/"); found && owner != "" && name != "" {
+			return "io.github." + strings.ToLower(owner) + "/" + name
+		}
+	}
+	return "io.github.local/" + app.Name
 }
 
 func (s *Server) registerPrompts() error {
@@ -339,6 +550,9 @@ func (s *Server) checkMethodTarget(method string, req sdkmcp.Request) error {
 	case "tools/call":
 		callReq, ok := req.(*sdkmcp.CallToolRequest)
 		if !ok || callReq.Params == nil {
+			return nil
+		}
+		if _, isDry := s.dryRunTools[callReq.Params.Name]; isDry {
 			return nil
 		}
 		op, exists := s.knownTools[callReq.Params.Name]

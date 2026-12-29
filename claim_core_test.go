@@ -120,7 +120,7 @@ func TestCoreReservedRootCommands(t *testing.T) {
 	}, func(c *claims.C) {
 		c.Step("Verify reserved root list is sorted and defensive", func() {
 			got := uai.ReservedRootCommands()
-			want := []string{"api", "completion", "help", "manifest", "mcp", "prompt", "schema", "skill", "version"}
+			want := []string{"api", "completion", "help", "manifest", "mcp", "prompt", "schema", "skill", "utcp", "version"}
 			if !slices.Equal(got, want) {
 				c.Fatalf("ReservedRootCommands() = %v, want %v", got, want)
 			}
@@ -132,7 +132,7 @@ func TestCoreReservedRootCommands(t *testing.T) {
 		})
 
 		c.Step("Verify case-insensitive collision checks and non-reserved domain names", func() {
-			for _, name := range []string{"mcp", " MCP ", "Api", "Manifest", "Skill", "PROMPT", "schema", "completion", "help", "version"} {
+			for _, name := range []string{"mcp", " MCP ", "Api", "Manifest", "Skill", "PROMPT", "schema", "utcp", "completion", "help", "version"} {
 				if !uai.IsReservedRootCommand(name) {
 					c.Fatalf("IsReservedRootCommand(%q) = false, want true", name)
 				}
@@ -196,10 +196,78 @@ func TestCoreTriSchemaCompiler(t *testing.T) {
 			if strings.Contains(uerr.FieldErrors[0].Message, "SECRETVAL") {
 				c.Fatalf("field_error leaked raw input value: %+v", uerr.FieldErrors)
 			}
-			// Enum failure through res.Validate must also redact raw input values.
-			badEnum := uai.ValidateValue(inSchema, inRes, map[string]any{"q": "dvf", "format": "RAW_LEAK_TOKEN"})
-			if badEnum == nil || strings.Contains(badEnum.Error(), "RAW_LEAK_TOKEN") {
-				c.Fatalf("enum validation error leaked raw value or passed unexpectedly: %v", badEnum)
+			// Validation failures across enum, minLength, type, and minimum MUST redact raw values in Envelope JSON AND emit true JSON Pointers.
+			for _, tc := range []struct {
+				input   map[string]any
+				secret  string
+				wantPtr string
+			}{
+				{map[string]any{"q": "dvf", "format": "RAW_LEAK_TOKEN"}, "RAW_LEAK_TOKEN", "/format"},
+				{map[string]any{"q": "X"}, `"X"`, "/q"},
+				{map[string]any{"q": 987654}, "987654", "/q"},
+				{map[string]any{"q": "dvf", "limit": -777}, "-777", "/limit"},
+			} {
+				vErr := uai.ValidateValue(inSchema, inRes, tc.input)
+				vUErr, ok := errors.AsType[*uai.Error](vErr)
+				if !ok || len(vUErr.FieldErrors) == 0 {
+					c.Fatalf("expected usage_error with field_errors for %v, got %v", tc.input, vErr)
+				}
+				envRaw, mErr := json.Marshal(vUErr.Envelope(nil))
+				if mErr != nil {
+					c.Fatal(mErr)
+				}
+				if strings.Contains(string(envRaw), tc.secret) {
+					c.Fatalf("envelope leaked raw input %q: %s", tc.secret, envRaw)
+				}
+				if vUErr.FieldErrors[0].Pointer != tc.wantPtr {
+					c.Fatalf("expected pointer %q for %v, got %q (msg=%q)", tc.wantPtr, tc.input, vUErr.FieldErrors[0].Pointer, vUErr.FieldErrors[0].Message)
+				}
+			}
+
+			// Verify ApplyDefaults, int64 > 2^53 precision preservation, App.Use middleware, and raised max_bytes ceiling.
+			type bigIn struct {
+				Snowflake int64  `json:"snowflake"`
+				Limit     int    `json:"limit,omitzero" uai:"min=1;max=100;default=25"`
+				Format    string `json:"format,omitzero" uai:"default=csv"`
+			}
+			type bigOut struct {
+				Snowflake int64  `json:"snowflake"`
+				Limit     int    `json:"limit"`
+				Format    string `json:"format"`
+				Blob      string `json:"blob"`
+			}
+			mwRan := false
+			app := uai.NewApp("precision-demo", "0.1.0", "precision")
+			app.Use(func(next uai.OpInvoker) uai.OpInvoker {
+				return func(ctx context.Context, op *uai.Operation, rawInput any, opts uai.InvokeOptions) (any, uai.ResponseMeta, error) {
+					mwRan = true
+					return next(ctx, op, rawInput, opts)
+				}
+			})
+			const exactSnowflake int64 = 9007199254740993 // 2^53 + 1
+			if err := uai.HandleRead(app, uai.OpSpec[bigIn, bigOut]{
+				ID:      "records.get",
+				Summary: "Fetch exact 64-bit record",
+			}, func(_ context.Context, in bigIn) (bigOut, error) {
+				return bigOut{Snowflake: in.Snowflake, Limit: in.Limit, Format: in.Format, Blob: strings.Repeat("a", 70<<10)}, nil
+			}); err != nil {
+				c.Fatal(err)
+			}
+			op, _ := app.Operation("records.get")
+			got, _, err := op.Invoke(t.Context(), map[string]any{"snowflake": exactSnowflake}, uai.InvokeOptions{MaxResponseBytes: 128 << 10})
+			if err != nil {
+				c.Fatalf("expected raised max_bytes=128KiB and defaults to succeed, got %v", err)
+			}
+			rawGot, mErr := json.Marshal(got)
+			if mErr != nil {
+				c.Fatal(mErr)
+			}
+			if !mwRan || !strings.Contains(string(rawGot), "9007199254740993") || !strings.Contains(string(rawGot), `"limit":25`) || !strings.Contains(string(rawGot), `"format":"csv"`) {
+				c.Fatalf("expected middleware, exact int64, and defaults applied: mw=%v raw=%s", mwRan, rawGot[:min(200, len(rawGot))])
+			}
+			// Requesting above hard MaxResponseBytesCeiling fails closed.
+			if _, _, err := op.Invoke(t.Context(), map[string]any{"snowflake": exactSnowflake}, uai.InvokeOptions{MaxResponseBytes: uai.MaxResponseBytesCeiling + 1}); err == nil {
+				c.Fatal("expected max_bytes above hard ceiling to fail")
 			}
 
 			outSchema, _, err := uai.CompileOutputSchema(reflect.TypeFor[datasetOut](), true, []string{"id"})

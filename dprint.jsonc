@@ -5,7 +5,8 @@
   "excludes": [
     "claims/json/",
     "claims/*.md",
-    "!claims/CONTEXT.md"
+    "!claims/CONTEXT.md",
+    "manifest/testdata/schemas/"
   ],
   "markdown": {
     "textWrap": "never"

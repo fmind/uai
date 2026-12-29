@@ -34,6 +34,8 @@ type Error struct {
 	RetryAfterMS int64
 	FieldErrors  []FieldError
 	Cause        error
+	HTTPStatus   int
+	OutputBudget bool
 }
 
 // NewError constructs a canonical Error for code and safe message.
@@ -137,6 +139,14 @@ func (e *Error) WithRetryAfter(d time.Duration) *Error {
 	if d > 0 {
 		cp.RetryAfterMS = d.Milliseconds()
 	}
+	return &cp
+}
+
+// WithHTTPStatus returns a shallow copy overriding the HTTP Problem Details
+// status code (for example 413 or 415) without abusing Hint.
+func (e *Error) WithHTTPStatus(status int) *Error {
+	cp := *e
+	cp.HTTPStatus = status
 	return &cp
 }
 

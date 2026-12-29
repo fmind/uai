@@ -287,7 +287,7 @@ func parsePromptArgs(rt *runner.Runtime, c *ufcli.Command) (map[string]string, e
 		return nil, err
 	}
 	if len(rawBytes) > 0 {
-		if err := json.Unmarshal(rawBytes, &args); err != nil {
+		if err := json.Unmarshal(rawBytes, &args); err != nil || args == nil {
 			return nil, uai.UsageError("invalid JSON string map in --input")
 		}
 	}
@@ -310,7 +310,7 @@ func buildManifestCommand(rt *runner.Runtime) *ufcli.Command {
 	}
 	return &ufcli.Command{
 		Name:  "manifest",
-		Usage: "Generate or verify Agent Plugins 1.0 (plugin.json, mcp.json) and MCP Registry (server.json) manifests",
+		Usage: "Generate or verify Agent Plugins 1.1.0 (plugin.json, mcp.json) and MCP Registry (server.json) manifests",
 		Commands: []*ufcli.Command{
 			{
 				Name:  "generate",
@@ -386,6 +386,9 @@ func renderManifestFiles(app *uai.App, c *ufcli.Command) ([]manifestFile, error)
 		return nil, err
 	}
 	if err := manifest.VerifyMCPJSON(mJSON); err != nil {
+		return nil, err
+	}
+	if err := manifest.VerifyServerJSON(sJSON); err != nil {
 		return nil, err
 	}
 	return []manifestFile{

@@ -17,7 +17,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
 	"github.com/fmind/uai"
-	"github.com/fmind/uai/internal/httpsec"
+	"github.com/fmind/uai/httpsec"
 )
 
 // HTTPMode selects the Streamable HTTP MCP transport profile.
@@ -53,7 +53,9 @@ type HTTPConfig struct {
 	Mode                    HTTPMode
 	ListenAddr              string
 	AllowedHosts            []string
+	AllowedOrigins          []string
 	PublicURL               string
+	AllowUnauthenticated    bool
 	MaxRequestBodyBytes     int64
 	SessionTimeout          time.Duration
 	MaxSessions             int
@@ -72,7 +74,7 @@ type HTTPConfig struct {
 // stateless-json (MCP 2026-07-28 default), streamable-sse (with cleared write
 // deadlines), and opt-in stateful (principal-bound sessions + EventStore).
 func (s *Server) NewHTTPHandler(cfg HTTPConfig) (http.Handler, error) {
-	cfg, err := normalizeHTTPConfig(cfg)
+	cfg, err := s.normalizeHTTPConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -86,15 +88,19 @@ func (s *Server) NewHTTPHandler(cfg HTTPConfig) (http.Handler, error) {
 		handler = s.wrapBearerAuth(handler, cfg)
 	}
 	if !cfg.PreGuarded {
+		effectiveHosts := httpsec.AutoAllowPublicHost(cfg.AllowedHosts, cfg.PublicURL)
 		handler = httpsec.RejectCompressed(handler)
-		handler = httpsec.GuardHostAndOrigin(cfg.AllowedHosts, handler)
+		handler = httpsec.GuardHostAndOriginWithOptions(httpsec.GuardOptions{
+			AllowedHosts:   effectiveHosts,
+			AllowedOrigins: cfg.AllowedOrigins,
+		}, handler)
 		handler = httpsec.PropagateTraceparent(handler)
 		handler = httpsec.BaselineHeadersMiddleware(handler)
 	}
 	return handler, nil
 }
 
-func normalizeHTTPConfig(cfg HTTPConfig) (HTTPConfig, error) {
+func (s *Server) normalizeHTTPConfig(cfg HTTPConfig) (HTTPConfig, error) {
 	if cfg.Mode == "" {
 		cfg.Mode = ModeStatelessJSON
 	}
@@ -102,7 +108,9 @@ func normalizeHTTPConfig(cfg HTTPConfig) (HTTPConfig, error) {
 		return HTTPConfig{}, uai.UsageError(fmt.Sprintf("unsupported MCP HTTP mode %q", cfg.Mode))
 	}
 	if cfg.ListenAddr != "" && !httpsec.IsLoopbackListen(cfg.ListenAddr) && cfg.TokenVerifier == nil {
-		return HTTPConfig{}, uai.AuthError("non-loopback MCP HTTP requires an inbound OAuth 2.1 TokenVerifier", "bind to 127.0.0.1 or configure TokenVerifier")
+		if !cfg.AllowUnauthenticated || !s.isPublicReadOnlyNoSecrets() {
+			return HTTPConfig{}, uai.AuthError("non-loopback MCP HTTP requires an inbound OAuth 2.1 TokenVerifier", "bind to 127.0.0.1, configure TokenVerifier, or pass --allow-unauthenticated for read-only zero-secret services")
+		}
 	}
 	if cfg.Mode == ModeStateful && cfg.MultiReplica && (cfg.EventStore == nil || cfg.SessionStore == nil) {
 		return HTTPConfig{}, uai.UsageError("stateful MCP mode in multi-replica deployments requires shared EventStore and SessionStore")
@@ -120,6 +128,23 @@ func normalizeHTTPConfig(cfg HTTPConfig) (HTTPConfig, error) {
 		cfg.MaxSessionsPerPrincipal = DefaultMaxSessionsPerUser
 	}
 	return cfg, nil
+}
+
+func (s *Server) isPublicReadOnlyNoSecrets() bool {
+	if s.AllowMutations {
+		return false
+	}
+	for _, orig := range s.App.Origins {
+		if orig.SecretName != "" {
+			return false
+		}
+	}
+	for _, op := range s.App.Operations() {
+		if op.Auth.Mode == uai.AuthRequired || len(op.Auth.Secrets) > 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) buildStreamableOptions(cfg HTTPConfig) (*sdkmcp.StreamableHTTPOptions, *principalSessionGuard) {

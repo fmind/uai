@@ -66,6 +66,7 @@ var reservedRootCommands = []string{
 	"prompt",
 	"schema",
 	"skill",
+	"utcp",
 	"version",
 }
 

@@ -38,8 +38,10 @@ func TestHTTPAgentDiscoveryAndHardening(t *testing.T) {
 		Tags:        []string{"http", "schema", "security"},
 	}, func(c *claims.C) {
 		type searchIn struct {
-			Query string `json:"q" jsonschema:"Search query"`
-			Limit int    `json:"limit,omitzero"`
+			Query   string            `json:"q" jsonschema:"Search query"`
+			Limit   int               `json:"limit,omitzero"`
+			Filters map[string]string `json:"filters,omitempty" jsonschema:"Structured filters"`
+			IDs     []int             `json:"ids,omitempty" jsonschema:"Optional numeric IDs"`
 		}
 		type itemOut struct {
 			ID    string `json:"id"`
@@ -118,8 +120,10 @@ func TestHTTPAgentDiscoveryAndHardening(t *testing.T) {
 			PublicURL:        "https://api.example.com",
 			AllowMutations:   true,
 			AuthVerifier:     authFn,
+			AuthServers:      []string{"https://idp.example.com"},
+			RequiredScopes:   []string{"datasets:read"},
 			IdempotencyStore: httpapi.NewMemoryIdempotencyStore(32, time.Minute),
-			RateLimiter:      httpapi.NewMemoryRateLimiter(20, time.Minute),
+			RateLimiter:      httpapi.NewMemoryRateLimiter(30, time.Minute),
 			Mounts: []httpapi.HTTPMount{{
 				Pattern:                "GET /.well-known/mcp/server-card.json",
 				PreAuth:                true,
@@ -193,6 +197,41 @@ func TestHTTPAgentDiscoveryAndHardening(t *testing.T) {
 			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/llms.txt", "Bearer tok-a"))
 			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "datasets.search") {
 				c.Fatalf("unexpected /llms.txt: %d %s", rec.Code, rec.Body.String())
+			}
+
+			// Verify pre-auth /.well-known/oauth-protected-resource, GET / Markdown for Agents + Link headers, /.well-known/utcp, /.well-known/ai-catalog.json, and RFC 9457 404.
+			rec = httptest.NewRecorder()
+			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/.well-known/oauth-protected-resource", ""))
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "https://idp.example.com") {
+				c.Fatalf("expected RFC 9728 metadata, got %d %s", rec.Code, rec.Body.String())
+			}
+			mdReq := newLoopbackReq(t, http.MethodGet, "/", "Bearer tok-a")
+			mdReq.Header.Set("Accept", "text/markdown")
+			rec = httptest.NewRecorder()
+			h.ServeHTTP(rec, mdReq)
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/markdown") || rec.Header().Get("Link") == "" {
+				c.Fatalf("expected Markdown for Agents on GET /, got %d hdr=%v", rec.Code, rec.Header())
+			}
+			rec = httptest.NewRecorder()
+			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/.well-known/utcp", "Bearer tok-a"))
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"manual_version"`) {
+				c.Fatalf("unexpected /.well-known/utcp: %d %s", rec.Code, rec.Body.String())
+			}
+			rec = httptest.NewRecorder()
+			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/.well-known/ai-catalog.json", "Bearer tok-a"))
+			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "application/mcp-server-card+json") {
+				c.Fatalf("unexpected /.well-known/ai-catalog.json: %d %s", rec.Code, rec.Body.String())
+			}
+			rec = httptest.NewRecorder()
+			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/no-such-route", "Bearer tok-a"))
+			if rec.Code != http.StatusNotFound || !strings.Contains(rec.Header().Get("Content-Type"), "application/problem+json") {
+				c.Fatalf("expected RFC 9457 404, got %d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+			}
+			// Object & typed-integer query param coercion succeeds on GET /v1/datasets.
+			rec = httptest.NewRecorder()
+			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/v1/datasets?q=dvf&filters%5Bdept%5D=57&ids=1&ids=2", "Bearer tok-a"))
+			if rec.Code != http.StatusOK {
+				c.Fatalf("expected object & typed array query params to succeed, got %d %s", rec.Code, rec.Body.String())
 			}
 		})
 

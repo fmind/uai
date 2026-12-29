@@ -1,6 +1,7 @@
 package httpclient_test
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -161,5 +162,80 @@ func TestClientValidationRedirectsAndRetries(t *testing.T) {
 	reqWithKey.Header.Set("Authorization", "Bearer secret")
 	if _, err := pubClient.Do(t.Context(), reqWithKey); err == nil {
 		t.Fatal("expected AllowPublicHTTPS to forbid credential headers")
+	}
+}
+
+type staticSecrets map[string]string
+
+func (s staticSecrets) Get(_ context.Context, name string) (string, bool, error) {
+	v, ok := s[name]
+	return v, ok, nil
+}
+
+func (s staticSecrets) Require(_ context.Context, name string) (string, error) {
+	if v, ok := s[name]; ok {
+		return v, nil
+	}
+	return "", uai.AuthError("missing", "")
+}
+
+func TestOriginClientJSONVerbsTraceparentAndStreamingDownload(t *testing.T) {
+	t.Parallel()
+
+	var sawAuth, sawTP, sawMethod string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawAuth = r.Header.Get("X-Api-Key")
+		sawTP = r.Header.Get("Traceparent")
+		sawMethod = r.Method
+		switch r.URL.Path {
+		case "/v1/items":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"method":"` + r.Method + `"}`))
+		case "/v1/file.bin":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write([]byte("streamed-binary-payload"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	hc, err := httpclient.NewForOrigin(uai.Origin{
+		Name:       "api",
+		BaseURL:    srv.URL + "/v1",
+		SecretName: "DEMO_KEY",
+		AuthHeader: "X-API-KEY",
+	}, func(cfg *httpclient.Config) {
+		cfg.AllowLoopbackForTesting = true
+		cfg.AllowHTTPForTesting = true
+	})
+	if err != nil {
+		t.Fatalf("NewForOrigin error = %v", err)
+	}
+
+	const tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	ctx := uai.WithTraceparent(uai.WithSecrets(t.Context(), staticSecrets{"DEMO_KEY": "origin-secret"}), tp)
+
+	var out map[string]string
+	if _, err := hc.PostJSON(ctx, srv.URL+"/v1/items", nil, map[string]string{"name": "a"}, &out); err != nil {
+		t.Fatalf("PostJSON error = %v", err)
+	}
+	if sawAuth != "origin-secret" || sawTP != tp || sawMethod != http.MethodPost || out["method"] != http.MethodPost {
+		t.Fatalf("unexpected PostJSON telemetry: auth=%q tp=%q method=%q out=%v", sawAuth, sawTP, sawMethod, out)
+	}
+	if _, err := hc.PutJSON(ctx, srv.URL+"/v1/items", nil, map[string]string{"name": "b"}, &out); err != nil || out["method"] != http.MethodPut {
+		t.Fatalf("PutJSON failed: err=%v out=%v", err, out)
+	}
+	if _, err := hc.PatchJSON(ctx, srv.URL+"/v1/items", nil, map[string]string{"name": "c"}, &out); err != nil || out["method"] != http.MethodPatch {
+		t.Fatalf("PatchJSON failed: err=%v out=%v", err, out)
+	}
+	if _, err := hc.DeleteJSON(ctx, srv.URL+"/v1/items", nil, &out); err != nil || out["method"] != http.MethodDelete {
+		t.Fatalf("DeleteJSON failed: err=%v out=%v", err, out)
+	}
+
+	dir := t.TempDir()
+	rec, err := hc.Download(ctx, srv.URL+"/v1/file.bin", nil, dir, "sub/file.bin", 1024, false)
+	if err != nil || rec.Bytes != int64(len("streamed-binary-payload")) || rec.SHA256 == "" {
+		t.Fatalf("Download failed: rec=%+v err=%v", rec, err)
 	}
 }

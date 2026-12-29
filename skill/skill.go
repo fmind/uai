@@ -7,6 +7,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json/jsontext"
@@ -253,6 +254,31 @@ func (b *Bundle) Export(targetDir string, force bool) ([]string, error) {
 	return written, nil
 }
 
+// MIMETypeForPath returns a standards-compliant media type for an embedded
+// skill file based on its extension.
+func MIMETypeForPath(relPath string) string {
+	switch strings.ToLower(path.Ext(relPath)) {
+	case ".md", ".markdown":
+		return "text/markdown"
+	case ".json":
+		return "application/json"
+	case ".yaml", ".yml":
+		return "application/yaml"
+	case ".toml":
+		return "application/toml"
+	case ".sh":
+		return "text/x-shellscript"
+	case ".py":
+		return "text/x-python"
+	case ".go":
+		return "text/x-go"
+	case ".sql":
+		return "application/sql"
+	default:
+		return "text/plain"
+	}
+}
+
 func countLines(s string) int {
 	if s == "" {
 		return 0
@@ -304,8 +330,7 @@ func writeSkillFile(root *os.Root, osRel string, content []byte, force bool) err
 		}
 		return nil
 	}
-	tmpRel := osRel + ".uai-tmp"
-	_ = root.Remove(tmpRel)
+	tmpRel := filepath.Join(filepath.Dir(osRel), ".uai-tmp-"+rand.Text())
 	file, err := root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
 	if err != nil {
 		return uai.IOError("create temporary exported skill file", err)

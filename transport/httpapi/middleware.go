@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/fmind/uai"
-	"github.com/fmind/uai/internal/httpsec"
+	"github.com/fmind/uai/httpsec"
 )
 
 // MaxIdempotencyKeyBytes caps Idempotency-Key header length.

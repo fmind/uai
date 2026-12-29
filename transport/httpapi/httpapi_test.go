@@ -42,13 +42,26 @@ func TestHTTPAPIEndpointsAndValidation(t *testing.T) {
 		HTTPMethod:  http.MethodGet,
 		HTTPPath:    "/v1/items/{id}",
 		Annotations: uai.ReadOnlyAnnotations(),
+		Auth:        uai.AuthSpec{Mode: uai.AuthOptional, Secrets: []string{"OPT_KEY"}},
 	}, func(ctx context.Context, in queryIn) (queryOut, error) {
+		if sec := uai.SecretsFromContext(ctx); sec != nil {
+			_, _, _ = sec.Get(ctx, "OPT_KEY")
+		}
 		uai.SetResponseMeta(ctx, uai.ResponseMeta{
 			ETag:              `"etag-1"`,
 			CacheMaxAge:       30 * time.Second,
 			UpstreamRateLimit: `"upstream";r=9;t=60`,
 		})
 		return queryOut{ID: in.ID, Count: in.Count}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := uai.HandleWrite(app, true, true, uai.OpSpec[queryIn, queryOut]{
+		ID:       "items.delete",
+		Summary:  "Delete item",
+		HTTPPath: "/v1/items/{id}",
+	}, func(_ context.Context, in queryIn) (queryOut, error) {
+		return queryOut{ID: in.ID}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -110,6 +123,17 @@ func TestHTTPAPIEndpointsAndValidation(t *testing.T) {
 	}
 	if rec := do(http.MethodGet, "/schemas/missing.json", "", ""); rec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown schema, got %d", rec.Code)
+	}
+	if rec := do(http.MethodGet, "/schemas/items.delete.json", "", ""); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for disabled mutating op schema, got %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, "/health", "", ""); rec.Code != http.StatusMethodNotAllowed || !strings.Contains(rec.Header().Get("Content-Type"), "application/problem+json") {
+		t.Fatalf("expected 405 RFC 9457 problem+json on POST /health, got %d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+	}
+	// Verify effectivePublicBase sanitizes wildcard listen addresses.
+	wildSrv := &server{cfg: Config{ListenAddr: "0.0.0.0:9090"}}
+	if got := wildSrv.effectivePublicBase(); got != "http://127.0.0.1:9090" {
+		t.Fatalf("expected sanitized loopback URL, got %q", got)
 	}
 
 	// Prompt render happy path + error paths.

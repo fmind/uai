@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"net/netip"
 	"slices"
@@ -23,10 +24,11 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 
 	"github.com/fmind/uai"
-	"github.com/fmind/uai/internal/httpsec"
+	"github.com/fmind/uai/httpsec"
 	"github.com/fmind/uai/logx"
 	"github.com/fmind/uai/prompt"
 	"github.com/fmind/uai/skill"
+	"github.com/fmind/uai/transport/utcp"
 )
 
 // DefaultMaxRequestBodyBytes caps inbound HTTP JSON bodies at 1 MiB.
@@ -47,19 +49,25 @@ type HTTPMount struct {
 	Pattern                string
 	Handler                http.Handler
 	PreAuth                bool
+	SkipRateLimit          bool
 	CatalogAnchor          string
 	CatalogServiceDesc     string
 	CatalogServiceDescType string
+	LLMsTitle              string
+	LLMsHref               string
 }
 
 // Config configures the api-agent HTTP handler.
 type Config struct {
 	ListenAddr          string
 	AllowedHosts        []string
+	AllowedOrigins      []string
 	PublicURL           string
 	AllowMutations      bool
 	MaxRequestBodyBytes int64
 	AuthVerifier        AuthVerifier
+	AuthServers         []string
+	RequiredScopes      []string
 	TrustedProxies      []netip.Prefix
 	IdempotencyStore    IdempotencyStore
 	RateLimiter         RateLimiter
@@ -76,6 +84,7 @@ type server struct {
 	skillBundle   *skill.Bundle
 	promptCatalog *prompt.Catalog
 	openAPIBytes  []byte
+	utcpBytes     []byte
 	errorSchema   []byte
 	inFlightMu    sync.Mutex
 	inFlight      map[string]struct{}
@@ -104,11 +113,17 @@ func NewHandler(app *uai.App, cfg Config) (http.Handler, error) {
 		}
 		s.promptCatalog = cat
 	}
-	oaBytes, err := buildOpenAPI310(app, cfg.PublicURL, cfg.AllowMutations)
+	oaBytes, err := buildOpenAPI310(app, cfg, s.promptCatalog != nil)
 	if err != nil {
 		return nil, err
 	}
 	s.openAPIBytes = oaBytes
+
+	utcpBytes, err := utcp.GenerateManual(app, s.effectivePublicBase(), cfg.AllowMutations)
+	if err != nil {
+		return nil, err
+	}
+	s.utcpBytes = utcpBytes
 
 	errSchema, _, err := uai.ErrorSchema()
 	if err != nil {
@@ -123,12 +138,16 @@ func NewHandler(app *uai.App, cfg Config) (http.Handler, error) {
 	mux := http.NewServeMux()
 	s.registerRoutes(mux)
 
-	var handler http.Handler = mux
+	handler := s.wrapProblemFallback(mux)
 	if cfg.ExternalMiddleware != nil {
 		handler = cfg.ExternalMiddleware(handler)
 	}
+	effectiveHosts := httpsec.AutoAllowPublicHost(cfg.AllowedHosts, cfg.PublicURL)
 	handler = httpsec.RejectCompressed(handler)
-	handler = httpsec.GuardHostAndOrigin(cfg.AllowedHosts, handler)
+	handler = httpsec.GuardHostAndOriginWithOptions(httpsec.GuardOptions{
+		AllowedHosts:   effectiveHosts,
+		AllowedOrigins: cfg.AllowedOrigins,
+	}, handler)
 	handler = httpsec.PropagateTraceparent(handler)
 	handler = httpsec.BaselineHeadersMiddleware(handler)
 	return handler, nil
@@ -180,11 +199,14 @@ func (s *server) registerRoutes(mux *http.ServeMux) {
 	})
 
 	// Discovery, schema, prompt, and operation routes are auth-gated when AuthVerifier is set.
+	mux.Handle("GET /{$}", s.gated(http.HandlerFunc(s.handleRoot)))
 	mux.Handle("GET /openapi.json", s.gated(http.HandlerFunc(s.handleOpenAPI)))
 	mux.Handle("GET /schemas/error.json", s.gated(http.HandlerFunc(s.handleErrorSchema)))
 	mux.Handle("GET /schemas/{op}", s.gated(http.HandlerFunc(s.handleOpSchema)))
 	mux.Handle("GET /llms.txt", s.gated(http.HandlerFunc(s.handleLLMsTxt)))
 	mux.Handle("GET /.well-known/api-catalog", s.gated(http.HandlerFunc(s.handleAPICatalog)))
+	mux.Handle("GET /.well-known/ai-catalog.json", s.gated(http.HandlerFunc(s.handleAICatalog)))
+	mux.Handle("GET /.well-known/utcp", s.gated(http.HandlerFunc(s.handleUTCP)))
 
 	if s.skillBundle != nil {
 		slug := s.skillBundle.Slug
@@ -207,15 +229,25 @@ func (s *server) registerRoutes(mux *http.ServeMux) {
 		pattern := op.HTTPMethod + " " + op.HTTPPath
 		mux.Handle(pattern, s.gated(s.makeOpHandler(op)))
 	}
+	hasPRM := false
 	for _, m := range s.cfg.Mounts {
 		if m.Pattern == "" || m.Handler == nil {
 			continue
 		}
-		if m.PreAuth {
-			mux.Handle(m.Pattern, m.Handler)
-		} else {
-			mux.Handle(m.Pattern, s.gated(m.Handler))
+		if strings.Contains(m.Pattern, "/.well-known/oauth-protected-resource") {
+			hasPRM = true
 		}
+		h := m.Handler
+		if !m.SkipRateLimit && s.cfg.RateLimiter != nil {
+			h = s.rateLimitMiddleware(h)
+		}
+		if !m.PreAuth && s.cfg.AuthVerifier != nil {
+			h = s.authMiddleware(h)
+		}
+		mux.Handle(m.Pattern, h)
+	}
+	if !hasPRM && s.cfg.AuthVerifier != nil && s.cfg.PublicURL != "" && len(s.cfg.AuthServers) > 0 {
+		mux.HandleFunc("GET /.well-known/oauth-protected-resource", s.handleOAuthProtectedResource)
 	}
 }
 
@@ -255,7 +287,7 @@ func (s *server) makeOpHandler(op *uai.Operation) http.Handler {
 		}
 		dryRun := strings.EqualFold(r.URL.Query().Get("dry_run"), "true")
 		fields := splitCSV(r.URL.Query().Get("fields"))
-		maxBytes, err := parseMaxBytesQuery(r.URL.Query().Get("max_bytes"), op.MaxResponseBytes)
+		maxBytes, err := parseMaxBytesQuery(r.URL.Query().Get("max_bytes"))
 		if err != nil {
 			s.writeProblem(w, err)
 			return
@@ -271,7 +303,8 @@ func (s *server) makeOpHandler(op *uai.Operation) http.Handler {
 			s.writeProblem(w, err)
 			return
 		}
-		applyResponseMetaHeaders(w, meta, s.cfg.AuthVerifier != nil || op.Auth.Mode != uai.AuthNone, s.cfg.AuthVerifier != nil)
+		authenticated := s.cfg.AuthVerifier != nil || op.Auth.Mode == uai.AuthRequired || meta.Authenticated
+		applyResponseMetaHeaders(w, meta, authenticated, s.cfg.AuthVerifier != nil)
 		writeOKJSON(w, res)
 	})
 
@@ -292,7 +325,7 @@ func (s *server) makeOpHandler(op *uai.Operation) http.Handler {
 	})
 }
 
-func parseMaxBytesQuery(raw string, opCeiling int) (int, error) {
+func parseMaxBytesQuery(raw string) (int, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return 0, nil
@@ -301,9 +334,6 @@ func parseMaxBytesQuery(raw string, opCeiling int) (int, error) {
 	if err != nil || v <= 0 {
 		return 0, uai.UsageError("max_bytes query parameter must be a positive integer",
 			uai.FieldError{Pointer: "/max_bytes", Message: "must be a positive integer"})
-	}
-	if opCeiling > 0 && v > opCeiling {
-		v = opCeiling
 	}
 	return v, nil
 }
@@ -337,8 +367,8 @@ func (s *server) extractOpInput(w http.ResponseWriter, r *http.Request, op *uai.
 		return nil, err
 	}
 	if len(bytesTrimSpace(raw)) > 0 {
-		var bodyObj map[string]any
-		if err := json.Unmarshal(raw, &bodyObj); err != nil {
+		bodyObj, err := uai.DecodeExactJSONObject(raw)
+		if err != nil {
 			return nil, uai.UsageError("invalid JSON request body")
 		}
 		for k, v := range bodyObj {
@@ -354,13 +384,13 @@ func requireJSONContentType(r *http.Request, requireHeader bool) error {
 	rawCT := strings.TrimSpace(r.Header.Get("Content-Type"))
 	if rawCT == "" {
 		if requireHeader {
-			return &uai.Error{Code: uai.CodeUsage, Message: "Content-Type: application/json is required", Hint: "415"}
+			return uai.UsageError("Content-Type: application/json is required").WithHTTPStatus(http.StatusUnsupportedMediaType)
 		}
 		return nil
 	}
 	media, _, err := mime.ParseMediaType(rawCT)
 	if err != nil || !strings.EqualFold(media, "application/json") {
-		return &uai.Error{Code: uai.CodeUsage, Message: "Content-Type must be application/json", Hint: "415"}
+		return uai.UsageError("Content-Type must be application/json").WithHTTPStatus(http.StatusUnsupportedMediaType)
 	}
 	return nil
 }
@@ -369,7 +399,7 @@ func readBoundedBody(w http.ResponseWriter, body io.ReadCloser, maxBytes int64) 
 	raw, err := io.ReadAll(http.MaxBytesReader(w, body, maxBytes))
 	if err != nil {
 		if _, isMax := errors.AsType[*http.MaxBytesError](err); isMax {
-			return nil, &uai.Error{Code: uai.CodeUsage, Message: "request body exceeds maximum byte limit", Hint: "413"}
+			return nil, uai.UsageError("request body exceeds maximum byte limit").WithHTTPStatus(http.StatusRequestEntityTooLarge)
 		}
 		return nil, uai.IOError("read request body", err)
 	}
@@ -385,6 +415,9 @@ func bindQueryParams(dst map[string]any, r *http.Request, schema *jsonschema.Sch
 		if _, isPath := pathSet[key]; isPath {
 			continue
 		}
+		if bindBracketQueryParam(dst, key, vals, schema) {
+			continue
+		}
 		var prop *jsonschema.Schema
 		if schema != nil {
 			prop = schema.Properties[key]
@@ -398,39 +431,105 @@ func bindQueryParams(dst map[string]any, r *http.Request, schema *jsonschema.Sch
 	return nil
 }
 
+func bindBracketQueryParam(dst map[string]any, key string, vals []string, schema *jsonschema.Schema) bool {
+	if schema == nil {
+		return false
+	}
+	base, subKey, ok := parseBracketQueryKey(key)
+	if !ok {
+		return false
+	}
+	prop := schema.Properties[base]
+	if prop == nil || schemaEffectiveType(prop) != "object" {
+		return false
+	}
+	obj, _ := dst[base].(map[string]any)
+	if obj == nil {
+		obj = make(map[string]any)
+		dst[base] = obj
+	}
+	if len(vals) > 0 {
+		obj[subKey] = vals[len(vals)-1]
+	}
+	return true
+}
+
+func parseBracketQueryKey(key string) (base, sub string, ok bool) {
+	openIdx := strings.IndexByte(key, '[')
+	if openIdx <= 0 || !strings.HasSuffix(key, "]") {
+		return "", "", false
+	}
+	sub = key[openIdx+1 : len(key)-1]
+	if sub == "" {
+		return "", "", false
+	}
+	return key[:openIdx], sub, true
+}
+
+func schemaEffectiveType(prop *jsonschema.Schema) string {
+	if prop == nil {
+		return "string"
+	}
+	if prop.Type != "" {
+		return prop.Type
+	}
+	for _, t := range prop.Types {
+		if t != "null" {
+			return t
+		}
+	}
+	return "string"
+}
+
 func coerceQueryValue(prop *jsonschema.Schema, vals []string) (any, error) {
 	if len(vals) == 0 {
 		return "", nil
 	}
-	typ := "string"
-	if prop != nil {
-		if prop.Type != "" {
-			typ = prop.Type
-		} else {
-			for _, t := range prop.Types {
-				if t != "null" {
-					typ = t
-					break
-				}
-			}
-		}
-	}
-	switch typ {
+	switch schemaEffectiveType(prop) {
 	case "integer":
-		return strconv.Atoi(vals[0])
+		return strconv.ParseInt(vals[0], 10, 64)
 	case "number":
 		return strconv.ParseFloat(vals[0], 64)
 	case "boolean":
 		return strconv.ParseBool(vals[0])
 	case "array":
+		var itemSchema *jsonschema.Schema
+		if prop != nil {
+			itemSchema = prop.Items
+		}
 		out := make([]any, 0, len(vals))
 		for _, v := range vals {
-			out = append(out, v)
+			elem, err := coerceQueryValue(itemSchema, []string{v})
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, elem)
 		}
 		return out, nil
+	case "object":
+		return coerceObjectQueryValues(vals)
 	default:
 		return vals[0], nil
 	}
+}
+
+func coerceObjectQueryValues(vals []string) (map[string]any, error) {
+	if len(vals) == 1 && strings.HasPrefix(strings.TrimSpace(vals[0]), "{") {
+		obj, err := uai.DecodeExactJSONObject([]byte(vals[0]))
+		if err != nil {
+			return nil, errors.New("must be a JSON object or key=value pairs")
+		}
+		return obj, nil
+	}
+	out := make(map[string]any, len(vals))
+	for _, raw := range vals {
+		k, v, ok := strings.Cut(raw, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			return nil, errors.New("must be a JSON object or key=value pairs")
+		}
+		out[strings.TrimSpace(k)] = v
+	}
+	return out, nil
 }
 
 func (s *server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
@@ -446,10 +545,53 @@ func (s *server) handleErrorSchema(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write(s.errorSchema)
 }
 
+func (s *server) handleRoot(w http.ResponseWriter, r *http.Request) {
+	w.Header().Add("Vary", "Accept")
+	s.setDiscoveryLinks(w)
+	if acceptsMarkdown(r.Header.Get("Accept")) {
+		s.handleLLMsTxt(w, r)
+		return
+	}
+	base := s.effectivePublicBase()
+	links := map[string]string{
+		"openapi":     base + "/openapi.json",
+		"llms":        base + "/llms.txt",
+		"api_catalog": base + "/.well-known/api-catalog",
+		"ai_catalog":  base + "/.well-known/ai-catalog.json",
+		"utcp":        base + "/.well-known/utcp",
+		"health":      base + "/health",
+	}
+	if s.skillBundle != nil {
+		links["agent_skills"] = base + "/.well-known/agent-skills/index.json"
+	}
+	for _, m := range s.cfg.Mounts {
+		if m.CatalogAnchor != "" && m.CatalogServiceDesc != "" {
+			key := strings.Trim(strings.ReplaceAll(m.CatalogAnchor, "/", "_"), "_")
+			links[key] = base + m.CatalogServiceDesc
+		}
+	}
+	writeOKJSON(w, map[string]any{
+		"service":     s.app.Name,
+		"version":     s.app.Version,
+		"description": s.app.Description,
+		"links":       links,
+	})
+}
+
+func acceptsMarkdown(accept string) bool {
+	for part := range strings.SplitSeq(accept, ",") {
+		media, _, _ := strings.Cut(part, ";")
+		if strings.EqualFold(strings.TrimSpace(media), "text/markdown") {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *server) handleOpSchema(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSuffix(r.PathValue("op"), ".json")
 	op, ok := s.app.Operation(id)
-	if !ok {
+	if !ok || (!op.Annotations.ReadOnly && !s.cfg.AllowMutations) {
 		s.writeProblem(w, uai.NotFoundError("operation schema not found"))
 		return
 	}
@@ -476,8 +618,15 @@ func (s *server) handleLLMsTxt(w http.ResponseWriter, _ *http.Request) {
 	fmt.Fprintf(&b, "# %s\n\n> %s\n\n## Discovery\n\n", title, s.app.Description)
 	fmt.Fprintf(&b, "- [OpenAPI 3.1.0](/openapi.json)\n")
 	fmt.Fprintf(&b, "- [API Catalog (RFC 9727)](/.well-known/api-catalog)\n")
+	fmt.Fprintf(&b, "- [AI Catalog](/.well-known/ai-catalog.json)\n")
+	fmt.Fprintf(&b, "- [UTCP Manual](/.well-known/utcp)\n")
 	if s.skillBundle != nil {
 		fmt.Fprintf(&b, "- [Agent Skills Index](/.well-known/agent-skills/index.json)\n")
+	}
+	for _, m := range s.cfg.Mounts {
+		if m.LLMsTitle != "" && m.LLMsHref != "" {
+			fmt.Fprintf(&b, "- [%s](%s)\n", m.LLMsTitle, m.LLMsHref)
+		}
 	}
 	fmt.Fprintf(&b, "\n## Operations\n\n")
 	for _, op := range s.app.Operations() {
@@ -495,6 +644,67 @@ func (s *server) handleLLMsTxt(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, b.String())
+}
+
+func (s *server) handleAICatalog(w http.ResponseWriter, _ *http.Request) {
+	base := s.effectivePublicBase()
+	type resource struct {
+		Type string `json:"type"`
+		URL  string `json:"url"`
+	}
+	resources := []resource{
+		{Type: "application/openapi+json", URL: base + "/openapi.json"},
+		{Type: "application/utcp+json", URL: base + "/.well-known/utcp"},
+	}
+	if s.skillBundle != nil {
+		resources = append(resources, resource{Type: "application/agent-skills-index+json", URL: base + "/.well-known/agent-skills/index.json"})
+	}
+	for _, m := range s.cfg.Mounts {
+		if m.CatalogServiceDesc != "" {
+			typ := m.CatalogServiceDescType
+			if typ == "" {
+				typ = "application/json"
+			}
+			resources = append(resources, resource{Type: typ, URL: base + m.CatalogServiceDesc})
+		}
+	}
+	raw, err := marshalPretty(map[string]any{
+		"service":     s.app.Name,
+		"version":     s.app.Version,
+		"description": s.app.Description,
+		"resources":   resources,
+	})
+	if err != nil {
+		s.writeProblem(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func (s *server) handleUTCP(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(s.utcpBytes)
+}
+
+func (s *server) handleOAuthProtectedResource(w http.ResponseWriter, _ *http.Request) {
+	doc := map[string]any{
+		"resource":              s.cfg.PublicURL,
+		"authorization_servers": slices.Clone(s.cfg.AuthServers),
+	}
+	if len(s.cfg.RequiredScopes) > 0 {
+		doc["scopes_supported"] = slices.Clone(s.cfg.RequiredScopes)
+	}
+	raw, err := marshalPretty(doc)
+	if err != nil {
+		s.writeProblem(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
 }
 
 func (s *server) handleAPICatalog(w http.ResponseWriter, _ *http.Request) {
@@ -572,12 +782,40 @@ func (s *server) handleSkillArchive(w http.ResponseWriter, _ *http.Request) {
 	_, _ = w.Write(arch)
 }
 
-func (s *server) handlePromptList(w http.ResponseWriter, _ *http.Request) {
-	list := make([]prompt.Frontmatter, 0, len(s.promptCatalog.Prompts()))
-	for _, p := range s.promptCatalog.Prompts() {
+func (s *server) handlePromptList(w http.ResponseWriter, r *http.Request) {
+	all := s.promptCatalog.Prompts()
+	offset := 0
+	if rawCursor := strings.TrimSpace(r.URL.Query().Get("cursor")); rawCursor != "" {
+		n, err := strconv.Atoi(rawCursor)
+		if err != nil || n < 0 || n > len(all) {
+			s.writeProblem(w, uai.UsageError("invalid prompt pagination cursor", uai.FieldError{Pointer: "/cursor", Message: "must be a valid non-negative offset"}))
+			return
+		}
+		offset = n
+	}
+	limit := len(all)
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		n, err := strconv.Atoi(rawLimit)
+		if err != nil || n <= 0 {
+			s.writeProblem(w, uai.UsageError("invalid prompt pagination limit", uai.FieldError{Pointer: "/limit", Message: "must be a positive integer"}))
+			return
+		}
+		limit = n
+	}
+	end := min(offset+limit, len(all))
+	list := make([]prompt.Frontmatter, 0, end-offset)
+	for _, p := range all[offset:end] {
 		list = append(list, p.Meta)
 	}
-	writeOKJSON(w, map[string]any{"prompts": list})
+	resp := map[string]any{
+		"prompts":   list,
+		"limit":     limit,
+		"truncated": end < len(all),
+	}
+	if end < len(all) {
+		resp["next_cursor"] = strconv.Itoa(end)
+	}
+	writeOKJSON(w, resp)
 }
 
 func (s *server) handlePromptGet(w http.ResponseWriter, r *http.Request) {
@@ -624,54 +862,87 @@ func (s *server) handlePromptRender(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *server) setDiscoveryLinks(w http.ResponseWriter) {
-	w.Header().Set("Link", `</.well-known/api-catalog>; rel="api-catalog"; type="application/linkset+json", </llms.txt>; rel="describedby"; type="text/markdown", </openapi.json>; rel="service-desc"; type="application/openapi+json"`)
+	w.Header().Set("Link", `</.well-known/api-catalog>; rel="api-catalog"; type="application/linkset+json", </.well-known/ai-catalog.json>; rel="describedby"; type="application/json", </llms.txt>; rel="describedby"; type="text/markdown", </openapi.json>; rel="service-desc"; type="application/openapi+json"`)
 }
 
 func (s *server) effectivePublicBase() string {
 	if s.cfg.PublicURL != "" {
 		return s.cfg.PublicURL
 	}
-	if addr := strings.TrimSpace(s.cfg.ListenAddr); addr != "" {
+	addr := strings.TrimSpace(s.cfg.ListenAddr)
+	if addr == "" {
+		return "http://127.0.0.1:8080"
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
 		return "http://" + addr
 	}
-	return "http://127.0.0.1:8080"
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "127.0.0.1"
+	}
+	if port == "" || port == "0" {
+		port = "8080"
+	}
+	return "http://" + net.JoinHostPort(host, port)
 }
 
-func (s *server) checkScopes(ctx context.Context, required []string) error {
-	if len(required) == 0 || s.cfg.AuthVerifier == nil {
-		return nil
-	}
-	p, ok := principalFromContext(ctx)
-	if !ok {
-		return uai.AuthError("authentication required", "")
-	}
-	for _, sc := range required {
-		if !slices.Contains(p.Scopes, sc) {
-			return uai.ForbiddenError("insufficient OAuth scope")
+func (s *server) wrapProblemFallback(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		pw := &problemFallbackWriter{ResponseWriter: w, srv: s}
+		next.ServeHTTP(pw, r)
+	})
+}
+
+type problemFallbackWriter struct {
+	http.ResponseWriter
+
+	srv         *server
+	intercepted bool
+}
+
+func (p *problemFallbackWriter) WriteHeader(status int) {
+	ct := strings.ToLower(p.Header().Get("Content-Type"))
+	if (status == http.StatusNotFound || status == http.StatusMethodNotAllowed) && (ct == "" || strings.HasPrefix(ct, "text/plain")) {
+		p.intercepted = true
+		p.Header().Del("Content-Length")
+		if status == http.StatusMethodNotAllowed {
+			p.srv.writeProblem(p.ResponseWriter, uai.UsageError("method not allowed").WithHTTPStatus(http.StatusMethodNotAllowed))
+			return
 		}
+		p.srv.writeProblem(p.ResponseWriter, uai.NotFoundError("route not found"))
+		return
 	}
-	return nil
+	p.ResponseWriter.WriteHeader(status)
 }
 
-func (s *server) writeProblem(w http.ResponseWriter, err error) {
+func (p *problemFallbackWriter) Write(b []byte) (int, error) {
+	if p.intercepted {
+		return len(b), nil
+	}
+	return p.ResponseWriter.Write(b)
+}
+
+func (p *problemFallbackWriter) Unwrap() http.ResponseWriter {
+	return p.ResponseWriter
+}
+
+// WriteProblem writes a redacted RFC 9457 application/problem+json response
+// for err so custom external surfaces share UAI's canonical HTTP error format.
+func WriteProblem(w http.ResponseWriter, err error, logger *slog.Logger, redactor *logx.Redactor) {
 	uerr := uai.NormalizeError(err)
 	status := uerr.Code.HTTPStatus()
 	switch {
-	case uerr.Code == uai.CodeUsage && uerr.Hint == "415":
-		status = http.StatusUnsupportedMediaType
-		uerr = uerr.WithHint("")
-	case uerr.Code == uai.CodeUsage && uerr.Hint == "413":
-		status = http.StatusRequestEntityTooLarge
-		uerr = uerr.WithHint("")
+	case uerr.HTTPStatus > 0:
+		status = uerr.HTTPStatus
 	case uerr.Code == uai.CodeUsage && len(uerr.FieldErrors) > 0:
 		status = http.StatusUnprocessableEntity
 	}
-	if status >= 500 && s.cfg.Logger != nil {
-		s.cfg.Logger.Error("api-agent server error", "status", status, "error_code", uerr.Code, "err", uerr.Cause)
+	if status >= 500 && logger != nil {
+		logger.Error("api-agent server error", "status", status, "error_code", uerr.Code, "err", uerr.Cause)
 	}
 	var redactFn func(string) string
-	if s.cfg.Redactor != nil {
-		redactFn = s.cfg.Redactor.RedactString
+	if redactor != nil {
+		redactFn = redactor.RedactString
 	}
 	env := uerr.Envelope(redactFn)
 	if env.RetryAfterMS > 0 {
@@ -699,6 +970,26 @@ func (s *server) writeProblem(w http.ResponseWriter, err error) {
 	w.Header().Set("Content-Type", "application/problem+json; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = w.Write(append(raw, '\n'))
+}
+
+func (s *server) writeProblem(w http.ResponseWriter, err error) {
+	WriteProblem(w, err, s.cfg.Logger, s.cfg.Redactor)
+}
+
+func (s *server) checkScopes(ctx context.Context, required []string) error {
+	if len(required) == 0 || s.cfg.AuthVerifier == nil {
+		return nil
+	}
+	p, ok := principalFromContext(ctx)
+	if !ok {
+		return uai.AuthError("authentication required", "")
+	}
+	for _, sc := range required {
+		if !slices.Contains(p.Scopes, sc) {
+			return uai.ForbiddenError("insufficient OAuth scope")
+		}
+	}
+	return nil
 }
 
 func applyResponseMetaHeaders(w http.ResponseWriter, meta uai.ResponseMeta, authenticated, authMiddlewareSet bool) {

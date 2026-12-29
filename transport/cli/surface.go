@@ -50,30 +50,44 @@ func (*Surface) Commands(rt *runner.Runtime) ([]*ufcli.Command, error) {
 		}
 		leaf := buildOpCommand(rt, op)
 		if len(op.CLIPath) == 1 {
+			leaf.Category = "Operations"
 			cmds = append(cmds, leaf)
 			continue
 		}
-		attachNestedCommand(rootGroups, op.CLIPath, leaf)
+		attachNestedCommand(rootGroups, rt.App.Groups, op.CLIPath, leaf)
 	}
 	for _, g := range rootGroups {
+		g.Category = "Operations"
 		cmds = append(cmds, g)
 	}
-	cmds = append(cmds, buildSchemaCommand(rt), buildManifestCommand(rt))
+	schemaCmd := buildSchemaCommand(rt)
+	schemaCmd.Category = "Introspection"
+	manifestCmd := buildManifestCommand(rt)
+	manifestCmd.Category = "Introspection"
+	cmds = append(cmds, schemaCmd, manifestCmd)
 	if rt.App.SkillFS != nil {
-		cmds = append(cmds, buildSkillCommand(rt))
+		sc := buildSkillCommand(rt)
+		sc.Category = "Introspection"
+		cmds = append(cmds, sc)
 	}
 	if rt.App.PromptsFS != nil {
-		cmds = append(cmds, buildPromptCommand(rt))
+		pc := buildPromptCommand(rt)
+		pc.Category = "Introspection"
+		cmds = append(cmds, pc)
 	}
 	return cmds, nil
 }
 
-func attachNestedCommand(roots map[string]*ufcli.Command, path []string, leaf *ufcli.Command) {
+func attachNestedCommand(roots map[string]*ufcli.Command, groupDescs map[string]string, path []string, leaf *ufcli.Command) {
 	parent, ok := roots[path[0]]
 	if !ok {
+		usage := path[0] + " operations"
+		if custom := strings.TrimSpace(groupDescs[path[0]]); custom != "" {
+			usage = custom
+		}
 		parent = &ufcli.Command{
 			Name:  path[0],
-			Usage: path[0] + " operations",
+			Usage: usage,
 		}
 		roots[path[0]] = parent
 	}
@@ -86,7 +100,11 @@ func attachNestedCommand(roots map[string]*ufcli.Command, path []string, leaf *u
 			}
 		}
 		if next == nil {
-			next = &ufcli.Command{Name: seg, Usage: seg + " operations"}
+			usage := seg + " operations"
+			if custom := strings.TrimSpace(groupDescs[seg]); custom != "" {
+				usage = custom
+			}
+			next = &ufcli.Command{Name: seg, Usage: usage}
 			parent.Commands = append(parent.Commands, next)
 		}
 		parent = next
@@ -94,15 +112,32 @@ func attachNestedCommand(roots map[string]*ufcli.Command, path []string, leaf *u
 	parent.Commands = append(parent.Commands, leaf)
 }
 
+func isPagedOp(op *uai.Operation) bool {
+	if op.CursorParam != "" {
+		return true
+	}
+	if op.OutputSchema == nil {
+		return false
+	}
+	items, ok := op.OutputSchema.Properties["items"]
+	return ok && items != nil && (items.Type == "array" || slices.Contains(items.Types, "array"))
+}
+
 func buildOpCommand(rt *runner.Runtime, op *uai.Operation) *ufcli.Command {
 	flags := synthesizeSchemaFlags(op.InputSchema)
 	flags = append(flags,
 		&ufcli.StringFlag{Name: "input", Usage: "Raw JSON input object or '-' for stdin (merged with explicit flags)"},
-		&ufcli.StringFlag{Name: "fields", Usage: "Comma-separated allowlisted output fields"},
-		&ufcli.IntFlag{Name: "max-bytes", Usage: "Maximum serialized response bytes (default 65536)"},
-		&ufcli.BoolFlag{Name: "all-pages", Usage: "Follow next_cursor automatically when combined with --jsonl"},
-		&ufcli.IntFlag{Name: "max-pages", Value: DefaultMaxPages, Usage: "Maximum pages fetched under --all-pages"},
+		&ufcli.IntFlag{Name: "max-bytes", Value: op.MaxResponseBytes, Usage: "Maximum serialized response bytes"},
 	)
+	if op.SupportsFields {
+		flags = append(flags, &ufcli.StringFlag{Name: "fields", Usage: "Comma-separated allowlisted output fields"})
+	}
+	if isPagedOp(op) {
+		flags = append(flags,
+			&ufcli.BoolFlag{Name: "all-pages", Usage: "Follow next_cursor automatically when combined with --jsonl"},
+			&ufcli.IntFlag{Name: "max-pages", Value: DefaultMaxPages, Usage: "Maximum pages fetched under --all-pages"},
+		)
+	}
 	if op.HasDryRun {
 		flags = append(flags, &ufcli.BoolFlag{Name: "dry-run", Aliases: []string{"n"}, Usage: "Preview planned mutations without side effects"})
 	}
@@ -122,8 +157,14 @@ func buildOpCommand(rt *runner.Runtime, op *uai.Operation) *ufcli.Command {
 }
 
 func runOpAction(ctx context.Context, rt *runner.Runtime, op *uai.Operation, c *ufcli.Command) error {
+	if c.Args().Len() > 0 {
+		return uai.UsageError(fmt.Sprintf("unexpected positional argument %q (use named flags or --input JSON)", c.Args().First()))
+	}
 	dryRun := op.HasDryRun && c.Bool("dry-run")
 	if op.Annotations.Destructive && !dryRun && !c.Bool("yes") {
+		if rt.NoInput {
+			return uai.UsageError("destructive operation refused under --no-input without --yes (or preview with --dry-run)")
+		}
 		return uai.UsageError("destructive operation requires --yes (or preview with --dry-run)")
 	}
 	rawInput, err := buildMergedInput(rt, op.InputSchema, c)
@@ -131,21 +172,38 @@ func runOpAction(ctx context.Context, rt *runner.Runtime, op *uai.Operation, c *
 		return err
 	}
 
-	if c.IsSet("max-bytes") && c.Int("max-bytes") <= 0 {
-		return uai.UsageError("--max-bytes must be a positive integer")
+	maxBytes := 0
+	if c.IsSet("max-bytes") {
+		if c.Int("max-bytes") <= 0 {
+			return uai.UsageError("--max-bytes must be a positive integer")
+		}
+		maxBytes = c.Int("max-bytes")
 	}
-	fields := parseCSV(c.String("fields"))
+	var fields []string
+	if op.SupportsFields {
+		fields = parseCSV(c.String("fields"))
+	}
+	timeout := c.Root().Duration("timeout")
+	if !c.Root().IsSet("timeout") && rt.DefaultTimeout > 0 {
+		timeout = rt.DefaultTimeout
+	}
 	opts := uai.InvokeOptions{
 		DryRun:           dryRun,
 		Fields:           fields,
-		MaxResponseBytes: c.Int("max-bytes"),
-		Timeout:          c.Root().Duration("timeout"),
+		MaxResponseBytes: maxBytes,
+		Timeout:          timeout,
 	}
 	if c.Root().Bool("jsonl") {
-		if c.IsSet("max-pages") && c.Int("max-pages") <= 0 {
-			return uai.UsageError("--max-pages must be a positive integer")
+		paged := isPagedOp(op)
+		allPages := paged && c.Bool("all-pages")
+		maxPages := DefaultMaxPages
+		if paged {
+			if c.IsSet("max-pages") && c.Int("max-pages") <= 0 {
+				return uai.UsageError("--max-pages must be a positive integer")
+			}
+			maxPages = c.Int("max-pages")
 		}
-		return runJSONLAction(ctx, rt, op, rawInput, opts, c.Bool("all-pages"), c.Int("max-pages"))
+		return runJSONLAction(ctx, rt, op, rawInput, opts, allPages, maxPages)
 	}
 
 	res, _, err := op.Invoke(ctx, rawInput, opts)
@@ -275,6 +333,13 @@ func synthesizeSchemaFlags(s *jsonschema.Schema) []ufcli.Flag {
 			flagName = "arg-" + flagName
 		}
 		usage := prop.Description
+		if slices.Contains(s.Required, propName) {
+			if usage != "" {
+				usage += " (required)"
+			} else {
+				usage = "(required)"
+			}
+		}
 		switch effectiveType(prop) {
 		case "integer":
 			flags = append(flags, &ufcli.IntFlag{Name: flagName, Usage: usage})
@@ -332,12 +397,12 @@ func buildMergedInput(rt *runner.Runtime, s *jsonschema.Schema, c *ufcli.Command
 }
 
 func readInputJSONMap(rt *runner.Runtime, c *ufcli.Command) (map[string]any, error) {
-	merged := map[string]any{}
 	rawBytes, err := readBoundedInputBytes(rt, c)
 	if err != nil || len(rawBytes) == 0 {
-		return merged, err
+		return map[string]any{}, err
 	}
-	if err := json.Unmarshal(rawBytes, &merged); err != nil {
+	merged, err := uai.DecodeExactJSONObject(rawBytes)
+	if err != nil {
 		return nil, uai.UsageError("invalid JSON object in --input")
 	}
 	return merged, nil

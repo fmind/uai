@@ -80,7 +80,7 @@ Steps:
 
 Records:
 
-- `reserved_commands`: `["api","completion","help","manifest","mcp","prompt","schema","skill","version"]`
+- `reserved_commands`: `["api","completion","help","manifest","mcp","prompt","schema","skill","utcp","version"]`
 
 Status: [implemented] | Source: [`claim_core_test.go`](../claim_core_test.go) | Tags: `cli` `core`
 

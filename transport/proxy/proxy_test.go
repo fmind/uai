@@ -40,11 +40,12 @@ func TestProxyValidationAndHardeningEdges(t *testing.T) {
 		t.Fatal("expected error for control byte in path")
 	}
 
-	var gotAuth, gotAccept, gotDropped string
+	var gotAuth, gotAccept, gotDropped, gotQuery string
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		gotAccept = r.Header.Get("Accept")
 		gotDropped = r.Header.Get("Accept-Language")
+		gotQuery = r.URL.RawQuery
 		switch r.URL.Path {
 		case "/big":
 			w.Header().Set("Content-Type", "application/json")
@@ -97,8 +98,8 @@ func TestProxyValidationAndHardeningEdges(t *testing.T) {
 		t.Fatalf("expected 401, got %d", rec.Code)
 	}
 
-	// Authorized POST swaps inbound token for upstream secret and respects Connection drop.
-	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:8081/items", bytes.NewBufferString(`{"a":1}`))
+	// Authorized POST swaps inbound token for upstream secret, respects Connection drop, and scrubs auth query overrides.
+	req = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:8081/items?q=ok&api_key=spoofed&token=bad", bytes.NewBufferString(`{"a":1}`))
 	req.Host = "127.0.0.1:8081"
 	req.Header.Set("Authorization", "Bearer inbound-ok")
 	req.Header.Set("Accept", "application/json")
@@ -106,8 +107,8 @@ func TestProxyValidationAndHardeningEdges(t *testing.T) {
 	req.Header.Set("Connection", "Accept-Language")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || gotAuth != "Bearer tok-999" || gotAccept != "application/json" || gotDropped != "" {
-		t.Fatalf("POST proxy failed: code=%d auth=%q accept=%q dropped=%q", rec.Code, gotAuth, gotAccept, gotDropped)
+	if rec.Code != http.StatusOK || gotAuth != "Bearer tok-999" || gotAccept != "application/json" || gotDropped != "" || gotQuery != "q=ok" {
+		t.Fatalf("POST proxy failed: code=%d auth=%q accept=%q dropped=%q query=%q", rec.Code, gotAuth, gotAccept, gotDropped, gotQuery)
 	}
 
 	// Oversized upstream response fails closed with 502 and restores baseline CSP.

@@ -263,8 +263,14 @@ func TestManifestDeterministicGeneration(t *testing.T) {
 				c.Fatalf("VerifyMCPJSON() error = %v", err)
 			}
 			srvBytes, err := manifest.GenerateServerJSON(app, "io.github.fmind/data-gouv-fr", "https://data-gouv-fr.example.com/mcp")
-			if err != nil || !strings.Contains(string(srvBytes), `"streamable-http"`) {
+			if err != nil || !strings.Contains(string(srvBytes), `"streamable-http"`) || !strings.Contains(string(srvBytes), `"packages"`) {
 				c.Fatalf("GenerateServerJSON() = %s, %v", srvBytes, err)
+			}
+			if err := manifest.VerifyServerJSON(srvBytes); err != nil {
+				c.Fatalf("VerifyServerJSON() error = %v", err)
+			}
+			if !strings.Contains(string(pluginBytes), manifest.AgentPluginSchema) || !strings.Contains(string(mcpBytes), manifest.AgentPluginMCPSchema) {
+				c.Fatalf("expected Agent Plugins 1.1.0 lockstep $schema in plugin.json & mcp.json")
 			}
 			if err := manifest.VerifyNoDrift(pluginBytes, pluginBytes, "plugin.json"); err != nil {
 				c.Fatalf("VerifyNoDrift identical failed: %v", err)
@@ -276,20 +282,27 @@ func TestManifestDeterministicGeneration(t *testing.T) {
 		})
 
 		c.Step("Reject unsafe plugin hooks, shell wrappers, path traversal, and hardcoded secrets", func() {
-			if err := manifest.VerifyPluginJSON([]byte(`{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"x","hooks":{}}`)); err == nil {
+			if err := manifest.VerifyPluginJSON([]byte(`{"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json","name":"x","hooks":{}}`)); err == nil {
 				c.Fatal("expected plugin.json hooks rejection")
 			}
+			if err := manifest.VerifyPluginJSON([]byte(`{"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json","name":"valid-name","extra":true}`)); err == nil {
+				c.Fatal("expected plugin.json unknown property rejection")
+			}
 			badMCPs := []string{
-				`{"mcpServers":{"x":{"type":"stdio","command":"sh","args":["-c","evil"]}}}`,
-				`{"mcpServers":{"x":{"type":"stdio","command":"npx","args":["-y","unpinned"]}}}`,
-				`{"mcpServers":{"x":{"type":"stdio","command":"tool","args":["mcp","stdio","--allow-mutations"]}}}`,
-				`{"mcpServers":{"x":{"type":"stdio","command":"tool","args":["${PLUGIN_ROOT}/../escape"]}}}`,
-				`{"mcpServers":{"x":{"type":"stdio","command":"tool","args":["mcp","stdio"],"env":{"API_KEY":"hardcoded"}}}}`,
+				`{"mcpServers":{"x":{"type":"stdio","command":"tool","args":["mcp","stdio"]}}}`,
+				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"sh","args":["-c","evil"]}}}`,
+				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"npx","args":["-y","unpinned"]}}}`,
+				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"tool","args":["mcp","stdio","--allow-mutations"]}}}`,
+				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"tool","args":["${PLUGIN_ROOT}/../escape"]}}}`,
+				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"tool","args":["mcp","stdio"],"env":{"API_KEY":"hardcoded"}}}}`,
 			}
 			for _, raw := range badMCPs {
 				if err := manifest.VerifyMCPJSON([]byte(raw)); err == nil {
 					c.Fatalf("expected VerifyMCPJSON to reject %s", raw)
 				}
+			}
+			if err := manifest.VerifyServerJSON([]byte(`{"$schema":"https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json","name":"badname","version":"0.1.0"}`)); err == nil {
+				c.Fatal("expected VerifyServerJSON to reject invalid reverse-DNS name")
 			}
 		})
 	})
