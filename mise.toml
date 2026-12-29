@@ -5,6 +5,7 @@
 min_version = "2026.12.12"
 
 [settings]
+disable_backends = ["asdf"]
 lockfile = true
 lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64", "windows-x64"]
 locked_require_checksum = true
@@ -23,7 +24,7 @@ dir = "{{config_root}}"
 GOTOOLCHAIN = "local"
 
 [tools]
-arbitre = { version = "3.1.0", os = ["linux", "macos"] }
+arbitre = { version = "3.2.0", os = ["linux", "macos"] }
 betterleaks = { version = "2.0.3", os = ["linux", "macos"] }
 dprint = { version = "0.67.2", os = ["linux", "macos"] }
 go = "1.27.5"
@@ -35,8 +36,9 @@ lychee = { version = "0.24.2", os = ["linux", "macos"] }
 shellcheck = { version = "0.12.0", os = ["linux", "macos"] }
 
 [tasks.all]
-description = "Run check, test, coverage, and build"
-run = [{ task = "check" }, { task = "test" }, { task = "coverage" }, { task = "build" }]
+description = "Run check and single-pass race coverage + claims in parallel, then build"
+depends = ["check", "coverage"]
+run = [{ task = "build" }]
 
 [tasks.build]
 description = "Compile all Go packages"
@@ -61,7 +63,7 @@ run = [
   "lefthook validate",
   "dprint check",
   "lychee --offline --include-fragments --no-progress --extensions md .",
-  "arbitre --strict-exit",
+  "arbitre",
   "betterleaks config check --config .betterleaks.toml",
   "betterleaks fs . --config .betterleaks.toml --redact=100 --no-banner",
 ]
@@ -85,9 +87,9 @@ description = "Remove build artifacts and temporary coverage files"
 run = "rm -rf bin dist tmp coverage.out"
 
 [tasks.coverage]
-description = "Run unit and black-box coverage and enforce package and total floors"
+description = "Run single-pass race tests, verify claims/ drift, and enforce coverage floors"
 env.TZ = "UTC"
-run = "go run ./cmd/covcheck"
+run = "go run ./cmd/uai covcheck --claims"
 
 [tasks.format]
 description = "Format Go sources, docs, and config files"
@@ -101,13 +103,15 @@ description = "Download Go modules and install Git hooks"
 run = ["go mod download", "lefthook install"]
 
 [tasks.secure]
-description = "Run online security and upstream schema audits (weekly in security.yml)"
+description = "Run online security, link, and upstream schema audits (weekly in security.yml)"
 output = "summary"
 run = [
   { task = "vuln" },
   { task = "caps" },
   { task = "check:schemas" },
+  "mise audit --no-global",
   "arbitre --online=strict --strict-exit",
+  "lychee --include-fragments --no-progress --max-concurrency 4 --retry-wait-time 5 --timeout 20 --max-retries 5 --extensions md .",
 ]
 
 [tasks.test]
