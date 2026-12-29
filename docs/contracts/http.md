@@ -7,12 +7,12 @@ UAI exposes two strictly separated HTTP surfaces inside `httpapi` with pure `net
 
 > **Why stdlib `ServeMux` + `google/jsonschema-go` instead of `huma/v2`?** Live inspection of `huma/v2@v2.41.0` shows 17 direct dependencies in its `go.mod` (including 9 router/framework adapters like Gin, Fiber v2/v3, Echo v4/v5, Gorilla Mux, and FastHTTP) plus a separate schema reflection engine. Using `ServeMux` + `google/jsonschema-go` keeps `fmind/uai`'s `go.mod` lean and guarantees one JSON Schema 2020-12 engine across CLI, MCP, and HTTP.
 
-## Part A — Curated `api-agent` (`<tool> api agent`)
+## Part A: Curated `api-agent` (`<tool> api agent`)
 
 ### 1. Wire Semantics, Schemas & OpenAPI 3.1.0
 
 - **Code-first OpenAPI 3.1.0**: Emit `/openapi.json` (`openapi: "3.1.0"`) directly from `uai.App` and `google/jsonschema-go` (native JSON Schema 2020-12, shared `$defs` hoisted into `components.schemas`, explicit `in: path` and `in: query` parameters partitioned from `In`, body-only `requestBody` schemas on write ops, typed examples).
-- **OpenAPI 3.2 deferral**: Track OpenAPI 3.2 (`QUERY`, `$self`) for v1.1 once proxy/Cloud Run tooling support matures; use `POST` + `ReadOnly: true` for complex filter bodies in v1.
+- **OpenAPI 3.2 deferral**: Track OpenAPI 3.2 (`QUERY`, `$self`) for v1.1 once proxy/Cloud Run tooling support matures. Use `POST` + `ReadOnly: true` for complex filter bodies in v1.
 - **Standalone schema endpoints**: Expose `GET /schemas/{op}.json` (`inputSchema`, `outputSchema`, `dryRunSchema`) and `GET /schemas/error.json` (`application/schema+json`).
 - **Strict request validation**:
   - Require `Content-Type: application/json` (`415 Unsupported Media Type` otherwise) on JSON write routes and reject compressed inbound bodies (`415`) or enforce post-decompression caps equal to `MaxRequestBodyBytes` (`1 MiB`).
@@ -22,12 +22,12 @@ UAI exposes two strictly separated HTTP surfaces inside `httpapi` with pure `net
 - **Caching, rate-limiting & idempotency**:
   - **Authenticated cache isolation**: Emit `Cache-Control: private, no-store` and `Vary: Authorization` on **all** authenticated or credential-injecting responses so shared proxies/CDNs never leak User A's data to User B. Emit `ETag`/`Cache-Control` only on explicitly public, unauthenticated read responses.
   - **Opt-in `Idempotency-Key` middleware**: Backed by a pluggable store interface (bounded in-memory default with explicit single-instance caveat), keying entries by `(principal_id, method, route_path, idempotency_key)` + canonical SHA-256 request-body fingerprint (`409`/`422` on mismatch, `<= 256` byte key cap, TTL, max entries).
-  - **Opt-in `RateLimit` / `RateLimit-Policy` & lifecycle headers**: Emit IETF `RateLimit` / `RateLimit-Policy` + `Retry-After` from pluggable inbound rate-limiter middleware (both optional pre-auth per-IP `PreAuthRateLimiter` / `--pre-auth-rate-limit` and post-auth per-principal/per-IP `RateLimiter` / `--rate-limit`, ignoring `X-Forwarded-For`/`Forwarded` unless explicit `--trusted-proxy` CIDRs are set) and upstream `ResponseMeta`; opt into **RFC 9745** `Deprecation`, **RFC 8594** `Sunset` + `Link: <url>; rel="sunset"`, default public `Cache-Control` profiles (`--public-cache-max-age`), and custom `HTTPMiddleware` hooks via `surfaces.WithFeatures(...)` or CLI flags.
+  - **Opt-in `RateLimit` / `RateLimit-Policy` & lifecycle headers**: Emit IETF `RateLimit` / `RateLimit-Policy` + `Retry-After` from pluggable inbound rate-limiter middleware (both optional pre-auth per-IP `PreAuthRateLimiter` / `--pre-auth-rate-limit` and post-auth per-principal/per-IP `RateLimiter` / `--rate-limit`, ignoring `X-Forwarded-For`/`Forwarded` unless explicit `--trusted-proxy` CIDRs are set) and upstream `ResponseMeta`. Opt into **RFC 9745** `Deprecation`, **RFC 8594** `Sunset` + `Link: <url>; rel="sunset"`, default public `Cache-Control` profiles (`--public-cache-max-age`), and custom `HTTPMiddleware` hooks via `surfaces.WithFeatures(...)` or CLI flags.
 - **Context & safety controls**: Bounded cursor pagination (`?limit=...&cursor=...`), `MaxResponseBytes`, allowlisted `?fields=`, dry-run preview (`?dry_run=true` calling `Op.DryRun`), `GET /health` (liveness without upstream calls), `GET /v1/prompts`, and `POST /v1/prompts/{name}/render`.
 
 ### 2. Agent Discovery Stack (Auth-Aware)
 
-All absolute URLs emitted in `.well-known/*`, `WWW-Authenticate`, `Link`, and OpenAPI `servers` MUST derive from an explicitly configured `--public-url` / `ExternalBaseURL` — **never** from untrusted `r.Host` or `X-Forwarded-Host`.
+All absolute URLs emitted in `.well-known/*`, `WWW-Authenticate`, `Link`, and OpenAPI `servers` MUST derive from an explicitly configured `--public-url` / `ExternalBaseURL`, **never** from untrusted `r.Host` or `X-Forwarded-Host`.
 
 | Path                                                     | Standard                                              | Content Type                                                                  | Auth Gate When Inbound Auth Enabled                    |
 | :------------------------------------------------------- | :---------------------------------------------------- | :---------------------------------------------------------------------------- | :----------------------------------------------------- |
@@ -53,13 +53,13 @@ All absolute URLs emitted in `.well-known/*`, `WWW-Authenticate`, `Link`, and Op
   - Default `--listen` to `127.0.0.1:8080`.
   - Refuse to bind any non-loopback address without an inbound auth verifier whenever upstream secrets or mutating operations are active.
   - Disable mutating operations over HTTP unless `--allow-mutations` is explicitly passed, and enforce per-op `Op.Auth.Scopes` on every route.
-- **Unconditional `Host` & cross-origin defense**: Enforce an explicit `Host` allowlist (`127.0.0.1`/`localhost` by default; explicit `--allowed-hosts` otherwise), apply `http.NewCrossOriginProtection()`, AND reject cross-site `Sec-Fetch-Site` and mismatched/`null` `Origin` on **all** methods (including `GET`/`HEAD`) for loopback and credentialed servers to block DNS rebinding and CORS credential oracles.
+- **Unconditional `Host` & cross-origin defense**: Enforce an explicit `Host` allowlist (`127.0.0.1`/`localhost` by default, explicit `--allowed-hosts` otherwise), apply `http.NewCrossOriginProtection()`, AND reject cross-site `Sec-Fetch-Site` and mismatched/`null` `Origin` on **all** methods (including `GET`/`HEAD`) for loopback and credentialed servers to block DNS rebinding and CORS credential oracles.
 - **Baseline HTTP security headers**: Set `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, plus `Strict-Transport-Security` over HTTPS.
 - **Explicit `http.Server` timeouts & bounds**: Never call bare `http.ListenAndServe`. Set `ReadHeaderTimeout` (`5s`), `ReadTimeout` (`15s`), `WriteTimeout` (`30s`), `IdleTimeout` (`60s`), `MaxHeaderBytes` (`1 << 20`), `http.MaxBytesReader` (`1 MiB`), and `http.Protocols` (HTTP/1.1 + `h2c`).
 - **Middleware `Unwrap()` & graceful shutdown**: Every `http.ResponseWriter` wrapper MUST implement `Unwrap() http.ResponseWriter`. Drain gracefully on `SIGTERM`/`SIGINT` via `signal.NotifyContext` + `srv.Shutdown(shutdownCtx)`.
 - **Observability**: Emit redacted JSON `log/slog` logs on `stderr`, propagate W3C `traceparent` via stdlib, and expose a `func(http.Handler) http.Handler` middleware hook for opt-in OpenTelemetry.
 
-## Part B — Hardened `api-native` Pass-Through Proxy (`<tool> api native`)
+## Part B: Hardened `api-native` Pass-Through Proxy (`<tool> api native`)
 
 `api-native` is an **explicitly opt-in**, standalone subcommand forwarding raw requests to an adapter's declared upstream API(s) while retaining UAI auth, retries, logging, and SSRF defense.
 

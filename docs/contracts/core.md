@@ -10,11 +10,11 @@ Trust in an agentic tool starts with **machine-verifiable structure**. Every ope
 
 1. **`inputSchema`**: Compiled from the typed Go `In` struct with `additionalProperties: false` so unknown or mistyped agent parameters fail closed before any network call.
 2. **`outputSchema`**: Compiled from the typed Go `Out` struct and projected across CLI (`schema`), MCP (`Tool.OutputSchema` + `structuredContent`), and HTTP (`/openapi.json` + `/schemas/{op}.json`).
-3. **`errorSchema`**: One canonical error envelope shared across every surface (including structured `field_errors[]` with `{pointer, message}` JSON Pointers — never reflecting raw input values).
+3. **`errorSchema`**: One canonical error envelope shared across every surface, including structured `field_errors[]` with `{pointer, message}` JSON Pointers that never reflect raw input values.
 
 ### Single Schema Engine (`google/jsonschema-go`) & Compiler Rules
 
-- Use **`github.com/google/jsonschema-go`** (zero third-party runtime dependencies) as the **single JSON Schema 2020-12 compiler and validator** shared across CLI, MCP, and HTTP OpenAPI 3.1.0 — zero dual-engine drift.
+- Use **`github.com/google/jsonschema-go`** (zero third-party runtime dependencies) as the **single JSON Schema 2020-12 compiler and validator** shared across CLI, MCP, and HTTP OpenAPI 3.1.0, for zero dual-engine drift.
 - **Account for `google/jsonschema-go` inference semantics**:
   - `jsonschema:"..."` struct tags set **`Description` only** (`jsonschema.For[T]` rejects `WORD=...` prefixes).
   - Rich constraints (`Title`, `Enum`, `Pattern`, `Format`, `Minimum`/`Maximum`, `MinLength`/`MaxLength`, `Default`, `Examples`, `Deprecated`) are applied via UAI's dedicated schema customizer hook (or `uai:"..."` tag post-processor) operating on `*jsonschema.Schema`.
@@ -26,7 +26,7 @@ Trust in an agentic tool starts with **machine-verifiable structure**. Every ope
 
 To keep CLI, MCP, and HTTP 100% consistent without a second framework:
 
-- **HTTP (OpenAPI 3.1.0)**: Auto-partition `{param}` placeholders declared in `HTTPPath` into `in: path` parameters; bind `GET`/`HEAD` remaining fields as schema-coerced `in: query` parameters; bind write-method (`POST`/`PUT`/`PATCH`/`DELETE`) remaining fields into a body-only `requestBody` schema (hoisting shared `$defs` into `components.schemas`).
+- **HTTP (OpenAPI 3.1.0)**: Auto-partition `{param}` placeholders declared in `HTTPPath` into `in: path` parameters. Bind `GET`/`HEAD` remaining fields as schema-coerced `in: query` parameters. Bind write-method (`POST`/`PUT`/`PATCH`/`DELETE`) remaining fields into a body-only `requestBody` schema (hoisting shared `$defs` into `components.schemas`).
 - **CLI**: Auto-synthesize flags (`snake_case` -> `--kebab-case`) from `inputSchema`, merge `--input` JSON and explicit CLI flags on a raw JSON AST **before** `additionalProperties: false` validation, and cap `--input` at `1 MiB` and JSON nesting depth at `64`.
 - **No secrets in `In` structs**: `Op` input structs MUST NOT contain credential fields (preventing secrets from entering `--input` `argv`, query strings, or logs).
 
@@ -41,19 +41,19 @@ type DryRunHandler[In any] func(ctx context.Context, in In) (DryRunResult, error
 
 Every registered `Op` declares:
 
-| Field                     | Contract                                                                                                                                |
-| :------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------- |
-| `ID`                      | Stable machine identifier in `resource.verb` lowercase form (for example `datasets.search`, `tabular.query`)                            |
-| `Summary`                 | Single imperative line (`<= 120` chars) projected to CLI help, MCP `tools/list`, OpenAPI `summary`, and `llms.txt`                      |
-| `Description`             | Optional concise behavioral note (deep docs live in `skills/<slug>/references/`)                                                        |
-| `CLIPath`                 | Subcommand path at root (for example `[]string{"datasets", "search"}`)                                                                  |
-| `HTTPMethod` / `HTTPPath` | REST verb (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`; use `POST` + `ReadOnly: true` for complex query bodies) and `/v1/...` path template |
-| `Annotations`             | **Mandatory explicit** safety hints (`ReadOnly`, `Destructive`, `Idempotent`, `OpenWorld`) — zero fail-open default                     |
-| `Auth`                    | Auth mode (`None`, `Optional`, `Required`), secret names, and required scopes                                                           |
-| `Timeout`                 | Bounded execution deadline (default `30s`)                                                                                              |
-| `DryRun`                  | Optional separate `DryRunHandler[In]` returning typed `DryRunResult` (distinct from `Out` so `outputSchema` is never violated)          |
-| `SupportsFields`          | Enables projection of `Page[T].Items` (or root object on non-paged ops)                                                                 |
-| `Examples`                | Typed input/output examples compiled into CLI `schema`, OpenAPI, and tests                                                              |
+| Field                     | Contract                                                                                                                                  |
+| :------------------------ | :---------------------------------------------------------------------------------------------------------------------------------------- |
+| `ID`                      | Stable machine identifier in `resource.verb` lowercase form (for example `datasets.search`, `tabular.query`)                              |
+| `Summary`                 | Single imperative line (`<= 120` chars) projected to CLI help, MCP `tools/list`, OpenAPI `summary`, and `llms.txt`                        |
+| `Description`             | Optional concise behavioral note (deep docs live in `skills/<slug>/references/`)                                                          |
+| `CLIPath`                 | Subcommand path at root (for example `[]string{"datasets", "search"}`)                                                                    |
+| `HTTPMethod` / `HTTPPath` | REST verb (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, using `POST` + `ReadOnly: true` for complex query bodies) and `/v1/...` path template |
+| `Annotations`             | **Mandatory explicit** safety hints (`ReadOnly`, `Destructive`, `Idempotent`, `OpenWorld`), with zero fail-open default                   |
+| `Auth`                    | Auth mode (`None`, `Optional`, `Required`), secret names, and required scopes                                                             |
+| `Timeout`                 | Bounded execution deadline (default `30s`)                                                                                                |
+| `DryRun`                  | Optional separate `DryRunHandler[In]` returning typed `DryRunResult` (distinct from `Out` so `outputSchema` is never violated)            |
+| `SupportsFields`          | Enables projection of `Page[T].Items` (or root object on non-paged ops)                                                                   |
+| `Examples`                | Typed input/output examples compiled into CLI `schema`, OpenAPI, and tests                                                                |
 
 ### Fail-Closed Registration (`App.Validate()`)
 
@@ -98,8 +98,8 @@ Every handler returns `*uai.Error` (with wrapped stdlib errors normalized to `ti
 }
 ```
 
-- Redact **all** `uai.Error` fields (`message`, `hint`, `field_errors`) across **all** status codes; never serialize internal `Cause`, raw upstream response bodies, or raw input `value` inside `field_errors[]`.
-- Never mask upstream `403`, truncated pages, or parse errors as empty result lists; fail closed.
+- Redact **all** `uai.Error` fields (`message`, `hint`, `field_errors`) across **all** status codes. Never serialize internal `Cause`, raw upstream response bodies, or raw input `value` inside `field_errors[]`.
+- Never mask upstream `403`, truncated pages, or parse errors as empty result lists. Fail closed.
 - **Tenant-private existence hiding**: On shared/multi-tenant servers, normalize authorization failures on private object lookups to `not_found` (`404` / exit `5`) when object existence is sensitive, and keep `auth_required`/`forbidden` hints free of account or key existence leaks.
 
 ## 4. Context-Window Discipline (Pagination, Byte Budget, Field Masks & Downloads)
@@ -109,7 +109,7 @@ Every handler returns `*uai.Error` (with wrapped stdlib errors normalized to `ti
 3. **Schema-safe field projection (`fields`)**:
    - `SupportsFields` projects `Page[T].Items` elements (never stripping `Page[T]` envelope keys) or root object properties on non-paged ops, validated against compiled `outputSchema` property names with bounded count/depth.
    - Projectable item schemas keep only always-projected key fields (for example `id`) in JSON Schema `required` so projected `structuredContent` always remains valid against `outputSchema`.
-4. **Safe blob/file downloads**: Operations fetching binary resources (for example `data.gouv.fr` CSV, Parquet, or GeoJSON files) write via `os.Root` to an explicit `--output <path>` and emit a compact JSON receipt (`{path, bytes, sha256, content_type}`) on `stdout` — never raw binary bytes on `stdout`.
+4. **Safe blob/file downloads**: Operations fetching binary resources (for example `data.gouv.fr` CSV, Parquet, or GeoJSON files) write via `os.Root` to an explicit `--output <path>` and emit a compact JSON receipt (`{path, bytes, sha256, content_type}`) on `stdout`, never raw binary bytes on `stdout`.
 5. **Untrusted-text Unicode hygiene**: Strip or flag invisible Unicode Tag characters (`U+E0000`–`U+E007F`) and bidi overrides (`U+202A`–`U+202E`, `U+2066`–`U+2069`) across skills, prompts, and untrusted upstream display fields across all surfaces (not solely interactive TTYs).
 
 ## 5. Observability (`logx`), Secrets (`secrets`), HTTP Client (`httpclient`) & `os.Root`
@@ -117,23 +117,23 @@ Every handler returns `*uai.Error` (with wrapped stdlib errors normalized to `ti
 - **`log/slog` strictly on `stderr` (`logx`)**: Never log to `stdout`. Default to `slog.LevelWarn` on CLI commands and JSON `slog.LevelInfo` on server modes. `logx`'s handler recursively walks `slog.Group`, strips query strings and userinfo from `*url.Error` and URL values, and scrubs both sensitive attribute keys and exact secret values registered via `uai/secrets`.
 - **Opt-in tracing**: Propagate W3C Trace Context (`traceparent`) via stdlib and expose an external `func(http.Handler) http.Handler` middleware hook so OpenTelemetry stays out of `fmind/uai/go.mod`.
 - **Secret resolution (`uai/secrets`)**:
-  - Precedence: environment variable -> protected `0600` XDG file -> pluggable `SecretProvider` hook (for OS keyrings or external secret managers; never hard-coded to a single vendor binary).
+  - Precedence: environment variable -> protected `0600` XDG file -> pluggable `SecretProvider` hook (for OS keyrings or external secret managers, never hard-coded to a single vendor binary).
   - **No implicit `stdin` fallback**: Never read secrets implicitly from `stdin` (avoids colliding with `--input -` or hanging headless pipelines). Support `stdin` secrets strictly via an explicit opt-in flag (`--secret-stdin <NAME>`, rejecting concurrent `--input -` with exit `2`).
   - **TOCTOU-safe file loading**: Open secret files via `os.Root` with `O_NOFOLLOW`, verify `f.Stat()` on the open descriptor (`IsRegular()`, `Perm() & 0o077 == 0`, Unix `uid == os.Geteuid()`), and cap reads at `16 KiB`.
 - **Hardened HTTP client (`uai/httpclient`)**:
-  - Explicit dial, TLS (`MinVersion: tls.VersionTLS12`), response header, and idle timeouts plus outer context deadline; `Proxy: nil` by default so ambient `HTTP_PROXY` cannot bypass SSRF checks.
+  - Explicit dial, TLS (`MinVersion: tls.VersionTLS12`), response header, and idle timeouts plus outer context deadline. `Proxy: nil` by default so ambient `HTTP_PROXY` cannot bypass SSRF checks.
   - HTTPS port `443` default, userinfo rejection, host allowlist, connect-time `DialContext` IP validation (`netip.Addr.Unmap()`, empty `Zone()` check, blocking RFC 6890, loopback, link-local, RFC 1918, CGNAT `100.64.0.0/10`, NAT64 `64:ff9b::/96` & `64:ff9b:1::/48`, and cloud metadata `169.254.169.254` / `fd00:ec2::254`, with loopback permitted only in explicit local tests).
   - Manual redirect policy: `<= 3` hops re-validated against both allowed origin AND allowed path prefix, zero HTTPS downgrade, and credential stripping on any origin change.
-  - Bounded compressed AND decompressed response reads (failing closed on overflow rather than silently truncating); safe retries strictly on idempotent requests with capped `Retry-After` sleep (`<= 5s` or remaining deadline, failing fast with `rate_limited` + `retry_after_ms` when upstream asks for longer waits).
+  - Bounded compressed AND decompressed response reads (failing closed on overflow rather than silently truncating). Safe retries strictly on idempotent requests with capped `Retry-After` sleep (`<= 5s` or remaining deadline, failing fast with `rate_limited` + `retry_after_ms` when upstream asks for longer waits).
 - **Safe YAML & local I/O**: All `go.yaml.in/yaml/v4` parsing enforces `loaderlimits`, `aliasdata.WithDisable(true)`, duplicate-key, multi-document, and total-node-count checks. All local exports, downloads, and caches use `os.Root` with `0700`/`0600` permissions (never caching authenticated responses on disk unless keyed by principal/credential digest).
 
 ## 6. Go Module Strategy & Acyclic Transport Composition
 
-Go has no Python-style extras syntax (`pkg[cli,api]`); Go compiles **only imported packages** while tracking module requirements per `go.mod`:
+Go has no Python-style extras syntax (`pkg[cli,api]`). Go compiles **only imported packages** while tracking module requirements per `go.mod`:
 
 - **Single lean `go.mod` in `github.com/fmind/uai`**: Dropping `huma/v2` (whose `go.mod` lists 17 direct dependencies including 9 router/framework adapters) keeps `fmind/uai` at **5 direct runtime dependencies** (`google/jsonschema-go`, `urfave/cli/v3`, `modelcontextprotocol/go-sdk`, `go.yaml.in/yaml/v4`, `golang-jwt/jwt/v5`) with clean single-tag releases.
 - **Strict acyclic layering**:
-  - Core (`uai`, `logx`, `secrets`, `httpclient`, `httpsec`, `skill`, `prompt`, `manifest`) imports **zero** transport SDKs or `urfave/cli/v3`. `httpsec` owns the unified `AuthVerifier`, JWT/JWKS verification, RFC 9728 metadata, and shared `ServerConfig`; `manifest` owns Agent Plugins 1.1.0, `server.json`, and UTCP manual generation.
+  - Core (`uai`, `logx`, `secrets`, `httpclient`, `httpsec`, `skill`, `prompt`, `manifest`) imports **zero** transport SDKs or `urfave/cli/v3`. `httpsec` owns the unified `AuthVerifier`, JWT/JWKS verification, RFC 9728 metadata, and shared `ServerConfig`. `manifest` owns Agent Plugins 1.1.0, `server.json`, and UTCP manual generation.
   - Protocol packages (`mcp`, `httpapi`) expose pure protocol constructors with **zero** CLI dependency. `httpapi` owns both `api-agent` and `api-native` (`NewProxyHandler`), accepting generic `HTTPMount` descriptors so `/mcp` + Server Card co-mount without cross-transport imports.
   - `cli/` owns the `urfave/cli/v3` root binary, the pluggable `cli.Surface` interface, and the built-in agent-first CLI surface, while `surfaces/` composes all built-in surfaces out of the box via `surfaces.Main(app)` and `surfaces.Default(opts...)` with functional options and opt-in `Features`.
 - **Downstream SDK isolation**: In `fmind/<service>-uai`, keep the pure domain Go SDK package independent of `cli`, `surfaces`, `mcp`, and `httpapi` (wiring the binary in `internal/app/` + `cmd/<slug>/`). Evaluate splitting `mcp` into a companion submodule prior to `uai v1.0.0` if `modelcontextprotocol/go-sdk` continues frequent major churn, and keep heavy optional extensions (such as OTLP exporters or gRPC) in companion submodules.

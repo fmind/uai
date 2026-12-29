@@ -16,5 +16,5 @@ Report vulnerabilities privately through GitHub's Security tab ("Report a vulner
 ## CI & Supply-Chain Verification
 
 - **Offline CI gate (`ci.yml`)**: Runs `mise run all` across locked toolchains (`mise.lock`), SHA-pinned GitHub Actions audited by `arbitre --strict-exit`, `golangci-lint` (including `gosec` and `depguard`), `betterleaks`, `-race -shuffle=on` tests, `go-claims` drift checks, and coverage gates.
-- **Weekly online security audit (`security.yml`)**: Scans full Git history with `betterleaks`, runs `govulncheck` and Google `capslock` capability audits via isolated `tools/*.mod` files, and verifies GitHub Actions pins online.
+- **Weekly online security audit (`security.yml`)**: Scans full Git history with `betterleaks`, runs `govulncheck` via isolated `tools/govulncheck.mod`, and verifies GitHub Actions pins online.
 - **Dependency updates (`dependabot.yml`)**: Monthly SHA-pinned Actions updates with a 7-day cooldown and weekly security-only Go dependency updates.

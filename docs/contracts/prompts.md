@@ -44,7 +44,7 @@ Audit the data.gouv.fr dataset `{{.dataset_id}}`.
 - **`title`** _(required)_: human-readable display title (`<= 120` chars).
 - **`description`** _(required)_: concise summary (`<= 512` chars) surfaced in CLI `prompt list`, MCP `prompts/list`, and `/llms.txt`.
 - **`operations`** _(optional list of strings)_: explicit `uai.Op.ID`s referenced by this workflow, verified automatically against `uai.App` in CI.
-- **`arguments`** _(optional list — all values are typed as `string` for strict MCP `prompts/get` `map[string]string` parity)_:
+- **`arguments`** _(optional list, all values are typed as `string` for strict MCP `prompts/get` `map[string]string` parity)_:
   - `name` _(required)_: valid template identifier (`^[a-z][a-z0-9_]*$`).
   - `description` _(required)_: concise parameter meaning.
   - `required` _(optional, default `false`)_.
@@ -70,8 +70,8 @@ One embedded `fs.FS` (`//go:embed prompts`) powers every surface cleanly:
 
 | Surface                     | Exposure & Contract                                                                                                                                                                                                                                                                               |
 | :-------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **CLI (`<tool> prompt`)**   | `<tool> prompt list` (compact JSON catalog of prompts and argument schemas); `<tool> prompt schema <name>` (JSON Schema 2020-12 of arguments); `<tool> prompt render <name> --arg k=v` (or `--input '{...}'`, outputs structured JSON `{name, rendered}` by default or raw Markdown with `--raw`) |
-| **MCP (`mcp`)**             | Native **MCP Prompts** (`prompts/list` returning name, title, description, arguments; `prompts/get` validating arguments and returning `GetPromptResult` messages)                                                                                                                                |
+| **CLI (`<tool> prompt`)**   | `<tool> prompt list` (compact JSON catalog of prompts and argument schemas). `<tool> prompt schema <name>` (JSON Schema 2020-12 of arguments). `<tool> prompt render <name> --arg k=v` (or `--input '{...}'`, outputs structured JSON `{name, rendered}` by default or raw Markdown with `--raw`) |
+| **MCP (`mcp`)**             | Native **MCP Prompts** (`prompts/list` returning name, title, description, arguments. `prompts/get` validating arguments and returning `GetPromptResult` messages)                                                                                                                                |
 | **HTTP (`api-agent`)**      | `GET /v1/prompts` (paginated JSON catalog), `GET /v1/prompts/{name}` (metadata + argument JSON Schema), `POST /v1/prompts/{name}/render` (validated JSON arguments -> rendered prompt)                                                                                                            |
 | **Discovery (`/llms.txt`)** | Summarizes available prompt names and purposes in `/llms.txt`                                                                                                                                                                                                                                     |
 

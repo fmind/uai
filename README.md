@@ -147,7 +147,7 @@ mise run install   # Download Go modules and install Lefthook Git hooks
 mise run format    # Format Go, Markdown, JSON, YAML, and TOML files
 mise run all       # Run static checks, -race tests, claims drift check, coverage, and build
 mise run claims    # Regenerate living specs under claims/
-mise run secure    # Run online govulncheck, capslock, and arbitre audits
+mise run secure    # Run online govulncheck and arbitre audits
 ```
 
 ## License

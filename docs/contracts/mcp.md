@@ -19,7 +19,7 @@ UAI supports local `stdio` and modern Streamable HTTP profiles via explicit mode
 
 ### Mode-Specific Rules
 
-- **`stdio` isolation**: Reserve `stdout` exclusively for JSON-RPC frames; route all `log/slog` diagnostics to `stderr`. Per the MCP Authorization spec, `stdio` servers **must not** implement HTTP OAuth flows and instead use local env/`0600` XDG secrets.
+- **`stdio` isolation**: Reserve `stdout` exclusively for JSON-RPC frames. Route all `log/slog` diagnostics to `stderr`. Per the MCP Authorization spec, `stdio` servers **must not** implement HTTP OAuth flows and instead use local env/`0600` XDG secrets.
 - **`2026-07-28` stateless profile**: Honor `server/discover` (alongside legacy `initialize` negotiation for `<= 2025-11-25` clients), inspect mirrored routing headers (`MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name`), set `Cache-Control: no-cache, no-transform` on `/mcp`, and reject non-`POST` with `405` + `Allow: POST` in stateless modes. Note that `2026-07-28` deprecates server-initiated Roots/Sampling/Logging in favor of Multi Round-Trip Requests (`InputRequiredResult`).
 - **SSE write-deadline handling**: In `streamable-sse` and `stateful` modes, clear the shared `http.Server.WriteTimeout` per-request via `http.ResponseController.SetWriteDeadline(time.Time{})` so streams are bounded by request context / `SessionTimeout` instead of being abruptly severed at 30s.
 - **Stateful session security (`--mode stateful`)**:
@@ -28,31 +28,31 @@ UAI supports local `stdio` and modern Streamable HTTP profiles via explicit mode
   - Enforce hard caps (`SessionTimeout`, `MaxSessions`, `MaxSessionsPerPrincipal`, `MaxEventStoreBytes`, `MaxConcurrentSSEStreams`) and fail closed if configured for multi-replica deployment with an in-memory `EventStore`.
 - **Safe local bind**: Default `--listen` to `127.0.0.1:8080`. Require explicit `--listen 0.0.0.0:<port>` plus an inbound auth verifier before exposing over a network.
 
-## 2. Authorization (Remote HTTP — OAuth 2.1 Resource Server Only)
+## 2. Authorization (Remote HTTP, OAuth 2.1 Resource Server Only)
 
 UAI's `mcp` surface acts strictly as an **OAuth 2.1 Resource Server** (never an Authorization Server), using `httpsec.AuthVerifier` / `httpsec.NewJWKSVerifier` alongside `modelcontextprotocol/go-sdk`'s `auth` package:
 
 - **Bearer token verification (`auth.RequireBearerToken`)**:
-  - Pin an explicit asymmetric JWT `alg` allowlist (`RS256`, `ES256`, `EdDSA`; reject `alg=none` and `HS*` confusion).
-  - Verify exact configured `iss` (**RFC 9207** issuer identification — never fetch JWKS from untrusted JWT `iss`/`jku`/`x5u`), exact **RFC 8707** `aud` / Resource Indicator matching this server's configured `--public-url`, bounded `exp`/`nbf` leeway, and per-operation `Op.Auth.Scopes`.
+  - Pin an explicit asymmetric JWT `alg` allowlist (`RS256`, `ES256`, `EdDSA`, rejecting `alg=none` and `HS*` confusion).
+  - Verify exact configured `iss` (**RFC 9207** issuer identification, never fetch JWKS from untrusted JWT `iss`/`jku`/`x5u`), exact **RFC 8707** `aud` / Resource Indicator matching this server's configured `--public-url`, bounded `exp`/`nbf` leeway, and per-operation `Op.Auth.Scopes`.
   - Fetch JWKS strictly via `uai/httpclient`'s SSRF-pinned HTTPS-only client with a bounded cache (`<= 300s`), failing closed with `401 Unauthorized` + `WWW-Authenticate: Bearer resource_metadata="..."` (using configured `--public-url`, never `r.Host` or `X-Forwarded-Host`) and `403 Forbidden` on insufficient scope.
 - **Protected Resource Metadata (`oauthex`, RFC 9728)**: Serve `/.well-known/oauth-protected-resource` advertising the configured `--public-url` resource identifier, authorization server(s), and supported scopes.
-- **CIMD / DCR boundary**: Client ID Metadata Documents (`auth.AuthorizationCodeHandlerConfig`) and deprecated RFC 7591 DCR belong to **OAuth clients and external Authorization Servers**, not UAI's Resource Server — UAI never fetches arbitrary caller-supplied `client_id` URLs.
+- **CIMD / DCR boundary**: Client ID Metadata Documents (`auth.AuthorizationCodeHandlerConfig`) and deprecated RFC 7591 DCR belong to **OAuth clients and external Authorization Servers**, not UAI's Resource Server. UAI never fetches arbitrary caller-supplied `client_id` URLs.
 
 ## 3. Security `MUST` Rules
 
-1. **DNS rebinding, `Host` & cross-origin defense**: Keep `DisableLocalhostProtection: false`, enforce an explicit `Host` allowlist (`127.0.0.1`/`localhost` by default; explicit `--allowed-hosts` otherwise), wrap handlers with `http.NewCrossOriginProtection()`, AND reject cross-site `Sec-Fetch-Site` and mismatched/`null` `Origin` on **all** methods including `GET /mcp` SSE streams.
+1. **DNS rebinding, `Host` & cross-origin defense**: Keep `DisableLocalhostProtection: false`, enforce an explicit `Host` allowlist (`127.0.0.1`/`localhost` by default, explicit `--allowed-hosts` otherwise), wrap handlers with `http.NewCrossOriginProtection()`, AND reject cross-site `Sec-Fetch-Site` and mismatched/`null` `Origin` on **all** methods including `GET /mcp` SSE streams.
 2. **Baseline HTTP security headers**: Apply `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control: private, no-store` on authenticated `/mcp` responses.
-3. **No token passthrough & confused deputy defense**: Never accept unverified bearer tokens or blindly forward inbound MCP client tokens to upstream APIs; enforce explicit per-client consent and narrowly scoped upstream credentials.
+3. **No token passthrough & confused deputy defense**: Never accept unverified bearer tokens or blindly forward inbound MCP client tokens to upstream APIs. Enforce explicit per-client consent and narrowly scoped upstream credentials.
 4. **Strict request, compression & rate bounds**: Enforce `MaxRequestBodyBytes` (default `1 MiB`), reject compressed inbound requests (`415`), validate strict JSON Schema 2020-12 (`additionalProperties: false`), bound concurrent SSE streams (`MaxConcurrentSSEStreams`), and apply opt-in per-principal/per-IP rate limits when co-mounted on `api-agent` or via external middleware.
 5. **Unknown primitive rejection**: Reject unknown `tools/call` or `prompts/get` names and invalid prompt arguments with JSON-RPC `-32602` (`InvalidParams`).
 6. **Read-only remote default (list AND call)**: Enforce `--allow-mutations` and per-op `Scopes` inside **both** `tools/list` and `tools/call` dispatch on all HTTP modes so mutating tools cannot be invoked by direct name when disabled.
-7. **Indirect prompt injection hygiene**: Treat remote upstream payloads and external skills as untrusted data; enforce `MaxResponseBytes`, strip invisible Unicode Tag/bidi control characters, avoid generic shell/SQL passthrough tools, and redact all errors and logs.
+7. **Indirect prompt injection hygiene**: Treat remote upstream payloads and external skills as untrusted data. Enforce `MaxResponseBytes`, strip invisible Unicode Tag/bidi control characters, avoid generic shell/SQL passthrough tools, and redact all errors and logs.
 
 ## 4. Schemas, Structured Outputs & Tool Projection
 
 - **Naming**: Consistent `<service>_<resource>_<verb>` identifiers (for example `datagouv_datasets_search`, `datagouv_tabular_query`).
-- **Lean descriptions**: One concise imperative sentence per tool; offload domain rules and examples to embedded skill resources so `tools/list` stays token-efficient.
+- **Lean descriptions**: One concise imperative sentence per tool. Offload domain rules and examples to embedded skill resources so `tools/list` stays token-efficient.
 - **Mandatory `ToolAnnotations`**: Project explicit `ReadOnlyHint`, `DestructiveHint`, `IdempotentHint`, and `OpenWorldHint` directly from `uai.Op.Annotations`.
 - **Full `inputSchema` + `outputSchema` + `structuredContent`**:
   - Reuse the exact `google/jsonschema-go` schemas compiled in `uai` core (zero drift from CLI or HTTP).
@@ -68,7 +68,7 @@ UAI's `mcp` surface acts strictly as an **OAuth 2.1 Resource Server** (never an 
 
 - **Concise `ServerOptions.Instructions`**: Point clients to `skill://<slug>/SKILL.md` in 2–3 sentences instead of stuffing manuals into startup context.
 - **Skills (SEP-2640 + `skill://` resources)**: Advertise `capabilities.extensions["io.modelcontextprotocol/skills"]`, serve `skills/list` and `skills/get` custom RPCs via `AddReceivingCustomMethod`, and expose embedded `skills/<slug>/SKILL.md` and supporting files as read-only MCP Resources with `Resource.Size` and real MIME types (see [skills.md](skills.md)).
-- **Prompts**: Register every `prompts/*.md` template as a native MCP Prompt (`prompts/list`, `prompts/get`; see [prompts.md](prompts.md)).
+- **Prompts**: Register every `prompts/*.md` template as a native MCP Prompt (`prompts/list`, `prompts/get`. See [prompts.md](prompts.md)).
 - **Auth-safe caching (SEP-2549)**: Wire `SetCacheable` on static catalog/skill responses using `cacheScope: "private"` whenever inbound auth is active and `"public"` only for unauthenticated responses.
 - **Pre-auth Server Card & AI Catalog (SEP-2127 Final)**: Serve static metadata (using configured `--public-url`, reverse-DNS `name`, `remotes[].supportedProtocolVersions`, omitting `authentication` when unconfigured) at `/mcp/server-card`, `/.well-known/mcp/server-card.json`, and `/.well-known/ai-catalog.json`.
 - **Generated Registry & Plugin Manifests**: Generate `server.json` (MCP Registry `2025-12-11` with `packages` and secret `environmentVariables`) and `plugin.json`/`mcp.json` (Agent Plugins `1.1.0` with matching `$schema`) deterministically from `uai.App` via `uai/manifest` and verify zero drift in CI.

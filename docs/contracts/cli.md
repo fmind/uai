@@ -58,8 +58,8 @@ Exit codes combine POSIX/GNU conventions (`0`, `1`, `2`, `124`, `130`, `143`) wi
 | `1`       | POSIX general failure                             | `runtime_error`, `io_error` | Inspect stderr error, report failure                                  |
 | `2`       | POSIX usage / syntax                              | `usage_error`               | Fix flags or JSON input via `<tool> schema <op>` (do not retry blind) |
 | `3`       | Auth required                                     | `auth_required`             | Configure missing/expired credential (see `hint`)                     |
-| `4`       | Permission denied                                 | `forbidden`                 | Do not retry; escalate scope/permission issue                         |
-| `5`       | Not found                                         | `not_found`                 | Do not retry; verify identifier or search first                       |
+| `4`       | Permission denied                                 | `forbidden`                 | Do not retry. Escalate scope/permission issue                         |
+| `5`       | Not found                                         | `not_found`                 | Do not retry. Verify identifier or search first                       |
 | `6`       | State conflict                                    | `conflict`                  | Re-read state or use a fresh idempotency key                          |
 | `7`       | Rate limited                                      | `rate_limited`              | Retry after `retry_after_ms` backoff                                  |
 | `8`       | Upstream unavailable                              | `upstream_error`            | Transient retry with bounded backoff                                  |
@@ -91,13 +91,13 @@ Every non-zero failure emits one compact redacted JSON error object on `stderr` 
 - **Non-interactive by default**: Never block waiting for prompts on non-TTY `stdin`, and expose `--no-input` explicitly.
 - **Mutating action safety**: Every mutating command exposes `-n`/`--dry-run` (calling the op's dedicated `DryRun` handler and emitting typed `DryRunResult` JSON) and requires `--yes` for destructive operations.
 - **Bounded timeouts**: Expose `--timeout` (default `30s`) propagated via `context.WithTimeout`, exiting `124` with `error_code: "timeout"`.
-- **Signals & `SIGPIPE`**: Ignore `SIGPIPE` (`signal.Ignore(syscall.SIGPIPE)`) and map `syscall.EPIPE` to exit `0`; call `signal.Stop` immediately on the first `SIGINT` (`130`) or `SIGTERM` (`143`).
+- **Signals & `SIGPIPE`**: Ignore `SIGPIPE` (`signal.Ignore(syscall.SIGPIPE)`) and map `syscall.EPIPE` to exit `0`. Call `signal.Stop` immediately on the first `SIGINT` (`130`) or `SIGTERM` (`143`).
 
 ## 6. Configuration, Secrets, Help & Completions
 
 - **Safe config precedence (no implicit CWD hijacking)**: Resolve `flags > <APP>_* env > --config <path> > XDG user config > defaults`, validated lazily only for the active command. Never auto-load unverified config files from the current working directory (prevents untrusted Git repositories from hijacking endpoints, secret paths, `--yes`, or `--allow-mutations`).
 - **XDG Base Directories**: Store config, cache, and state under standard XDG directories (`os.UserConfigDir()`, `os.UserCacheDir()`, `XDG_STATE_HOME`) with `0700`/`0600` permissions, never polluting `$HOME`.
-- **Secrets**: Read from env, `0600` XDG files (via `os.Root`/`O_NOFOLLOW` + FD `f.Stat()`), pluggable `SecretProvider` hooks, or explicit `--secret-stdin <NAME>` (mutually exclusive with `--input -`, exit `2`) — **never** CLI flags or `argv`, and never implicit `stdin` fallback.
+- **Secrets**: Read from env, `0600` XDG files (via `os.Root`/`O_NOFOLLOW` + FD `f.Stat()`), pluggable `SecretProvider` hooks, or explicit `--secret-stdin <NAME>` (mutually exclusive with `--input -`, exit `2`), **never** CLI flags or `argv`, and never implicit `stdin` fallback.
 - **Side-effect-free `--help` and `--version`**: Must exit `0` with zero network calls, credentials, or filesystem writes.
 - **Snapshots & completions**: Enable `EnableShellCompletion: true`, ship Bash/Zsh/Fish completions in GoReleaser archives/Casks/`nfpms`, and snapshot `--help` under `NO_COLOR=1 COLUMNS=80` alongside `<tool> schema` snapshots in CI.
 

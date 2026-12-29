@@ -1,6 +1,6 @@
 # Skills Contract (`skill`)
 
-Raw tool schemas tell an agent _what_ parameters an endpoint accepts; an **Agent Skill** tells an agent _when_ and _how_ to combine operations safely, navigate domain quirks, and avoid wasted token loops.
+Raw tool schemas tell an agent _what_ parameters an endpoint accepts. An **Agent Skill** tells an agent _when_ and _how_ to combine operations safely, navigate domain quirks, and avoid wasted token loops.
 
 Every downstream UAI repository exposes **exactly one canonical Agent Skill** under `skills/<slug>/`, strictly conforming to the **Agent Skills open specification** (`agentskills.io`) and embedded into the Go binary via `//go:embed skills` (never `all:`).
 
@@ -45,8 +45,8 @@ One embedded `fs.FS` (`//go:embed skills`) serves every discovery and execution 
 ## 4. Security & Trust Boundaries
 
 - **Never use `//go:embed all:`**: Always embed with `//go:embed skills` so dotfiles (`.env`, `.secrets`, `.DS_Store`) and `_`-prefixed scratch files can never leak into release binaries or HTTP/MCP endpoints.
-- **Strict path & content validation**: Enforce `io/fs.ValidPath` on every `--file`, `skill://`, and HTTP path lookup; reject symlinks, binary executables outside `scripts/`, dotfiles, and invisible Unicode Tag (`U+E0000`–`U+E007F`) or bidi override runes.
-- **Untrusted input & out-of-band pinning**: Clients fetching skills remotely over MCP or `/.well-known/agent-skills/` MUST treat skill text as untrusted data. Remember that a `sha256:` digest inside an untrusted `index.json` verifies transport integrity only — trust requires out-of-band digest, release attestation, or commit pinning.
+- **Strict path & content validation**: Enforce `io/fs.ValidPath` on every `--file`, `skill://`, and HTTP path lookup. Reject symlinks, binary executables outside `scripts/`, dotfiles, and invisible Unicode Tag (`U+E0000`–`U+E007F`) or bidi override runes.
+- **Untrusted input & out-of-band pinning**: Clients fetching skills remotely over MCP or `/.well-known/agent-skills/` MUST treat skill text as untrusted data. Remember that a `sha256:` digest inside an untrusted `index.json` verifies transport integrity only. Trust requires out-of-band digest, release attestation, or commit pinning.
 - **Zero silent script execution**: Neither `skill show`, `skill export`, MCP resource reads, nor HTTP discovery may execute files in `scripts/`.
 - **Hardened `os.Root` export**: `<tool> skill export --dir <target>` uses Go's `os.Root`, creates files with non-executable `0644` permissions and atomic `O_CREATE|O_EXCL` (refusing overwrites unless `--force` is explicitly passed), and rejects path traversal or symlinks.
 - **Hardened Agent Plugin manifests**: `plugin.json` MUST contain zero auto-executing lifecycle `hooks`, and `mcp.json` MUST invoke the static binary directly (`args: ["mcp", "stdio"]`) with zero shell wrappers (`sh -c`), zero unpinned remote runners (`npx`/`uvx`), zero `${PLUGIN_ROOT}` `..` traversal, zero hardcoded secrets, and zero unsafe default flags (`--allow-mutations`, `--listen 0.0.0.0`).
