@@ -13,7 +13,7 @@ External APIs and institutional services fall into an awkward gap for AI agents:
 3. **Human-first CLIs break agents**: Traditional CLIs rely on ANSI colors, interactive prompts, ASCII tables, and lossy flat flags that waste tokens and stall headless loops.
 4. **Weak schema guarantees erode trust**: Agents hallucinate flags and misparse outputs when tools lack verifiable `inputSchema`, `outputSchema`, byte-bounded responses, structured `error_code` envelopes, and deterministic exit codes.
 
-Inside `~/med-hur` alone, 15 public open-data APIs required custom Go clients, custom error normalization, custom secret lookups, and bespoke CLI dispatchers. UAI extracts that recurring machinery into one reusable, open-source Go foundation.
+Inside personal brain repos alone, 15 public open-data APIs required custom Go clients, custom error normalization, custom secret lookups, and bespoke CLI dispatchers. UAI extracts that recurring machinery into one reusable, open-source Go foundation.
 
 ## Architecture Overview
 

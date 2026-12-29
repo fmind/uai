@@ -149,6 +149,7 @@ func runTestsAndClaims(ctx context.Context, pkgCSV, unitDir, blackboxDir string,
 	claimsCmd.Stdin = bytes.NewReader(jsonBuf.Bytes())
 	claimsCmd.Stdout = stdout
 	claimsCmd.Stderr = stderr
+	claimsCmd.Env = append(os.Environ(), "TZ=UTC")
 	if err := claimsCmd.Run(); err != nil {
 		return fmt.Errorf("go-claims check failed: %w", err)
 	}

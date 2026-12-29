@@ -38,6 +38,8 @@ var forbiddenPureSDKDeps = []string{
 
 // VerifyPureSDKIsolation runs `go list` on pkgPattern (typically ".") and fails
 // if the pure Go SDK package pulls any UAI cli, surface, or transport dependencies.
+// The returned transitive dependency count varies by GOOS/GOARCH, so callers
+// should not record the raw count in cross-platform go-claims reports.
 func VerifyPureSDKIsolation(t *testing.T, pkgPattern string) int {
 	t.Helper()
 	if strings.TrimSpace(pkgPattern) == "" {

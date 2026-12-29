@@ -153,7 +153,19 @@ Invoke UAI binaries cleanly from shell cron jobs or Brain Framework (`bf.yaml`) 
 
 ```yaml
 loops:
-  - name: refresh-opendata
-    schedule: "0 7 * * 1"
-    command: "<tool> datasets search --q dvf --fields id,title,last_modified --limit 20 --no-input"
+  refresh-opendata:
+    when:
+      - cron: "0 7 * * 1"
+    run: [
+      "<tool>",
+      "datasets",
+      "search",
+      "--q",
+      "dvf",
+      "--fields",
+      "id,title,last_modified",
+      "--limit",
+      "20",
+      "--no-input",
+    ]
 ```
