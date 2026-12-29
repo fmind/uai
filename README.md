@@ -11,7 +11,7 @@
 
 Built for **Go 1.27** (`encoding/json/v2`, stdlib `uuid`, `os.Root`, `http.CrossOriginProtection`) with **5 direct runtime dependencies**.
 
-## 35-Line Quickstart
+## Minimal Quickstart
 
 Define one typed Go operation and wire every surface in one line with `surfaces.Main(app)` (see [examples/quickstart/main.go](examples/quickstart/main.go) and the closed-world local example [examples/local/main.go](examples/local/main.go)):
 
@@ -46,7 +46,7 @@ type forecastOut struct {
 func main() {
 	app := uai.NewApp("weather", "0.1.0", "Minimal UAI quickstart")
 	app.SkillFS = skillFS
-	_ = uai.HandleRead(app, uai.OpSpec[forecastIn, forecastOut]{
+	uai.MustHandleRead(app, uai.OpSpec[forecastIn, forecastOut]{
 		ID:             "forecast.get",
 		Summary:        "Get a bounded city forecast",
 		HTTPPath:       "/v1/forecast/{city}",
@@ -120,14 +120,14 @@ flowchart LR
 ```
 
 - **Why UAI instead of MCP-only or OpenAPI codegen?** Coding agents often prefer CLI + Skills for low-token pipelines, desktop hosts expect MCP, web/direct harnesses consume OpenAPI, `llms.txt`, or UTCP, and Go apps want a clean SDK. Writing typed operations once eliminates drift across all of them, including legacy, XML, multi-host, or local non-HTTP tools that lack clean OpenAPI specs.
-- **Extensible by design**: `surfaces.Default()` wires every built-in surface out of the box, while `App.Use(OpMiddleware)`, `uai.ReportProgress`, `httpsec`, `runner.Surface`, and `httpapi.HTTPMount` make adding future standards straightforward without bloating `go.mod`.
+- **Extensible by design**: `surfaces.Default()` wires every built-in surface out of the box with opt-in `Features` and CLI feature flags (`--pre-auth-rate-limit`, `--rate-limit`, `--idempotency`), while `App.Use(OpMiddleware)`, `uai.ReportProgress`, `httpsec`, `cli.Surface`, and `httpapi.HTTPMount` make adding future standards straightforward without bloating `go.mod`.
 
 ## Documentation
 
 - **[Examples](examples/quickstart/main.go)**: Minimal HTTP wrapper ([quickstart](examples/quickstart/main.go)) and closed-world local notebook ([local](examples/local/main.go)).
 - **[Vision & 2026 Standards Radar](docs/vision.md)**: Thesis, prior art, when-to-wrap matrix, and protocol verdicts.
 - **[Downstream Repository Guide](docs/downstream-guide.md)**: Pure Go SDK isolation, `surfaces.Main`, `uaitest` conformance helpers, and optional release packaging.
-- **[Delivery Plan](PLAN.md)** & **[Living Specifications](claims/README.md)**: Architectural decisions and executable `go-claims` contracts.
+- **[Living Specifications](claims/README.md)**: Executable `go-claims` contracts verified on every run.
 - **Surface Contracts**: [Core](docs/contracts/core.md), [CLI](docs/contracts/cli.md), [MCP](docs/contracts/mcp.md), [HTTP](docs/contracts/http.md), [Skills](docs/contracts/skills.md), and [Prompts](docs/contracts/prompts.md).
 - **[Security](SECURITY.md)**: Trust boundaries, hardening invariants, and vulnerability reporting.
 

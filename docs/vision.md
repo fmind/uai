@@ -17,7 +17,7 @@ Inside `~/med-hur` alone, 15 public open-data APIs required custom Go clients, c
 
 ## Architecture Overview
 
-Every downstream UAI repository (starting with `fmind/data-gouv-fr-uai`) implements a thin domain core and plugs in UAI's acyclic transport adapters. Adding a new protocol or transport means implementing one minimal `runner.Surface` (or `httpapi.HTTPMount`) without touching domain operations.
+Every downstream UAI repository (starting with `fmind/data-gouv-fr-uai`) implements a thin domain core and plugs in UAI's acyclic transport adapters. Adding a new protocol or transport means implementing one minimal `cli.Surface` (or `httpapi.HTTPMount`) without touching domain operations.
 
 ```mermaid
 flowchart LR
@@ -30,10 +30,11 @@ flowchart LR
     Core --> MCP["MCP Surface (stdio, Streamable HTTP JSON/SSE/Stateful)"]
     Core --> AgentAPI["HTTP api-agent (OpenAPI 3.1.0, RFC 9457, .well-known, llms.txt)"]
     Core --> NativeAPI["HTTP api-native (Opt-in Hardened Reverse Proxy)"]
-    Core --> Bundles["Generated Manifests (plugin.json, mcp.json, server.json)"]
+    Core --> UTCP["UTCP Surface (CLI + /.well-known/utcp)"]
+    Core --> Bundles["Generated Manifests (Agent Plugins 1.1.0 + server.json)"]
 ```
 
-### One Binary, Six Projected Surfaces
+### One Binary, Seven Projected Surfaces
 
 | Surface                       | Primary Consumer                              | What UAI Projects Automatically                                                                                                                                                                                     |
 | :---------------------------- | :-------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -42,22 +43,23 @@ flowchart LR
 | **MCP (`stdio` + `http`)**    | Claude, Cursor, Zed, IDE/desktop hosts        | Latest MCP `2026-07-28` + `2025-11-25`, Streamable HTTP (`stateless-json`, `streamable-sse`, opt-in `stateful`), OAuth 2.1 RS (RFC 9728 / RFC 9207 / RFC 8707), `ToolAnnotations`, `outputSchema`, Skills + Prompts |
 | **HTTP `api-agent`**          | Internal teams, remote agents, web discovery  | Stdlib `ServeMux` + `google/jsonschema-go` OpenAPI 3.1.0, `/schemas/{op}.json`, RFC 9457, opt-in `RateLimit` / `Idempotency-Key`, `/llms.txt`, `/.well-known/api-catalog`, `/.well-known/agent-skills/index.json`   |
 | **HTTP `api-native`**         | Legacy SDKs, unwrapped upstream endpoints     | Opt-in hardened reverse proxy with per-origin prefix isolation, pre-mux raw path checks, allowlist headers, read-only default, loopback DNS-rebinding guards, and zero auto-redirects                               |
+| **UTCP Manual**               | Direct tool-calling harnesses                 | Deterministic Universal Tool Calling Protocol JSON manual via `<tool> utcp` and `GET /.well-known/utcp` with zero extra dependencies                                                                                |
 | **Skills, Prompts & Plugins** | All agents (progressive disclosure)           | Single `skills/<slug>/SKILL.md` + `prompts/*.md` via `//go:embed`, projected to CLI, MCP, `.well-known`, `npx skills add`, and generated Agent Plugins 1.1.0 (`plugin.json` + `mcp.json`) + `server.json`           |
 
 ## Ecosystem Landscape & Prior Art
 
 UAI does not invent a proprietary wire protocol. It **synthesizes 2026 open standards** into one cohesive, low-dependency Go framework.
 
-| Ecosystem Tool / Standard                       | What It Does Well                                                                                        | Where It Stops / How UAI Differs                                                                                                    |
-| :---------------------------------------------- | :------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------- |
-| **MCP (`modelcontextprotocol.io`)**             | Standard client-server protocol for tools, resources, and prompts across IDEs and chat apps              | Single transport; high upfront context cost when catalogs grow. UAI implements latest MCP cleanly alongside CLI and Skills          |
-| **UTCP (`utcp.io`)**                            | Direct tool calling from JSON manuals extending OpenAPI with zero proxy infrastructure                   | Weak centralized secret/SSRF boundaries; awkward for XML/SDMX or quirky APIs. UAI can export a UTCP manual as an optional `Surface` |
-| **Speakeasy / Stainless / Fern**                | Commercial OpenAPI-to-SDK, CLI, and MCP code generation for API vendors                                  | Requires clean upstream OpenAPI specs and generator platforms; ill-suited to multi-host or XML/institutional APIs                   |
-| **CLI-Anything (`HKUDS/CLI-Anything`)**         | Wraps GUI and desktop software into structured CLI harnesses                                             | Focuses on GUI app automation rather than multi-transport Go API adapters                                                           |
-| **Google Workspace CLI (`gws`) & `resend-cli`** | Reference agent-first CLIs (structured JSON payloads, schema introspection, field masks, bundled skills) | Single-vendor tools. UAI codifies those patterns into a reusable Go framework                                                       |
-| **Cloudflare Code Mode & `mcporter`**           | Mitigate MCP schema bloat via code execution or CLI proxying over MCPs                                   | Solves MCP consumption rather than multi-surface authoring; validates UAI's CLI + Skill progressive disclosure                      |
-| **Composio & Arcade**                           | Hosted multi-tenant SaaS gateways with managed OAuth across SaaS apps                                    | Centralized SaaS dependency and vendor lock-in. UAI is local-first, static-binary, self-hostable OSS                                |
-| **`datagouv-mcp` & `McpDiffusion`**             | Official/lab Python MCP servers for `data.gouv.fr` and INSEE diffusion                                   | Single-surface Python MCPs; no static Go CLI, Go SDK, `bf.yaml` pipeline, Agent Skill, or `.well-known` HTTP discovery              |
+| Ecosystem Tool / Standard                       | What It Does Well                                                                                        | Where It Stops / How UAI Differs                                                                                                                      |
+| :---------------------------------------------- | :------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **MCP (`modelcontextprotocol.io`)**             | Standard client-server protocol for tools, resources, and prompts across IDEs and chat apps              | Single transport; high upfront context cost when catalogs grow. UAI implements latest MCP cleanly alongside CLI and Skills                            |
+| **UTCP (`utcp.io`)**                            | Direct tool calling from JSON manuals extending OpenAPI with zero proxy infrastructure                   | Weak centralized secret/SSRF boundaries; awkward for XML/SDMX or quirky APIs. UAI exports a deterministic UTCP manual via CLI and `/.well-known/utcp` |
+| **Speakeasy / Stainless / Fern**                | Commercial OpenAPI-to-SDK, CLI, and MCP code generation for API vendors                                  | Requires clean upstream OpenAPI specs and generator platforms; ill-suited to multi-host or XML/institutional APIs                                     |
+| **CLI-Anything (`HKUDS/CLI-Anything`)**         | Wraps GUI and desktop software into structured CLI harnesses                                             | Focuses on GUI app automation rather than multi-transport Go API adapters                                                                             |
+| **Google Workspace CLI (`gws`) & `resend-cli`** | Reference agent-first CLIs (structured JSON payloads, schema introspection, field masks, bundled skills) | Single-vendor tools. UAI codifies those patterns into a reusable Go framework                                                                         |
+| **Cloudflare Code Mode & `mcporter`**           | Mitigate MCP schema bloat via code execution or CLI proxying over MCPs                                   | Solves MCP consumption rather than multi-surface authoring; validates UAI's CLI + Skill progressive disclosure                                        |
+| **Composio & Arcade**                           | Hosted multi-tenant SaaS gateways with managed OAuth across SaaS apps                                    | Centralized SaaS dependency and vendor lock-in. UAI is local-first, static-binary, self-hostable OSS                                                  |
+| **`datagouv-mcp` & `McpDiffusion`**             | Official/lab Python MCP servers for `data.gouv.fr` and INSEE diffusion                                   | Single-surface Python MCPs; no static Go CLI, Go SDK, `bf.yaml` pipeline, Agent Skill, or `.well-known` HTTP discovery                                |
 
 ## 2026 Standards & Protocols Radar
 
@@ -103,7 +105,7 @@ Every downstream UAI repository ships through standard, zero-friction channels:
 - **Go SDK**: `go get github.com/<owner>/<repo>` with runnable `pkg.go.dev` examples and zero compiled transport bloat.
 - **Static binaries (`CGO_ENABLED=0`)**: GitHub Releases (`checksums.txt`, `actions/attest`, SBOM), `mise` (`github:` backend), Homebrew Casks (`fmind/homebrew-tap`), Scoop (`fmind/scoop-bucket`), and Linux `nfpms` (`deb`/`rpm`/`apk`/`archlinux`) with Bash/Zsh/Fish completions.
 - **Containers**: Distroless images via `ko` for self-hosting `api-agent` or `mcp http` (Cloud Run scale-to-zero ready).
-- **Agent ecosystems**: `npx skills add <owner>/<repo>`, generated Agent Plugins 1.0 (`plugin.json` + `mcp.json`), and generated MCP Registry (`server.json`).
+- **Agent ecosystems**: `npx skills add <owner>/<repo>`, generated Agent Plugins 1.1.0 (`plugin.json` + `mcp.json`), and generated MCP Registry (`server.json`).
 - **Brain Framework (`bf`)**: Deterministic JSON/JSONL CLI outputs and semantic exit codes plug directly into `bf.yaml` loops with zero glue code.
 
 ## Non-Goals (v1)
@@ -120,7 +122,7 @@ Every downstream UAI repository ships through standard, zero-friction channels:
 - [CLI Contract](contracts/cli.md): Root domain verbs + reserved groups, compact JSON default, `--jsonl`, `--fields`, `--input`, `schema`, rich semantic exit codes, `NO_COLOR`, and safe XDG config.
 - [MCP Contract](contracts/mcp.md): Latest MCP `2026-07-28` + `2025-11-25`, `stdio` + Streamable HTTP modes (`stateless-json`, `streamable-sse`, opt-in `stateful`), OAuth 2.1 RS (RFC 9728 / RFC 9207 / RFC 8707), security `MUST` rules, and `server.json`.
 - [HTTP Contract](contracts/http.md): Stdlib `ServeMux` + `google/jsonschema-go` `api-agent` (OpenAPI 3.1.0, RFC 9457, auth-aware `.well-known`, `llms.txt`) and hardened opt-in `api-native` reverse proxy.
-- [Skills Contract](contracts/skills.md): Single `skills/<slug>/` (`agentskills.io`), `//go:embed skills`, Agent Plugins 1.0 (`plugin.json` + `mcp.json`), Discovery v0.2.0 (`skill-md`/`archive`), and CI drift checks.
+- [Skills Contract](contracts/skills.md): Single `skills/<slug>/` (`agentskills.io`), `//go:embed skills`, Agent Plugins 1.1.0 (`plugin.json` + `mcp.json`), Discovery v0.2.0 (`skill-md`/`archive`), and CI drift checks.
 - [Prompts Contract](contracts/prompts.md): Curated `prompts/*.md` with JSON Schema argument validation, safe `map[string]string` `text/template` rendering, CLI/MCP/HTTP projection, and CI verification.
 
 ## References

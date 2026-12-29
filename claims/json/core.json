@@ -187,7 +187,7 @@
         "path": "claim_core_test.go"
       },
       "status": "implemented",
-      "summary": "UAI reserves protocol namespaces at the CLI root so domain operations never shadow mcp, api, skill, prompt, schema, completion, help, or version.",
+      "summary": "UAI reserves protocol namespaces at the CLI root so domain operations never shadow api, completion, help, manifest, mcp, prompt, schema, skill, utcp, or version.",
       "tags": [
         "cli",
         "core"

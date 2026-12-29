@@ -1,8 +1,8 @@
-# MCP Contract (`transport/mcp`)
+# MCP Contract (`mcp`)
 
-UAI projects every `uai.App` into a standards-compliant **Model Context Protocol (MCP)** server using the official Go SDK (`github.com/modelcontextprotocol/go-sdk`), delegating wire negotiation to the SDK across the **latest MCP specification (`2026-07-28`)** alongside `2025-11-25`, `2025-06-18`, and `2025-03-26`.
+UAI projects every `uai.App` into a standards-compliant **Model Context Protocol (MCP)** server using the official Go SDK (`github.com/modelcontextprotocol/go-sdk`), tracking the **latest MCP specification (`2026-07-28`)** alongside `2025-11-25`, `2025-06-18`, and `2025-03-26`.
 
-`transport/mcp` exposes pure Go constructors (`mcp.NewServer`, `mcp.NewHTTPHandler`) with zero `urfave/cli/v3` coupling so it can run standalone or co-mount cleanly onto `api-agent`.
+`mcp` exposes pure Go constructors (`mcp.NewServer`, `mcp.NewHTTPHandler`) embedding `httpsec.ServerConfig` with zero `urfave/cli/v3` coupling so it can run standalone or co-mount cleanly onto `api-agent`.
 
 ## 1. Protocol Versions & Transport Matrix
 
@@ -25,12 +25,12 @@ UAI supports local `stdio` and modern Streamable HTTP profiles via explicit mode
 - **Stateful session security (`--mode stateful`)**:
   - Mint `>= 128-bit` `crypto/rand` `Mcp-Session-Id` tokens strictly bound to authenticated principal `(iss, sub, client_id)` and verify ownership on every `POST`/`GET`/`DELETE /mcp`.
   - Partition `EventStore` entries by `(owner_principal, session_id, stream_id, event_id)`.
-  - Enforce hard caps (`SessionTimeout`, `MaxSessions`, `MaxSessionsPerPrincipal`, `MaxEventsPerSession`, `MaxEventStoreBytes`, `MaxConcurrentSSEStreams`) and fail closed if configured for multi-replica deployment with an in-memory `EventStore`.
+  - Enforce hard caps (`SessionTimeout`, `MaxSessions`, `MaxSessionsPerPrincipal`, `MaxEventStoreBytes`, `MaxConcurrentSSEStreams`) and fail closed if configured for multi-replica deployment with an in-memory `EventStore`.
 - **Safe local bind**: Default `--listen` to `127.0.0.1:8080`. Require explicit `--listen 0.0.0.0:<port>` plus an inbound auth verifier before exposing over a network.
 
 ## 2. Authorization (Remote HTTP — OAuth 2.1 Resource Server Only)
 
-UAI's `transport/mcp` acts strictly as an **OAuth 2.1 Resource Server** (never an Authorization Server), integrating `modelcontextprotocol/go-sdk`'s `auth` and `oauthex` packages:
+UAI's `mcp` surface acts strictly as an **OAuth 2.1 Resource Server** (never an Authorization Server), using `httpsec.AuthVerifier` / `httpsec.NewJWKSVerifier` alongside `modelcontextprotocol/go-sdk`'s `auth` package:
 
 - **Bearer token verification (`auth.RequireBearerToken`)**:
   - Pin an explicit asymmetric JWT `alg` allowlist (`RS256`, `ES256`, `EdDSA`; reject `alg=none` and `HS*` confusion).
@@ -44,7 +44,7 @@ UAI's `transport/mcp` acts strictly as an **OAuth 2.1 Resource Server** (never a
 1. **DNS rebinding, `Host` & cross-origin defense**: Keep `DisableLocalhostProtection: false`, enforce an explicit `Host` allowlist (`127.0.0.1`/`localhost` by default; explicit `--allowed-hosts` otherwise), wrap handlers with `http.NewCrossOriginProtection()`, AND reject cross-site `Sec-Fetch-Site` and mismatched/`null` `Origin` on **all** methods including `GET /mcp` SSE streams.
 2. **Baseline HTTP security headers**: Apply `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, and `Cache-Control: private, no-store` on authenticated `/mcp` responses.
 3. **No token passthrough & confused deputy defense**: Never accept unverified bearer tokens or blindly forward inbound MCP client tokens to upstream APIs; enforce explicit per-client consent and narrowly scoped upstream credentials.
-4. **Strict request, compression & rate bounds**: Enforce `MaxRequestBodyBytes` (default `1 MiB`), reject compressed inbound requests (`415`) or cap decompressed bytes at `MaxRequestBodyBytes`, validate strict JSON Schema 2020-12 (`additionalProperties: false`), and apply opt-in per-principal/per-IP rate limits (ignoring `X-Forwarded-For` unless `--trusted-proxies` CIDRs are configured).
+4. **Strict request, compression & rate bounds**: Enforce `MaxRequestBodyBytes` (default `1 MiB`), reject compressed inbound requests (`415`), validate strict JSON Schema 2020-12 (`additionalProperties: false`), bound concurrent SSE streams (`MaxConcurrentSSEStreams`), and apply opt-in per-principal/per-IP rate limits when co-mounted on `api-agent` or via external middleware.
 5. **Unknown primitive rejection**: Reject unknown `tools/call` or `prompts/get` names and invalid prompt arguments with JSON-RPC `-32602` (`InvalidParams`).
 6. **Read-only remote default (list AND call)**: Enforce `--allow-mutations` and per-op `Scopes` inside **both** `tools/list` and `tools/call` dispatch on all HTTP modes so mutating tools cannot be invoked by direct name when disabled.
 7. **Indirect prompt injection hygiene**: Treat remote upstream payloads and external skills as untrusted data; enforce `MaxResponseBytes`, strip invisible Unicode Tag/bidi control characters, avoid generic shell/SQL passthrough tools, and redact all errors and logs.

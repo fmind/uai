@@ -61,7 +61,7 @@ Audit the data.gouv.fr dataset `{{.dataset_id}}`.
   - Reject unknown arguments, missing required arguments, length overflows, control characters (except `\n`/`\t`), invisible Unicode Tag/bidi runes (`U+E0000`–`U+E007F`, `U+202A`–`U+202E`, `U+2066`–`U+2069`), or pattern/enum mismatches before rendering (`usage_error` / exit `2` in CLI, JSON-RPC `-32602` in MCP, HTTP `422` RFC 9457 in `api-agent`).
 - **Safe template engine**:
   - Render template bodies with Go stdlib `text/template` configured with `Option("missingkey=error")`, **zero custom OS/filesystem/exec functions**, and root data strictly restricted to `map[string]string` (blocking Go struct method-call gadgets).
-  - Compile every embedded prompt at startup (`App.Validate()`) and in unit tests so broken template syntax fails fast.
+  - Compile and validate every embedded prompt via `prompt.Load` (invoked on server startup, `<tool> prompt check`, and unit tests) so broken template syntax fails fast.
 - **No secret leakage**: Never use `//go:embed all:prompts` (prevents dotfile leakage) and never interpolate credential values into prompt arguments.
 
 ## 3. Multi-Surface Projection
@@ -71,7 +71,7 @@ One embedded `fs.FS` (`//go:embed prompts`) powers every surface cleanly:
 | Surface                     | Exposure & Contract                                                                                                                                                                                                                                                                               |
 | :-------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | **CLI (`<tool> prompt`)**   | `<tool> prompt list` (compact JSON catalog of prompts and argument schemas); `<tool> prompt schema <name>` (JSON Schema 2020-12 of arguments); `<tool> prompt render <name> --arg k=v` (or `--input '{...}'`, outputs structured JSON `{name, rendered}` by default or raw Markdown with `--raw`) |
-| **MCP (`transport/mcp`)**   | Native **MCP Prompts** (`prompts/list` returning name, title, description, arguments; `prompts/get` validating arguments and returning `GetPromptResult` messages)                                                                                                                                |
+| **MCP (`mcp`)**             | Native **MCP Prompts** (`prompts/list` returning name, title, description, arguments; `prompts/get` validating arguments and returning `GetPromptResult` messages)                                                                                                                                |
 | **HTTP (`api-agent`)**      | `GET /v1/prompts` (paginated JSON catalog), `GET /v1/prompts/{name}` (metadata + argument JSON Schema), `POST /v1/prompts/{name}/render` (validated JSON arguments -> rendered prompt)                                                                                                            |
 | **Discovery (`/llms.txt`)** | Summarizes available prompt names and purposes in `/llms.txt`                                                                                                                                                                                                                                     |
 

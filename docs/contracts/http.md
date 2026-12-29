@@ -1,9 +1,9 @@
-# HTTP Contract (`transport/httpapi` & `transport/proxy`)
+# HTTP Contract (`httpapi`)
 
-UAI exposes two strictly separated HTTP surfaces with pure `net/http` constructors (zero `urfave/cli/v3` coupling):
+UAI exposes two strictly separated HTTP surfaces inside `httpapi` with pure `net/http` constructors (zero `urfave/cli/v3` coupling) sharing `httpsec.ServerConfig` and `httpsec.AuthVerifier`:
 
-1. **`api-agent` (`transport/httpapi`)**: Curated, typed, discovery-ready REST API built directly on Go stdlib **`net/http.ServeMux` + `google/jsonschema-go` + `encoding/json/v2`**, accepting generic `HTTPMount{Pattern, Handler, WellKnown}` descriptors so `/mcp` and its Server Card co-mount cleanly without cross-transport imports.
-2. **`api-native` (`transport/proxy`)**: Opt-in hardened pass-through reverse proxy to declared upstream origins for unwrapped endpoints.
+1. **`api-agent` (`httpapi.NewHandler`)**: Curated, typed, discovery-ready REST API built directly on Go stdlib **`net/http.ServeMux` + `google/jsonschema-go` + `encoding/json/v2`**, accepting generic `HTTPMount{Pattern, Handler, WellKnown}` descriptors so `/mcp` and its Server Card co-mount cleanly without cross-transport imports.
+2. **`api-native` (`httpapi.NewProxyHandler`)**: Opt-in hardened pass-through reverse proxy to declared upstream origins for unwrapped endpoints.
 
 > **Why stdlib `ServeMux` + `google/jsonschema-go` instead of `huma/v2`?** Live inspection of `huma/v2@v2.41.0` shows 17 direct dependencies in its `go.mod` (including 9 router/framework adapters like Gin, Fiber v2/v3, Echo v4/v5, Gorilla Mux, and FastHTTP) plus a separate schema reflection engine. Using `ServeMux` + `google/jsonschema-go` keeps `fmind/uai`'s `go.mod` lean and guarantees one JSON Schema 2020-12 engine across CLI, MCP, and HTTP.
 
@@ -22,7 +22,7 @@ UAI exposes two strictly separated HTTP surfaces with pure `net/http` constructo
 - **Caching, rate-limiting & idempotency**:
   - **Authenticated cache isolation**: Emit `Cache-Control: private, no-store` and `Vary: Authorization` on **all** authenticated or credential-injecting responses so shared proxies/CDNs never leak User A's data to User B. Emit `ETag`/`Cache-Control` only on explicitly public, unauthenticated read responses.
   - **Opt-in `Idempotency-Key` middleware**: Backed by a pluggable store interface (bounded in-memory default with explicit single-instance caveat), keying entries by `(principal_id, method, route_path, idempotency_key)` + canonical SHA-256 request-body fingerprint (`409`/`422` on mismatch, `<= 256` byte key cap, TTL, max entries).
-  - **Opt-in `RateLimit` / `RateLimit-Policy` & `Deprecation` / `Sunset` headers**: Emit IETF `RateLimit` / `RateLimit-Policy` + `Retry-After` from pluggable inbound rate-limiter middleware (per-principal/per-IP, ignoring `X-Forwarded-For`/`Forwarded` unless explicit `--trusted-proxies` CIDRs are set) and upstream `ResponseMeta`; emit **RFC 9745** `Deprecation` + **RFC 8594** `Sunset` ahead of breaking removals.
+  - **Opt-in `RateLimit` / `RateLimit-Policy` & lifecycle headers**: Emit IETF `RateLimit` / `RateLimit-Policy` + `Retry-After` from pluggable inbound rate-limiter middleware (both optional pre-auth per-IP `PreAuthRateLimiter` / `--pre-auth-rate-limit` and post-auth per-principal/per-IP `RateLimiter` / `--rate-limit`, ignoring `X-Forwarded-For`/`Forwarded` unless explicit `--trusted-proxy` CIDRs are set) and upstream `ResponseMeta`; opt into **RFC 9745** `Deprecation`, **RFC 8594** `Sunset` + `Link: <url>; rel="sunset"`, default public `Cache-Control` profiles (`--public-cache-max-age`), and custom `HTTPMiddleware` hooks via `surfaces.WithFeatures(...)` or CLI flags.
 - **Context & safety controls**: Bounded cursor pagination (`?limit=...&cursor=...`), `MaxResponseBytes`, allowlisted `?fields=`, dry-run preview (`?dry_run=true` calling `Op.DryRun`), `GET /health` (liveness without upstream calls), `GET /v1/prompts`, and `POST /v1/prompts/{name}/render`.
 
 ### 2. Agent Discovery Stack (Auth-Aware)
@@ -55,7 +55,7 @@ All absolute URLs emitted in `.well-known/*`, `WWW-Authenticate`, `Link`, and Op
   - Disable mutating operations over HTTP unless `--allow-mutations` is explicitly passed, and enforce per-op `Op.Auth.Scopes` on every route.
 - **Unconditional `Host` & cross-origin defense**: Enforce an explicit `Host` allowlist (`127.0.0.1`/`localhost` by default; explicit `--allowed-hosts` otherwise), apply `http.NewCrossOriginProtection()`, AND reject cross-site `Sec-Fetch-Site` and mismatched/`null` `Origin` on **all** methods (including `GET`/`HEAD`) for loopback and credentialed servers to block DNS rebinding and CORS credential oracles.
 - **Baseline HTTP security headers**: Set `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`, `Permissions-Policy: camera=(), microphone=(), geolocation=()`, plus `Strict-Transport-Security` over HTTPS.
-- **Explicit `http.Server` timeouts & bounds**: Never call bare `http.ListenAndServe`. Set `ReadHeaderTimeout` (`5s`), `ReadTimeout` (`15s`), `WriteTimeout` (`30s`), `IdleTimeout` (`60s`), `MaxHeaderBytes` (`1 << 20`), `http.MaxBytesReader` (`1 MiB`), `http.Protocols` (HTTP/1.1 + `h2c`), and max concurrent request limits.
+- **Explicit `http.Server` timeouts & bounds**: Never call bare `http.ListenAndServe`. Set `ReadHeaderTimeout` (`5s`), `ReadTimeout` (`15s`), `WriteTimeout` (`30s`), `IdleTimeout` (`60s`), `MaxHeaderBytes` (`1 << 20`), `http.MaxBytesReader` (`1 MiB`), and `http.Protocols` (HTTP/1.1 + `h2c`).
 - **Middleware `Unwrap()` & graceful shutdown**: Every `http.ResponseWriter` wrapper MUST implement `Unwrap() http.ResponseWriter`. Drain gracefully on `SIGTERM`/`SIGINT` via `signal.NotifyContext` + `srv.Shutdown(shutdownCtx)`.
 - **Observability**: Emit redacted JSON `log/slog` logs on `stderr`, propagate W3C `traceparent` via stdlib, and expose a `func(http.Handler) http.Handler` middleware hook for opt-in OpenTelemetry.
 

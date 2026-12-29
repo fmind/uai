@@ -18,7 +18,7 @@ go run github.com/fmind/uai/cmd/uai@latest init petstore --from-openapi openapi.
 
 ## Recommended Layout (Pure Go SDK + Multi-Surface Binary)
 
-Keep the pure Go SDK isolated from `runner`, `surfaces`, and `transport/*` so downstream Go libraries can import your module without pulling CLI or MCP dependencies:
+Keep the pure Go SDK isolated from `cli`, `surfaces`, `mcp`, and `httpapi` so downstream Go libraries can import your module without pulling CLI or MCP dependencies:
 
 ```text
 github.com/<owner>/<service>-uai/
@@ -71,16 +71,24 @@ Every binary ships built-in self-hosting flags on `mcp http`, `api agent`, and `
 # Local testing with MCP Inspector:
 <tool> mcp http --listen 127.0.0.1:8080 --allowed-origin http://localhost:6274
 
-# Production OAuth 2.1 RS with SSRF-pinned cached JWKS:
+# Production OAuth 2.1 RS with SSRF-pinned cached JWKS and opt-in feature flags:
 <tool> api agent --listen 0.0.0.0:8080 --mount-mcp \
   --public-url https://api.example.com \
   --jwks-url https://idp.example.com/.well-known/jwks.json \
   --jwt-issuer https://idp.example.com \
-  --jwt-audience https://api.example.com
+  --jwt-audience https://api.example.com \
+  --pre-auth-rate-limit 120 --rate-limit 60 --idempotency
+
+# Public read-only open-data service with opt-in public cache & RFC 9745/8594 lifecycle headers:
+<tool> api agent --listen 0.0.0.0:8080 --public-url https://api.example.com \
+  --public-cache-max-age 5m --deprecation-at 2026-12-01T00:00:00Z --sunset-at 2027-06-01T00:00:00Z \
+  --sunset-link https://docs.example.com/v2
 
 # Public read-only zero-secret open-data MCP server:
 <tool> mcp http --listen 0.0.0.0:8080 --public-url https://mcp.example.com --allow-unauthenticated
 ```
+
+Downstream services can also adopt default opt-in server features directly in Go via `surfaces.Main(app, surfaces.WithFeatures(surfaces.Features{...}))` (supporting pre-auth/post-auth rate limits, idempotency, trusted proxies, public cache profiles, RFC 9745/8594 deprecation/sunset headers, and custom `HTTPMiddleware` hooks such as OpenTelemetry).
 
 ## Deterministic Manifest Generation & Verification
 
@@ -100,9 +108,10 @@ In Go tests, import `github.com/fmind/uai/uaitest` to verify pure SDK isolation,
 5. `uaitest.VerifyNativeProxy(t, app.Origins, ...)`
 6. `uaitest.VerifyManifests(t, app, ".", ...)`
 
-Run standard `go test -race -cover ./...` to verify everything offline, or run the language-agnostic black-box verifier in CI:
+Run standard `go test -race -cover ./...` to verify everything offline, enforce total and per-package coverage floors with `uai covcheck`, or run the language-agnostic black-box verifier in CI:
 
 ```bash
+go run github.com/fmind/uai/cmd/uai@latest covcheck --claims
 go run github.com/fmind/uai/cmd/uai@latest check --bin ./<tool> --dir .
 ```
 

@@ -71,7 +71,7 @@ Status: [implemented] | Source: [`claim_core_test.go`](../claim_core_test.go) | 
 
 ## CORE-RESERVED-CMDS: Reserved top-level protocol commands are immutable and matched case-insensitively
 
-UAI reserves protocol namespaces at the CLI root so domain operations never shadow mcp, api, skill, prompt, schema, completion, help, or version.
+UAI reserves protocol namespaces at the CLI root so domain operations never shadow api, completion, help, manifest, mcp, prompt, schema, skill, utcp, or version.
 
 Steps:
 

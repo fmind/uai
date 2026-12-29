@@ -1,10 +1,10 @@
-# CLI Contract (`transport/cli` & `runner`)
+# CLI Contract (`cli`)
 
 UAI CLIs are **agent-first Unix binaries** built on `github.com/urfave/cli/v3` (zero external runtime dependencies), optimized for coding agents, shell pipelines, and `bf.yaml` loops while staying clean for humans.
 
 ## 1. Command Topology (Locked: Root Domain Verbs + Reserved Protocol Groups)
 
-Domain operations mount directly at the root for short, token-efficient Unix ergonomics (`gh`, `bf`, `gws` style), while protocol transports and metadata surfaces live under reserved top-level groups registered via `runner.Surface`:
+Domain operations mount directly at the root for short, token-efficient Unix ergonomics (`gh`, `bf`, `gws` style), while protocol transports and metadata surfaces live under reserved top-level groups registered via `cli.Surface`:
 
 ```text
 <tool> <resource> <verb> [flags]         # Domain operations (for example: data-gouv-fr datasets search --q dvf)
@@ -22,7 +22,7 @@ Domain operations mount directly at the root for short, token-efficient Unix erg
 ```
 
 - **Reserved root names**: `api`, `completion`, `help`, `manifest`, `mcp`, `prompt`, `schema`, `skill`, `utcp`, `version`. `App.Validate()` fails fast if a domain resource collides with any reserved name.
-- **Extensible mounting**: Future `runner.Surface` plugins (such as `utcp`) register cleanly as peer top-level protocol groups (and sibling subcommands like `api agent` and `api native` merge cleanly under their shared parent group).
+- **Extensible mounting**: Future `cli.Surface` plugins register cleanly as peer top-level protocol groups (and sibling subcommands like `api agent` and `api native` merge cleanly under their shared parent group).
 
 ## 2. Output Format (Locked: Compact Deterministic JSON Default)
 
@@ -109,4 +109,4 @@ Every non-zero failure emits one compact redacted JSON error object on `stderr` 
 - [urfave/cli v3 Documentation](https://cli.urfave.org/v3/)
 - [Google Workspace CLI (`gws`)](https://github.com/googleworkspace/cli)
 - [Resend CLI & Integrations](https://resend.com/docs/integrations)
-- [GNU Coreutils `timeout` Exit Status](https://www.gnu.org/software/coreutils/manual/html_node/timeout-invocation.html)
+- [GNU Coreutils `timeout(1)` Exit Status](https://man7.org/linux/man-pages/man1/timeout.1.html)

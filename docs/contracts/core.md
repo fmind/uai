@@ -133,10 +133,10 @@ Go has no Python-style extras syntax (`pkg[cli,api]`); Go compiles **only import
 
 - **Single lean `go.mod` in `github.com/fmind/uai`**: Dropping `huma/v2` (whose `go.mod` lists 17 direct dependencies including 9 router/framework adapters) keeps `fmind/uai` at **5 direct runtime dependencies** (`google/jsonschema-go`, `urfave/cli/v3`, `modelcontextprotocol/go-sdk`, `go.yaml.in/yaml/v4`, `golang-jwt/jwt/v5`) with clean single-tag releases.
 - **Strict acyclic layering**:
-  - Core (`uai`, `logx`, `secrets`, `httpclient`, `httpsec`, `skill`, `prompt`, `manifest`) imports **zero** transport SDKs or `urfave/cli/v3`.
-  - Protocol packages (`transport/mcp`, `transport/httpapi`, `transport/proxy`, `transport/utcp`) expose pure protocol constructors with **zero** CLI dependency. `httpapi` accepts generic `HTTPMount` descriptors so `/mcp` + Server Card co-mount without cross-transport imports.
-  - `runner/` owns the `urfave/cli/v3` root binary and defines the pluggable `runner.Surface` interface, while `surfaces/` composes all built-in surfaces out of the box via `surfaces.Main(app)` and `surfaces.Default()`.
-- **Downstream SDK isolation**: In `fmind/<service>-uai`, keep the pure domain Go SDK package independent of `runner` and `transport/*` (wiring the binary in `internal/app/` + `cmd/<slug>/`). Evaluate splitting `transport/mcp` into a companion submodule prior to `uai v1.0.0` if `modelcontextprotocol/go-sdk` continues frequent major churn, and keep heavy optional extensions (such as OTLP exporters or gRPC) in companion submodules.
+  - Core (`uai`, `logx`, `secrets`, `httpclient`, `httpsec`, `skill`, `prompt`, `manifest`) imports **zero** transport SDKs or `urfave/cli/v3`. `httpsec` owns the unified `AuthVerifier`, JWT/JWKS verification, RFC 9728 metadata, and shared `ServerConfig`; `manifest` owns Agent Plugins 1.1.0, `server.json`, and UTCP manual generation.
+  - Protocol packages (`mcp`, `httpapi`) expose pure protocol constructors with **zero** CLI dependency. `httpapi` owns both `api-agent` and `api-native` (`NewProxyHandler`), accepting generic `HTTPMount` descriptors so `/mcp` + Server Card co-mount without cross-transport imports.
+  - `cli/` owns the `urfave/cli/v3` root binary, the pluggable `cli.Surface` interface, and the built-in agent-first CLI surface, while `surfaces/` composes all built-in surfaces out of the box via `surfaces.Main(app)` and `surfaces.Default(opts...)` with functional options and opt-in `Features`.
+- **Downstream SDK isolation**: In `fmind/<service>-uai`, keep the pure domain Go SDK package independent of `cli`, `surfaces`, `mcp`, and `httpapi` (wiring the binary in `internal/app/` + `cmd/<slug>/`). Evaluate splitting `mcp` into a companion submodule prior to `uai v1.0.0` if `modelcontextprotocol/go-sdk` continues frequent major churn, and keep heavy optional extensions (such as OTLP exporters or gRPC) in companion submodules.
 
 ## References
 
