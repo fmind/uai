@@ -72,7 +72,7 @@ func checkLocalHTTPServer(ctx context.Context, bin string, report *checkReport) 
 		return
 	}
 	if !waitForHealth(srvCtx, hc, baseURL) {
-		detail := "api agent /health did not become ready within 3s"
+		detail := "api agent /health did not become ready within 5s"
 		if msg := compactLine(stderrBuf.String()); msg != "" {
 			detail += ": " + msg
 		}
@@ -94,7 +94,7 @@ func reserveLoopbackAddr(ctx context.Context) (string, error) {
 }
 
 func waitForHealth(ctx context.Context, hc *httpclient.Client, baseURL string) bool {
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/health", http.NoBody)
 		if err == nil {

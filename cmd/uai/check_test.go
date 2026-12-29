@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -18,7 +19,11 @@ func TestCheckCommandBinaryDirAndURL(t *testing.T) {
 	t.Parallel()
 
 	// 1. Build examples/quickstart binary and verify full black-box conformance via `uai check --bin`.
-	binPath := filepath.Join(t.TempDir(), "weather")
+	binName := "weather"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	binPath := filepath.Join(t.TempDir(), binName)
 	buildCmd := exec.CommandContext(t.Context(), "go", "build", "-o", binPath, "../../examples/quickstart")
 	if rawOut, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build quickstart binary failed: %v\n%s", err, rawOut)
