@@ -1,8 +1,4 @@
-// Package proxy implements the opt-in hardened api-native pass-through reverse
-// proxy enforcing pre-mux raw path validation, per-origin prefix and credential
-// isolation, allowlist request/response headers, zero auto-redirects, HTML/SVG
-// sandboxing, and loopback DNS-rebinding protection.
-package proxy
+package httpapi
 
 import (
 	"bytes"
@@ -11,7 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log/slog"
+	"mime"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -24,14 +20,11 @@ import (
 	"github.com/fmind/uai/httpsec"
 )
 
-// Default proxy payload ceilings.
-const (
-	DefaultMaxRequestBytes  int64 = 1 << 20
-	DefaultMaxResponseBytes int64 = 4 << 20
-)
+// DefaultProxyMaxResponseBytes caps upstream proxy response bodies at 4 MiB.
+const DefaultProxyMaxResponseBytes int64 = 4 << 20
 
 var (
-	allowedReqHeaders = []string{
+	allowedProxyReqHeaders = []string{
 		"Accept",
 		"Accept-Language",
 		"Content-Type",
@@ -40,7 +33,7 @@ var (
 		"Range",
 		"Traceparent",
 	}
-	allowedRespHeaders = []string{
+	allowedProxyRespHeaders = []string{
 		"Content-Type",
 		"ETag",
 		"Last-Modified",
@@ -48,32 +41,32 @@ var (
 		"RateLimit-Policy",
 		"Retry-After",
 	}
-	activeContentTypes = []string{
+	activeProxyContentTypes = []string{
 		"text/html",
 		"application/xhtml+xml",
 		"image/svg+xml",
 		"application/javascript",
 		"text/javascript",
+		"application/ecmascript",
+		"text/ecmascript",
+		"text/xml",
+		"application/xml",
+		"application/xslt+xml",
+		"text/xsl",
+		"multipart/x-mixed-replace",
 	}
 )
 
-// AuthVerifier validates inbound callers before api-native forwards requests.
-type AuthVerifier func(ctx context.Context, r *http.Request) error
+// ProxyConfig configures the opt-in hardened api-native reverse proxy.
+type ProxyConfig struct {
+	httpsec.ServerConfig
 
-// Config configures the opt-in api-native reverse proxy.
-type Config struct {
-	Origins                 []uai.Origin
-	ListenAddr              string
-	AllowedHosts            []string
-	AllowedOrigins          []string
-	AllowMutations          bool
-	AllowLoopbackForTesting bool
-	AllowHTTPForTesting     bool
-	MaxRequestBytes         int64
-	MaxResponseBytes        int64
-	Secrets                 uai.SecretLookup
-	AuthVerifier            AuthVerifier
-	Logger                  *slog.Logger
+	Origins            []uai.Origin
+	AllowLoopback      bool
+	AllowInsecureHTTP  bool
+	MaxResponseBytes   int64
+	PreAuthRateLimiter RateLimiter
+	Secrets            uai.SecretLookup
 }
 
 type originMount struct {
@@ -83,16 +76,19 @@ type originMount struct {
 	proxy     *httputil.ReverseProxy
 }
 
-// NewHandler constructs a hardened api-native http.Handler from cfg.
-func NewHandler(cfg Config) (http.Handler, error) {
+// NewProxyHandler constructs a hardened api-native http.Handler from cfg.
+func NewProxyHandler(cfg ProxyConfig) (http.Handler, error) {
 	if len(cfg.Origins) == 0 {
 		return nil, uai.UsageError("api-native requires at least one declared upstream Origin")
 	}
-	if cfg.MaxRequestBytes <= 0 {
-		cfg.MaxRequestBytes = DefaultMaxRequestBytes
+	if cfg.MaxRequestBodyBytes <= 0 {
+		cfg.MaxRequestBodyBytes = DefaultMaxRequestBodyBytes
 	}
 	if cfg.MaxResponseBytes <= 0 {
-		cfg.MaxResponseBytes = DefaultMaxResponseBytes
+		cfg.MaxResponseBytes = DefaultProxyMaxResponseBytes
+	}
+	if len(cfg.RequiredScopes) > 0 && cfg.AuthVerifier == nil {
+		return nil, uai.UsageError("api-native RequiredScopes requires an AuthVerifier")
 	}
 
 	hasSecrets := false
@@ -115,23 +111,37 @@ func NewHandler(cfg Config) (http.Handler, error) {
 	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		serveProxyRequest(w, r, cfg, mounts)
 	})
-
-	handler = httpsec.RejectCompressed(handler)
-	handler = httpsec.GuardHostAndOriginWithOptions(httpsec.GuardOptions{
+	if cfg.PreGuarded {
+		return handler, nil
+	}
+	return httpsec.Harden(httpsec.GuardOptions{
 		AllowedHosts:   cfg.AllowedHosts,
 		AllowedOrigins: cfg.AllowedOrigins,
-	}, handler)
-	handler = httpsec.PropagateTraceparent(handler)
-	handler = httpsec.BaselineHeadersMiddleware(handler)
-	return handler, nil
+		PublicURL:      cfg.PublicURL,
+	}, handler), nil
 }
 
-func serveProxyRequest(w http.ResponseWriter, r *http.Request, cfg Config, mounts []originMount) {
+func serveProxyRequest(w http.ResponseWriter, r *http.Request, cfg ProxyConfig, mounts []originMount) {
+	if cfg.PreAuthRateLimiter != nil {
+		subject := "ip:" + httpsec.ClientIP(r, cfg.TrustedProxies)
+		info, ok := cfg.PreAuthRateLimiter.Allow(r.Context(), subject)
+		w.Header().Set("Ratelimit-Policy", fmt.Sprintf(`"preauth";q=%d;w=%d`, info.Limit, info.WindowSecs))
+		w.Header().Set("Ratelimit", fmt.Sprintf(`"preauth";r=%d;t=%d`, info.Remaining, info.ResetSecs))
+		if !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(info.ResetSecs))
+			http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
+			return
+		}
+	}
 	if err := ValidateRawEscapedPath(r.URL.EscapedPath()); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if err := validateDecodedPath(r.URL.Path); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if err := validateRawQuery(r.URL.RawQuery); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -141,8 +151,17 @@ func serveProxyRequest(w http.ResponseWriter, r *http.Request, cfg Config, mount
 		return
 	}
 	if cfg.AuthVerifier != nil {
-		if err := cfg.AuthVerifier(r.Context(), r); err != nil {
+		p, err := cfg.AuthVerifier(r.Context(), r)
+		if err != nil {
+			if uerr, ok := errors.AsType[*uai.Error](err); ok && uerr.Code == uai.CodeForbidden {
+				http.Error(w, "Forbidden", http.StatusForbidden)
+				return
+			}
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if err := httpsec.RequireScopes(p, cfg.RequiredScopes); err != nil {
+			http.Error(w, "Forbidden", http.StatusForbidden)
 			return
 		}
 	}
@@ -159,16 +178,43 @@ func serveProxyRequest(w http.ResponseWriter, r *http.Request, cfg Config, mount
 		http.Error(w, "Upstream credential resolution failed", http.StatusInternalServerError)
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, cfg.MaxRequestBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, cfg.MaxRequestBodyBytes)
 	cloned := r.Clone(withOriginSecret(r.Context(), resolvedSec))
 	cloned.URL.Path = stripped
 	cloned.URL.RawPath = ""
-	// Clear headers that ReverseProxy replaces from ModifyResponse or ErrorHandler
-	// so copyHeader never emits duplicate values alongside BaselineHeadersMiddleware.
 	w.Header().Del("Content-Security-Policy")
 	w.Header().Del("Cache-Control")
-	w.Header().Del("Vary")
+	preserveOriginVary(w.Header())
 	mount.proxy.ServeHTTP(w, cloned)
+}
+
+func validateRawQuery(rawQuery string) error {
+	if rawQuery == "" {
+		return nil
+	}
+	if strings.Contains(rawQuery, ";") {
+		return uai.UsageError("semicolon query delimiters are forbidden in proxy query")
+	}
+	if _, err := url.ParseQuery(rawQuery); err != nil {
+		return uai.UsageError("malformed query string in proxy request")
+	}
+	return nil
+}
+
+func preserveOriginVary(h http.Header) {
+	hasOrigin := false
+	for _, v := range h.Values("Vary") {
+		for tok := range strings.SplitSeq(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "Origin") {
+				hasOrigin = true
+				break
+			}
+		}
+	}
+	h.Del("Vary")
+	if hasOrigin {
+		h.Set("Vary", "Origin")
+	}
 }
 
 // ValidateRawEscapedPath inspects the raw URL path outside ServeMux, rejecting
@@ -226,7 +272,7 @@ func isHexDigit(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
 }
 
-func buildOriginMounts(cfg Config) ([]originMount, error) {
+func buildOriginMounts(cfg ProxyConfig) ([]originMount, error) {
 	mounts := make([]originMount, 0, len(cfg.Origins))
 	seenPrefix := make(map[string]struct{}, len(cfg.Origins))
 	for _, orig := range cfg.Origins {
@@ -241,10 +287,10 @@ func buildOriginMounts(cfg Config) ([]originMount, error) {
 		seenPrefix[prefix] = struct{}{}
 
 		hc, err := httpclient.New(httpclient.Config{
-			AllowedHosts:            []string{u.Hostname()},
-			AllowLoopbackForTesting: cfg.AllowLoopbackForTesting,
-			AllowHTTPForTesting:     cfg.AllowHTTPForTesting,
-			MaxResponseBytes:        cfg.MaxResponseBytes,
+			AllowedHosts:      []string{u.Hostname()},
+			AllowLoopback:     cfg.AllowLoopback,
+			AllowInsecureHTTP: cfg.AllowInsecureHTTP,
+			MaxResponseBytes:  cfg.MaxResponseBytes,
 		})
 		if err != nil {
 			return nil, err
@@ -255,12 +301,11 @@ func buildOriginMounts(cfg Config) ([]originMount, error) {
 		rp := makeReverseProxy(orig, u, hc.Transport(), cfg)
 		mounts = append(mounts, originMount{origin: orig, prefix: prefix, targetURL: u, proxy: rp})
 	}
-	// Longest prefix wins for deterministic routing.
 	slices.SortFunc(mounts, func(a, b originMount) int { return len(b.prefix) - len(a.prefix) })
 	return mounts, nil
 }
 
-func makeReverseProxy(orig uai.Origin, target *url.URL, rt http.RoundTripper, cfg Config) *httputil.ReverseProxy {
+func makeReverseProxy(orig uai.Origin, target *url.URL, rt http.RoundTripper, cfg ProxyConfig) *httputil.ReverseProxy {
 	injectsCreds := orig.SecretName != ""
 	return &httputil.ReverseProxy{
 		Transport: rt,
@@ -268,10 +313,9 @@ func makeReverseProxy(orig uai.Origin, target *url.URL, rt http.RoundTripper, cf
 			pr.SetURL(target)
 			pr.Out.Host = target.Host
 			scrubAuthQueryParams(pr.Out.URL)
-			// Build outbound headers strictly from an explicit allowlist, ignoring Connection-nominated headers.
 			connDrop := parseConnectionTokens(pr.In.Header.Values("Connection"))
 			cleanHdrs := make(http.Header)
-			for _, name := range allowedReqHeaders {
+			for _, name := range allowedProxyReqHeaders {
 				if _, dropped := connDrop[strings.ToLower(name)]; dropped {
 					continue
 				}
@@ -307,8 +351,6 @@ func makeReverseProxy(orig uai.Origin, target *url.URL, rt http.RoundTripper, cf
 }
 
 func hardenProxyResponse(resp *http.Response, maxBytes int64, authenticated bool) error {
-	// Read bounded body (decompressing gzip safely when present) so oversized
-	// responses fail closed with 502 instead of mid-stream truncation or corruption.
 	data, err := readBoundedUpstreamBody(resp, maxBytes)
 	if err != nil {
 		return err
@@ -316,11 +358,19 @@ func hardenProxyResponse(resp *http.Response, maxBytes int64, authenticated bool
 	resp.Body = io.NopCloser(bytes.NewReader(data))
 	resp.ContentLength = int64(len(data))
 
-	// Replace upstream response headers with an explicit allowlist (strips Access-Control-Allow-*, Set-Cookie, WWW-Authenticate, Location).
 	clean := make(http.Header)
-	for _, name := range allowedRespHeaders {
+	for _, name := range allowedProxyRespHeaders {
 		if vals := resp.Header.Values(name); len(vals) > 0 {
 			clean[http.CanonicalHeaderKey(name)] = slices.Clone(vals)
+		}
+	}
+	ctVals := clean.Values("Content-Type")
+	active, malformed := classifyContentTypes(ctVals)
+	if len(ctVals) > 1 || malformed {
+		if active || malformed {
+			clean.Set("Content-Type", "application/octet-stream")
+		} else {
+			clean.Set("Content-Type", ctVals[0])
 		}
 	}
 	clean.Set("Content-Length", strconv.Itoa(len(data)))
@@ -328,8 +378,7 @@ func hardenProxyResponse(resp *http.Response, maxBytes int64, authenticated bool
 		clean.Set("Cache-Control", "private, no-store")
 		clean.Add("Vary", "Authorization")
 	}
-	ct := strings.ToLower(strings.TrimSpace(clean.Get("Content-Type")))
-	if isActiveContentType(ct) {
+	if active {
 		clean.Set("Content-Disposition", "attachment")
 		clean.Set("Content-Security-Policy", "sandbox")
 	} else {
@@ -339,9 +388,21 @@ func hardenProxyResponse(resp *http.Response, maxBytes int64, authenticated bool
 	return nil
 }
 
-func isActiveContentType(ct string) bool {
-	media, _, _ := strings.Cut(ct, ";")
-	return slices.Contains(activeContentTypes, strings.TrimSpace(media))
+func classifyContentTypes(values []string) (active, malformed bool) {
+	for _, rawCT := range values {
+		media, _, err := mime.ParseMediaType(strings.TrimSpace(rawCT))
+		if err != nil {
+			return true, true
+		}
+		if isActiveMediaType(strings.ToLower(media)) {
+			active = true
+		}
+	}
+	return active, false
+}
+
+func isActiveMediaType(media string) bool {
+	return strings.HasSuffix(media, "+xml") || slices.Contains(activeProxyContentTypes, media)
 }
 
 func parseConnectionTokens(values []string) map[string]struct{} {

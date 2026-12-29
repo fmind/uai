@@ -5,6 +5,7 @@ package prompt
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"io/fs"
 	"path"
 	"regexp"
@@ -98,9 +99,9 @@ func Load(fsys fs.FS) (*Catalog, error) {
 		if !strings.HasSuffix(p, ".md") {
 			return uai.UsageError(fmt.Sprintf("non-markdown file %q is forbidden in prompts/", p))
 		}
-		raw, err := fs.ReadFile(sub, p)
+		raw, err := readBoundedPromptFile(sub, p, MaxSourceBytes)
 		if err != nil {
-			return uai.IOError("read prompt file", err)
+			return err
 		}
 		pr, err := parsePrompt(strings.TrimSuffix(path.Base(p), ".md"), raw)
 		if err != nil {
@@ -140,6 +141,9 @@ func (c *Catalog) Get(name string) (*Prompt, bool) {
 // Check dry-renders every prompt using default/enum/example values and verifies
 // all declared Meta.Operations exist in app (when app is non-nil).
 func (c *Catalog) Check(app *uai.App) error {
+	if c == nil {
+		return nil
+	}
 	for _, p := range c.prompts {
 		if app != nil {
 			for _, opID := range p.Meta.Operations {
@@ -185,7 +189,7 @@ func (p *Prompt) Render(args map[string]string) (string, error) {
 		merged[k] = v
 	}
 
-	generic := make(map[string]any, len(merged))
+	generic := make(map[string]any, len(merged)) //allow:dynamic-map jsonschema.Resolved.Validate requires map[string]any
 	for k, v := range merged {
 		generic[k] = v
 	}
@@ -225,11 +229,28 @@ func validatePromptPath(p string, d fs.DirEntry) error {
 	return nil
 }
 
+func readBoundedPromptFile(fsys fs.FS, name string, maxBytes int64) ([]byte, error) {
+	f, err := fsys.Open(name)
+	if err != nil {
+		return nil, uai.IOError("read prompt file", err)
+	}
+	defer func() { _ = f.Close() }()
+	limited := &io.LimitedReader{R: f, N: maxBytes + 1}
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, uai.IOError("read prompt file", err)
+	}
+	if limited.N == 0 {
+		return nil, uai.UsageError(fmt.Sprintf("prompt %q exceeds %d byte source cap", strings.TrimSuffix(path.Base(name), ".md"), maxBytes))
+	}
+	return data, nil
+}
+
 func parsePrompt(stem string, raw []byte) (*Prompt, error) {
 	if len(raw) > MaxSourceBytes {
 		return nil, uai.UsageError(fmt.Sprintf("prompt %q exceeds %d byte source cap", stem, MaxSourceBytes))
 	}
-	text := string(raw)
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	if uai.HasUnsafeUnicode(text) {
 		return nil, uai.UsageError(fmt.Sprintf("unsafe invisible Unicode detected in prompt %q", stem))
 	}

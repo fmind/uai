@@ -1,5 +1,3 @@
-// Package cli implements the agent-first CLI runner.Surface projecting domain
-// operations directly at root alongside reserved schema, skill, and prompt groups.
 package cli
 
 import (
@@ -16,7 +14,6 @@ import (
 	ufcli "github.com/urfave/cli/v3"
 
 	"github.com/fmind/uai"
-	"github.com/fmind/uai/runner"
 )
 
 // MaxInputBytes caps CLI --input JSON payloads to 1 MiB.
@@ -25,36 +22,38 @@ const MaxInputBytes = 1 << 20
 // DefaultMaxPages bounds --all-pages --jsonl cursor pagination.
 const DefaultMaxPages = 10
 
-// Surface implements runner.Surface for UAI's agent-first CLI.
-type Surface struct{}
+// CoreSurface implements Surface for UAI's built-in agent-first CLI domain,
+// schema, manifest, skill, and prompt commands.
+type CoreSurface struct{}
 
-// NewSurface constructs the CLI Surface.
-func NewSurface() *Surface { return &Surface{} }
+// NewSurface constructs UAI's built-in agent-first CLI CoreSurface.
+func NewSurface() *CoreSurface { return &CoreSurface{} }
 
 // Name returns the surface identifier.
-func (*Surface) Name() string { return "cli" }
+func (*CoreSurface) Name() string { return "cli" }
 
-// Summary describes the CLI surface.
-func (*Surface) Summary() string {
-	return "Agent-first CLI domain commands, schema, skill, and prompt groups"
+// Summary describes the built-in CLI surface.
+func (*CoreSurface) Summary() string {
+	return "Agent-first CLI domain commands, schema, manifest, skill, and prompt groups"
 }
 
-// Commands projects all domain operations at root plus schema, skill, and prompt groups.
-func (*Surface) Commands(rt *runner.Runtime) ([]*ufcli.Command, error) {
+// Commands projects domain operations at root alongside introspection groups.
+func (*CoreSurface) Commands(rt *Runtime) ([]*ufcli.Command, error) {
 	rootGroups := make(map[string]*ufcli.Command)
 	var cmds []*ufcli.Command
 
 	for _, op := range rt.App.Operations() {
-		if len(op.CLIPath) == 0 {
+		cliPath := op.CLIPath()
+		if len(cliPath) == 0 {
 			continue
 		}
-		leaf := buildOpCommand(rt, op)
-		if len(op.CLIPath) == 1 {
+		leaf := buildOpCommand(rt, op, cliPath)
+		if len(cliPath) == 1 {
 			leaf.Category = "Operations"
 			cmds = append(cmds, leaf)
 			continue
 		}
-		attachNestedCommand(rootGroups, rt.App.Groups, op.CLIPath, leaf)
+		attachNestedCommand(rootGroups, rt.App.Groups, cliPath, leaf)
 	}
 	for _, g := range rootGroups {
 		g.Category = "Operations"
@@ -70,7 +69,7 @@ func (*Surface) Commands(rt *runner.Runtime) ([]*ufcli.Command, error) {
 		sc.Category = "Introspection"
 		cmds = append(cmds, sc)
 	}
-	if rt.App.PromptsFS != nil {
+	if rt.App.PromptFS != nil {
 		pc := buildPromptCommand(rt)
 		pc.Category = "Introspection"
 		cmds = append(cmds, pc)
@@ -113,23 +112,24 @@ func attachNestedCommand(roots map[string]*ufcli.Command, groupDescs map[string]
 }
 
 func isPagedOp(op *uai.Operation) bool {
-	if op.CursorParam != "" {
+	if op.CursorParam() != "" {
 		return true
 	}
-	if op.OutputSchema == nil {
+	outSchema := op.OutputSchema()
+	if outSchema == nil {
 		return false
 	}
-	items, ok := op.OutputSchema.Properties["items"]
+	items, ok := outSchema.Properties["items"]
 	return ok && items != nil && (items.Type == "array" || slices.Contains(items.Types, "array"))
 }
 
-func buildOpCommand(rt *runner.Runtime, op *uai.Operation) *ufcli.Command {
-	flags := synthesizeSchemaFlags(op.InputSchema)
+func buildOpCommand(rt *Runtime, op *uai.Operation, cliPath []string) *ufcli.Command {
+	flags := synthesizeSchemaFlags(op.InputSchema())
 	flags = append(flags,
 		&ufcli.StringFlag{Name: "input", Usage: "Raw JSON input object or '-' for stdin (merged with explicit flags)"},
-		&ufcli.IntFlag{Name: "max-bytes", Value: op.MaxResponseBytes, Usage: "Maximum serialized response bytes"},
+		&ufcli.IntFlag{Name: "max-bytes", Value: op.MaxResponseBytes(), Usage: "Maximum serialized response bytes"},
 	)
-	if op.SupportsFields {
+	if op.SupportsFields() {
 		flags = append(flags, &ufcli.StringFlag{Name: "fields", Usage: "Comma-separated allowlisted output fields"})
 	}
 	if isPagedOp(op) {
@@ -138,16 +138,16 @@ func buildOpCommand(rt *runner.Runtime, op *uai.Operation) *ufcli.Command {
 			&ufcli.IntFlag{Name: "max-pages", Value: DefaultMaxPages, Usage: "Maximum pages fetched under --all-pages"},
 		)
 	}
-	if op.HasDryRun {
+	if op.HasDryRun() {
 		flags = append(flags, &ufcli.BoolFlag{Name: "dry-run", Aliases: []string{"n"}, Usage: "Preview planned mutations without side effects"})
 	}
-	if op.Annotations.Destructive {
+	if op.Annotations().Destructive {
 		flags = append(flags, &ufcli.BoolFlag{Name: "yes", Aliases: []string{"y"}, Usage: "Confirm destructive operation in non-interactive mode"})
 	}
 
 	return &ufcli.Command{
-		Name:        op.CLIPath[len(op.CLIPath)-1],
-		Usage:       op.Summary,
+		Name:        cliPath[len(cliPath)-1],
+		Usage:       op.Summary(),
 		Description: formatOpDescription(op),
 		Flags:       flags,
 		Action: func(ctx context.Context, c *ufcli.Command) error {
@@ -156,18 +156,18 @@ func buildOpCommand(rt *runner.Runtime, op *uai.Operation) *ufcli.Command {
 	}
 }
 
-func runOpAction(ctx context.Context, rt *runner.Runtime, op *uai.Operation, c *ufcli.Command) error {
+func runOpAction(ctx context.Context, rt *Runtime, op *uai.Operation, c *ufcli.Command) error {
 	if c.Args().Len() > 0 {
 		return uai.UsageError(fmt.Sprintf("unexpected positional argument %q (use named flags or --input JSON)", c.Args().First()))
 	}
-	dryRun := op.HasDryRun && c.Bool("dry-run")
-	if op.Annotations.Destructive && !dryRun && !c.Bool("yes") {
+	dryRun := op.HasDryRun() && c.Bool("dry-run")
+	if op.Annotations().Destructive && !dryRun && !c.Bool("yes") {
 		if rt.NoInput {
 			return uai.UsageError("destructive operation refused under --no-input without --yes (or preview with --dry-run)")
 		}
 		return uai.UsageError("destructive operation requires --yes (or preview with --dry-run)")
 	}
-	rawInput, err := buildMergedInput(rt, op.InputSchema, c)
+	rawInput, err := buildMergedInput(rt, op.InputSchema(), c)
 	if err != nil {
 		return err
 	}
@@ -180,7 +180,7 @@ func runOpAction(ctx context.Context, rt *runner.Runtime, op *uai.Operation, c *
 		maxBytes = c.Int("max-bytes")
 	}
 	var fields []string
-	if op.SupportsFields {
+	if op.SupportsFields() {
 		fields = parseCSV(c.String("fields"))
 	}
 	timeout := c.Root().Duration("timeout")
@@ -206,14 +206,18 @@ func runOpAction(ctx context.Context, rt *runner.Runtime, op *uai.Operation, c *
 		return runJSONLAction(ctx, rt, op, rawInput, opts, allPages, maxPages)
 	}
 
-	res, _, err := op.Invoke(ctx, rawInput, opts)
+	res, err := op.Invoke(ctx, rawInput, opts)
 	if err != nil {
 		return err
 	}
-	return writeOutput(rt, c, res)
+	if !rt.FormatText && !c.Root().Bool("pretty") && len(res.JSON) > 0 {
+		_, err = rt.Stdout.Write(append(slices.Clone(res.JSON), '\n'))
+		return err
+	}
+	return WriteOutput(rt, c, res.Value)
 }
 
-func runJSONLAction(ctx context.Context, rt *runner.Runtime, op *uai.Operation, rawInput map[string]any, opts uai.InvokeOptions, allPages bool, maxPages int) error {
+func runJSONLAction(ctx context.Context, rt *Runtime, op *uai.Operation, rawInput map[string]any, opts uai.InvokeOptions, allPages bool, maxPages int) error { //allow:dynamic-map schema-less JSON AST CLI input
 	if maxPages <= 0 {
 		maxPages = DefaultMaxPages
 	}
@@ -223,11 +227,11 @@ func runJSONLAction(ctx context.Context, rt *runner.Runtime, op *uai.Operation, 
 	}
 	seenCursors := make(map[string]struct{})
 	for pageNum := range pages {
-		res, _, err := op.Invoke(ctx, rawInput, opts)
+		res, err := op.Invoke(ctx, rawInput, opts)
 		if err != nil {
 			return err
 		}
-		nextCursor, done, err := writePageJSONL(rt, res, pageNum)
+		nextCursor, done, err := writePageJSONL(rt, res.Value, pageNum)
 		if err != nil || done || !allPages || nextCursor == "" {
 			return err
 		}
@@ -243,11 +247,11 @@ func runJSONLAction(ctx context.Context, rt *runner.Runtime, op *uai.Operation, 
 	return nil
 }
 
-func setNextCursorParam(rawInput map[string]any, op *uai.Operation, nextCursor string) error {
+func setNextCursorParam(rawInput map[string]any, op *uai.Operation, nextCursor string) error { //allow:dynamic-map schema-less JSON AST CLI input
 	field := resolveCursorField(op)
 	var prop *jsonschema.Schema
-	if op.InputSchema != nil {
-		prop = op.InputSchema.Properties[field]
+	if inSchema := op.InputSchema(); inSchema != nil {
+		prop = inSchema.Properties[field]
 	}
 	if effectiveType(prop) == "integer" {
 		v, err := strconv.Atoi(nextCursor)
@@ -262,38 +266,46 @@ func setNextCursorParam(rawInput map[string]any, op *uai.Operation, nextCursor s
 }
 
 func resolveCursorField(op *uai.Operation) string {
-	if op.CursorParam != "" {
-		return op.CursorParam
+	if cp := op.CursorParam(); cp != "" {
+		return cp
 	}
-	if op.InputSchema == nil {
+	inSchema := op.InputSchema()
+	if inSchema == nil {
 		return "cursor"
 	}
-	if _, hasCursor := op.InputSchema.Properties["cursor"]; hasCursor {
+	if _, hasCursor := inSchema.Properties["cursor"]; hasCursor {
 		return "cursor"
 	}
-	if _, hasPage := op.InputSchema.Properties["page"]; hasPage {
+	if _, hasPage := inSchema.Properties["page"]; hasPage {
 		return "page"
 	}
 	return "cursor"
 }
 
-func writePageJSONL(rt *runner.Runtime, res any, pageNum int) (nextCursor string, done bool, err error) {
-	obj, ok := res.(map[string]any)
+func writePageJSONL(rt *Runtime, res any, pageNum int) (nextCursor string, done bool, err error) {
+	obj, ok := res.(map[string]any) //allow:dynamic-map schema-less JSON AST page envelope
 	if !ok {
-		return "", true, writeJSONLine(rt.Stdout, res)
+		return "", true, WriteJSONLine(rt.Stdout, res)
 	}
 	items, hasItems := obj["items"].([]any)
 	if !hasItems {
-		return "", true, writeJSONLine(rt.Stdout, obj)
+		return "", true, WriteJSONLine(rt.Stdout, obj)
 	}
 	for _, item := range items {
-		if err := writeJSONLine(rt.Stdout, item); err != nil {
+		if err := WriteJSONLine(rt.Stdout, item); err != nil {
 			return "", true, err
 		}
 	}
-	if warns, ok := obj["warnings"].([]any); ok {
+	switch warns := obj["warnings"].(type) {
+	case []any:
 		for _, w := range warns {
 			if ws, ok := w.(string); ok && ws != "" {
+				_, _ = fmt.Fprintf(rt.Stderr, "%s: warning: %s\n", rt.App.Name, ws)
+			}
+		}
+	case []string:
+		for _, ws := range warns {
+			if ws != "" {
 				_, _ = fmt.Fprintf(rt.Stderr, "%s: warning: %s\n", rt.App.Name, ws)
 			}
 		}
@@ -377,10 +389,7 @@ func effectiveType(s *jsonschema.Schema) string {
 	return "string"
 }
 
-// buildMergedInput parses optional --input (or '-' stdin, rejecting collision
-// with --secret-stdin) into a JSON AST map and overlays explicitly set flags
-// prior to schema validation.
-func buildMergedInput(rt *runner.Runtime, s *jsonschema.Schema, c *ufcli.Command) (map[string]any, error) {
+func buildMergedInput(rt *Runtime, s *jsonschema.Schema, c *ufcli.Command) (map[string]any, error) { //allow:dynamic-map schema-less JSON AST CLI input merge
 	merged, err := readInputJSONMap(rt, c)
 	if err != nil {
 		return nil, err
@@ -396,10 +405,10 @@ func buildMergedInput(rt *runner.Runtime, s *jsonschema.Schema, c *ufcli.Command
 	return merged, nil
 }
 
-func readInputJSONMap(rt *runner.Runtime, c *ufcli.Command) (map[string]any, error) {
+func readInputJSONMap(rt *Runtime, c *ufcli.Command) (map[string]any, error) { //allow:dynamic-map schema-less JSON AST CLI input
 	rawBytes, err := readBoundedInputBytes(rt, c)
 	if err != nil || len(rawBytes) == 0 {
-		return map[string]any{}, err
+		return map[string]any{}, err //allow:dynamic-map schema-less JSON AST CLI input
 	}
 	merged, err := uai.DecodeExactJSONObject(rawBytes)
 	if err != nil {
@@ -408,7 +417,7 @@ func readInputJSONMap(rt *runner.Runtime, c *ufcli.Command) (map[string]any, err
 	return merged, nil
 }
 
-func readBoundedInputBytes(rt *runner.Runtime, c *ufcli.Command) ([]byte, error) {
+func readBoundedInputBytes(rt *Runtime, c *ufcli.Command) ([]byte, error) {
 	rawSpec := strings.TrimSpace(c.String("input"))
 	if rawSpec == "" {
 		return nil, nil
@@ -433,7 +442,7 @@ func readBoundedInputBytes(rt *runner.Runtime, c *ufcli.Command) ([]byte, error)
 	return data, nil
 }
 
-func overlayFlagValue(dst map[string]any, propName string, prop *jsonschema.Schema, c *ufcli.Command) error {
+func overlayFlagValue(dst map[string]any, propName string, prop *jsonschema.Schema, c *ufcli.Command) error { //allow:dynamic-map schema-less JSON AST CLI input overlay
 	flagName := strings.ReplaceAll(propName, "_", "-")
 	if _, reserved := builtInOpFlagNames[flagName]; reserved {
 		flagName = "arg-" + flagName
@@ -463,8 +472,8 @@ func overlayFlagValue(dst map[string]any, propName string, prop *jsonschema.Sche
 			}
 			dst[propName] = parsed
 		} else {
-			var obj map[string]any
-			if err := json.Unmarshal([]byte(c.String(flagName)), &obj); err != nil {
+			obj, err := uai.DecodeExactJSONObject([]byte(c.String(flagName)))
+			if err != nil {
 				return uai.UsageError(fmt.Sprintf("flag --%s must be a JSON object", flagName))
 			}
 			dst[propName] = obj
@@ -476,16 +485,17 @@ func overlayFlagValue(dst map[string]any, propName string, prop *jsonschema.Sche
 }
 
 func formatOpDescription(op *uai.Operation) string {
-	if len(op.Examples) == 0 {
-		return op.Description
+	examples := op.Examples()
+	if len(examples) == 0 {
+		return op.Description()
 	}
 	var b strings.Builder
-	if op.Description != "" {
-		b.WriteString(op.Description)
+	if desc := op.Description(); desc != "" {
+		b.WriteString(desc)
 		b.WriteString("\n\n")
 	}
 	b.WriteString("Examples:")
-	for _, ex := range op.Examples {
+	for _, ex := range examples {
 		b.WriteString("\n  ")
 		if ex.Name != "" {
 			b.WriteString(ex.Name)
@@ -507,16 +517,16 @@ func isStringMapSchema(prop *jsonschema.Schema) bool {
 	return effectiveType(prop.AdditionalProperties) == "string" && len(prop.Properties) == 0
 }
 
-func parseKeyValueOrJSONMap(values []string, flagName string) (map[string]any, error) {
-	out := make(map[string]any, len(values))
+func parseKeyValueOrJSONMap(values []string, flagName string) (map[string]any, error) { //allow:dynamic-map schema-less JSON AST object flag
+	out := make(map[string]any, len(values)) //allow:dynamic-map schema-less JSON AST object flag
 	for _, raw := range values {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" {
 			continue
 		}
 		if strings.HasPrefix(trimmed, "{") {
-			var obj map[string]any
-			if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+			obj, err := uai.DecodeExactJSONObject([]byte(trimmed))
+			if err != nil {
 				return nil, uai.UsageError(fmt.Sprintf("flag --%s must be key=value or a valid JSON object", flagName))
 			}
 			maps.Copy(out, obj)
@@ -572,8 +582,4 @@ func parseCSV(raw string) []string {
 		}
 	}
 	return out
-}
-
-func coerceCLIArg(v string) string {
-	return strconv.Quote(v)
 }

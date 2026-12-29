@@ -1,4 +1,4 @@
-package main
+package covcheck
 
 import (
 	"bytes"
@@ -59,7 +59,7 @@ func TestParseCovdataTotal(t *testing.T) {
 func TestCheckFloors(t *testing.T) {
 	t.Parallel()
 
-	cfg := config{minTotal: defaultMinTotalCoverage, minPkg: defaultMinPackageCoverage}
+	cfg := Config{MinTotal: DefaultMinTotalCoverage, MinPkg: DefaultMinPackageCoverage}
 	var stdout, stderr bytes.Buffer
 	prod := []string{testModPath, testModPath + "/logx"}
 	okPkgs := []packageCoverage{
@@ -86,7 +86,7 @@ func TestCheckFloors(t *testing.T) {
 	}
 }
 
-func TestCollectCovDirs(t *testing.T) {
+func TestCollectCovDirsAndFailedOutputExtraction(t *testing.T) {
 	t.Parallel()
 
 	root := t.TempDir()
@@ -103,5 +103,14 @@ func TestCollectCovDirs(t *testing.T) {
 	}
 	if len(dirs) != 1 || dirs[0] != sub {
 		t.Fatalf("collectCovDirs() = %v, want [%s]", dirs, sub)
+	}
+
+	stream := `{"Action":"output","Package":"pkg/ok","Output":"ok output\n"}` + "\n" +
+		`{"Action":"output","Package":"pkg/bad","Output":"FAIL boom\n"}` + "\n" +
+		`{"Action":"fail","Package":"pkg/bad"}` + "\n"
+	var errOut bytes.Buffer
+	writeFailedTestOutput(&errOut, []byte(stream))
+	if !strings.Contains(errOut.String(), "FAIL boom") || strings.Contains(errOut.String(), "ok output") {
+		t.Fatalf("unexpected failed test output extraction: %q", errOut.String())
 	}
 }

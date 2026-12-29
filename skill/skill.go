@@ -7,13 +7,12 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path"
@@ -21,8 +20,10 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/fmind/uai"
+	"github.com/fmind/uai/internal/safefs"
 	"github.com/fmind/uai/internal/safeyaml"
 )
 
@@ -66,6 +67,11 @@ type Bundle struct {
 	Files       []FileEntry
 	byPath      map[string]FileEntry
 	SingleFile  bool
+
+	archiveOnce   sync.Once
+	archiveBytes  []byte
+	archiveDigest string
+	archiveErr    error
 }
 
 // Load parses and validates skills/<slug>/ from fsys (embedded via //go:embed skills).
@@ -139,37 +145,15 @@ func (b *Bundle) File(relPath string) (FileEntry, error) {
 }
 
 // DeterministicArchive packs all skill files into a byte-reproducible .tar.gz
-// archive and returns the archive bytes and its "sha256:<hex>" digest.
+// archive and returns the archive bytes and its "sha256:<hex>" digest (cached per Bundle).
 func (b *Bundle) DeterministicArchive() ([]byte, string, error) {
-	var buf bytes.Buffer
-	gz, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
-	if err != nil {
-		return nil, "", uai.RuntimeError("create gzip writer", err)
+	b.archiveOnce.Do(func() {
+		b.archiveBytes, b.archiveDigest, b.archiveErr = b.buildDeterministicArchive()
+	})
+	if b.archiveErr != nil {
+		return nil, "", b.archiveErr
 	}
-	tw := tar.NewWriter(gz)
-	for _, f := range b.Files {
-		hdr := &tar.Header{
-			Name:     b.Slug + "/" + f.Path,
-			Mode:     0o644,
-			Size:     int64(len(f.Content)),
-			Typeflag: tar.TypeReg,
-		}
-		if err := tw.WriteHeader(hdr); err != nil {
-			return nil, "", uai.RuntimeError("write tar header", err)
-		}
-		if _, err := tw.Write(f.Content); err != nil {
-			return nil, "", uai.RuntimeError("write tar content", err)
-		}
-	}
-	if err := tw.Close(); err != nil {
-		return nil, "", uai.RuntimeError("close tar archive", err)
-	}
-	if err := gz.Close(); err != nil {
-		return nil, "", uai.RuntimeError("close gzip stream", err)
-	}
-	raw := buf.Bytes()
-	sum := sha256.Sum256(raw)
-	return raw, "sha256:" + hex.EncodeToString(sum[:]), nil
+	return slices.Clone(b.archiveBytes), b.archiveDigest, nil
 }
 
 // DiscoveryIndex renders /.well-known/agent-skills/index.json conforming to
@@ -234,24 +218,44 @@ func (b *Bundle) Export(targetDir string, force bool) ([]string, error) {
 		if !fs.ValidPath(rel) {
 			return nil, uai.UsageError("invalid export file path")
 		}
-		osRel := filepath.FromSlash(rel)
-		if err := rejectRootSymlinks(root, osRel); err != nil {
-			return nil, err
-		}
-		if parent := filepath.Dir(osRel); parent != "." && parent != "" {
-			if err := root.MkdirAll(parent, 0o750); err != nil {
-				return nil, uai.IOError("create skill subdirectory", err)
-			}
-			if err := rejectRootSymlinks(root, parent); err != nil {
-				return nil, err
-			}
-		}
-		if err := writeSkillFile(root, osRel, f.Content, force); err != nil {
+		if err := safefs.WriteFileAtomic(root, filepath.FromSlash(rel), f.Content, 0o644, force, "skill export target already exists; pass --force to overwrite"); err != nil {
 			return nil, err
 		}
 		written = append(written, rel)
 	}
 	return written, nil
+}
+
+func (b *Bundle) buildDeterministicArchive() ([]byte, string, error) {
+	var buf bytes.Buffer
+	gz, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
+	if err != nil {
+		return nil, "", uai.RuntimeError("create gzip writer", err)
+	}
+	tw := tar.NewWriter(gz)
+	for _, f := range b.Files {
+		hdr := &tar.Header{
+			Name:     b.Slug + "/" + f.Path,
+			Mode:     0o644,
+			Size:     int64(len(f.Content)),
+			Typeflag: tar.TypeReg,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return nil, "", uai.RuntimeError("write tar header", err)
+		}
+		if _, err := tw.Write(f.Content); err != nil {
+			return nil, "", uai.RuntimeError("write tar content", err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, "", uai.RuntimeError("close tar archive", err)
+	}
+	if err := gz.Close(); err != nil {
+		return nil, "", uai.RuntimeError("close gzip stream", err)
+	}
+	raw := buf.Bytes()
+	sum := sha256.Sum256(raw)
+	return raw, "sha256:" + hex.EncodeToString(sum[:]), nil
 }
 
 // MIMETypeForPath returns a standards-compliant media type for an embedded
@@ -283,73 +287,9 @@ func countLines(s string) int {
 	if s == "" {
 		return 0
 	}
-	trimmed := strings.TrimSuffix(s, "\n")
+	normalized := strings.ReplaceAll(s, "\r\n", "\n")
+	trimmed := strings.TrimSuffix(normalized, "\n")
 	return strings.Count(trimmed, "\n") + 1
-}
-
-func rejectRootSymlinks(root *os.Root, relPath string) error {
-	clean := filepath.Clean(relPath)
-	cur := ""
-	for seg := range strings.SplitSeq(filepath.ToSlash(clean), "/") {
-		if seg == "" || seg == "." {
-			continue
-		}
-		if cur == "" {
-			cur = seg
-		} else {
-			cur = cur + "/" + seg
-		}
-		info, err := root.Lstat(cur)
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return uai.IOError("inspect export path", err)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return uai.UsageError("skill export path traverses or targets a symlink")
-		}
-	}
-	return nil
-}
-
-func writeSkillFile(root *os.Root, osRel string, content []byte, force bool) error {
-	if !force {
-		file, err := root.OpenFile(osRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err != nil {
-			if os.IsExist(err) {
-				return uai.ConflictError("skill export target already exists; pass --force to overwrite")
-			}
-			return uai.IOError("create exported skill file", err)
-		}
-		_, wErr := file.Write(content)
-		cErr := file.Close()
-		if wErr != nil || cErr != nil {
-			_ = root.Remove(osRel)
-			return uai.IOError("write exported skill file", errors.Join(wErr, cErr))
-		}
-		return nil
-	}
-	tmpRel := filepath.Join(filepath.Dir(osRel), ".uai-tmp-"+rand.Text())
-	file, err := root.OpenFile(tmpRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if err != nil {
-		return uai.IOError("create temporary exported skill file", err)
-	}
-	_, wErr := file.Write(content)
-	cErr := file.Close()
-	if wErr != nil || cErr != nil {
-		_ = root.Remove(tmpRel)
-		return uai.IOError("write exported skill file", errors.Join(wErr, cErr))
-	}
-	if err := rejectRootSymlinks(root, osRel); err != nil {
-		_ = root.Remove(tmpRel)
-		return err
-	}
-	if err := root.Rename(tmpRel, osRel); err != nil {
-		_ = root.Remove(tmpRel)
-		return uai.IOError("commit exported skill file", err)
-	}
-	return nil
 }
 
 func resolveSkillRoot(fsys fs.FS, slug string) (string, error) {
@@ -378,12 +318,9 @@ func walkSkillFiles(subFS fs.FS) ([]FileEntry, error) {
 		if d.IsDir() {
 			return nil
 		}
-		data, err := fs.ReadFile(subFS, p)
+		data, err := readBoundedFSFile(subFS, p, MaxFileBytes)
 		if err != nil {
-			return uai.IOError("read skill file", err)
-		}
-		if int64(len(data)) > MaxFileBytes {
-			return uai.UsageError(fmt.Sprintf("skill file %q exceeds %d byte cap", p, MaxFileBytes))
+			return err
 		}
 		totalBytes += int64(len(data))
 		if totalBytes > MaxTotalBytes {
@@ -432,8 +369,25 @@ func validateSkillEntryPath(p string, d fs.DirEntry) error {
 	return nil
 }
 
+func readBoundedFSFile(fsys fs.FS, name string, maxBytes int64) ([]byte, error) {
+	f, err := fsys.Open(name)
+	if err != nil {
+		return nil, uai.IOError("read skill file", err)
+	}
+	defer func() { _ = f.Close() }()
+	limited := &io.LimitedReader{R: f, N: maxBytes + 1}
+	data, err := io.ReadAll(limited)
+	if err != nil {
+		return nil, uai.IOError("read skill file", err)
+	}
+	if limited.N == 0 {
+		return nil, uai.UsageError(fmt.Sprintf("skill file %q exceeds %d byte cap", name, maxBytes))
+	}
+	return data, nil
+}
+
 func parseFrontmatter(raw []byte) (Frontmatter, string, error) {
-	text := string(raw)
+	text := strings.ReplaceAll(string(raw), "\r\n", "\n")
 	if !strings.HasPrefix(text, "---\n") {
 		return Frontmatter{}, "", uai.UsageError("SKILL.md must start with YAML frontmatter")
 	}

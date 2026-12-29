@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/fmind/uai"
@@ -58,6 +59,17 @@ func TestResolverPrecedenceAndBounds(t *testing.T) {
 	if v, err := r.Require(t.Context(), "KEY_C"); err != nil || v != "stdin-secret-val" {
 		t.Fatalf("Require(KEY_C) = %q, %v", v, err)
 	}
+	// Repeated and concurrent --secret-stdin lookups replay cached secret cleanly (never EOF or split bytes).
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			v, err := r.Require(t.Context(), "KEY_C")
+			if err != nil || v != "stdin-secret-val" {
+				t.Errorf("concurrent Require(KEY_C) = %q, %v", v, err)
+			}
+		})
+	}
+	wg.Wait()
 	if _, err := r.Require(t.Context(), "MISSING"); err == nil {
 		t.Fatal("expected auth_required for MISSING")
 	} else if uerr, ok := errors.AsType[*uai.Error](err); !ok || uerr.Code != uai.CodeAuthRequired {

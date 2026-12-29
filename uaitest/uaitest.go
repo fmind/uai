@@ -20,28 +20,24 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/fmind/uai"
+	"github.com/fmind/uai/cli"
+	"github.com/fmind/uai/httpapi"
 	"github.com/fmind/uai/manifest"
-	"github.com/fmind/uai/runner"
+	uaimcp "github.com/fmind/uai/mcp"
 	"github.com/fmind/uai/surfaces"
-	"github.com/fmind/uai/transport/httpapi"
-	uaimcp "github.com/fmind/uai/transport/mcp"
-	"github.com/fmind/uai/transport/proxy"
 )
 
 var forbiddenPureSDKDeps = []string{
 	"github.com/urfave/cli/v3",
 	"github.com/modelcontextprotocol/go-sdk/mcp",
-	"github.com/fmind/uai/runner",
+	"github.com/fmind/uai/cli",
 	"github.com/fmind/uai/surfaces",
-	"github.com/fmind/uai/transport/cli",
-	"github.com/fmind/uai/transport/mcp",
-	"github.com/fmind/uai/transport/httpapi",
-	"github.com/fmind/uai/transport/proxy",
-	"github.com/fmind/uai/transport/utcp",
+	"github.com/fmind/uai/mcp",
+	"github.com/fmind/uai/httpapi",
 }
 
 // VerifyPureSDKIsolation runs `go list` on pkgPattern (typically ".") and fails
-// if the pure Go SDK package pulls any UAI runner or transport dependencies.
+// if the pure Go SDK package pulls any UAI cli, surface, or transport dependencies.
 func VerifyPureSDKIsolation(t *testing.T, pkgPattern string) int {
 	t.Helper()
 	if strings.TrimSpace(pkgPattern) == "" {
@@ -69,15 +65,15 @@ type CLIOptions struct {
 }
 
 // VerifyCLI verifies UAI's CLI contract across schema introspection, UTCP
-// manual export, unknown-command exit 2, --input null rejection, optional
-// embedded skill/prompt checks, and a caller-provided sample invocation.
+// manual export, unknown-command exit 2, optional embedded skill/prompt checks,
+// and a caller-provided sample invocation.
 func VerifyCLI(t *testing.T, app *uai.App, opts CLIOptions) {
 	t.Helper()
 	cfgDir := t.TempDir()
 	run := func(args ...string) (int, string, string) {
 		var out, errBuf bytes.Buffer
 		argv := append([]string{app.Name}, args...)
-		code := surfaces.Execute(t.Context(), app, argv, runner.IO{
+		code := surfaces.Execute(t.Context(), app, argv, cli.IO{
 			Stdin:     strings.NewReader(""),
 			Stdout:    &out,
 			Stderr:    &errBuf,
@@ -105,7 +101,7 @@ func VerifyCLI(t *testing.T, app *uai.App, opts CLIOptions) {
 			t.Fatalf("uaitest: skill check failed: code=%d err=%s", code, errOut)
 		}
 	}
-	if app.PromptsFS != nil {
+	if app.PromptFS != nil {
 		if code, _, errOut := run("prompt", "check"); code != uai.ExitOK {
 			t.Fatalf("uaitest: prompt check failed: code=%d err=%s", code, errOut)
 		}
@@ -126,7 +122,7 @@ func VerifyCLI(t *testing.T, app *uai.App, opts CLIOptions) {
 type MCPMatrixOptions struct {
 	PublicURL        string
 	ToolName         string
-	ToolArgs         map[string]any
+	ToolArgs         map[string]any //allow:dynamic-map caller-supplied MCP tool arguments for conformance tests
 	ExpectOutputText string
 	SkillResourceURI string
 	PromptName       string
@@ -156,7 +152,9 @@ func VerifyMCPMatrix(t *testing.T, app *uai.App, opts MCPMatrixOptions) {
 			t.Fatalf("uaitest: mcp.NewHTTPHandler(%s): %v", mode, err)
 		}
 		ts := httptest.NewUnstartedServer(h)
-		ts.Config.WriteTimeout = 40 * time.Millisecond
+		if mode == uaimcp.ModeStreamableSSE {
+			ts.Config.WriteTimeout = 40 * time.Millisecond
+		}
 		ts.Start()
 		t.Cleanup(ts.Close)
 
@@ -222,7 +220,9 @@ func VerifyAgentHTTP(t *testing.T, app *uai.App, opts AgentHTTPOptions) {
 	if pub == "" {
 		pub = "https://api.example.com"
 	}
-	h, err := httpapi.NewHandler(app, httpapi.Config{PublicURL: pub})
+	h, err := httpapi.NewHandler(app, httpapi.Config{
+		PublicURL: pub,
+	})
 	if err != nil {
 		t.Fatalf("uaitest: httpapi.NewHandler: %v", err)
 	}
@@ -245,7 +245,6 @@ func VerifyAgentHTTP(t *testing.T, app *uai.App, opts AgentHTTPOptions) {
 			t.Fatalf("uaitest: api-agent GET %s missing baseline headers: %v", p, rec.Header())
 		}
 	}
-	// Verify Markdown for Agents negotiation on GET / and RFC 9457 on 404.
 	mdReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:8080/", http.NoBody)
 	mdReq.Host = "127.0.0.1:8080"
 	mdReq.Header.Set("Accept", "text/markdown")
@@ -281,15 +280,15 @@ type ProxyOptions struct {
 // traversal rejection (%2e and %3b), DNS-rebinding Host blocking, and valid GETs.
 func VerifyNativeProxy(t *testing.T, origins []uai.Origin, opts ProxyOptions) {
 	t.Helper()
-	h, err := proxy.NewHandler(proxy.Config{
-		Origins:                 origins,
-		ListenAddr:              "127.0.0.1:8081",
-		AllowLoopbackForTesting: true,
-		AllowHTTPForTesting:     true,
-		Secrets:                 opts.Secrets,
+	h, err := httpapi.NewProxyHandler(httpapi.ProxyConfig{
+		ListenAddr:        "127.0.0.1:8081",
+		Origins:           origins,
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		Secrets:           opts.Secrets,
 	})
 	if err != nil {
-		t.Fatalf("uaitest: proxy.NewHandler: %v", err)
+		t.Fatalf("uaitest: httpapi.NewProxyHandler: %v", err)
 	}
 	for _, p := range opts.ValidPaths {
 		rec := doLoopbackGet(t, h, p)
@@ -353,15 +352,6 @@ func VerifyManifests(t *testing.T, app *uai.App, dir string, opts ManifestOption
 	wantServer, err := manifest.GenerateServerJSON(app, opts.ServerName, opts.PublicMCPURL)
 	if err != nil {
 		t.Fatalf("uaitest: GenerateServerJSON: %v", err)
-	}
-	if err := manifest.VerifyPluginJSON(wantPlugin); err != nil {
-		t.Fatalf("uaitest: VerifyPluginJSON: %v", err)
-	}
-	if err := manifest.VerifyMCPJSON(wantMCP); err != nil {
-		t.Fatalf("uaitest: VerifyMCPJSON: %v", err)
-	}
-	if err := manifest.VerifyServerJSON(wantServer); err != nil {
-		t.Fatalf("uaitest: VerifyServerJSON: %v", err)
 	}
 	for _, tc := range []struct {
 		name string

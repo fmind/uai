@@ -19,8 +19,9 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/fmind/uai"
+	"github.com/fmind/uai/httpsec"
 	"github.com/fmind/uai/logx"
-	uaimcp "github.com/fmind/uai/transport/mcp"
+	uaimcp "github.com/fmind/uai/mcp"
 )
 
 var modMCP = claims.Module{
@@ -53,7 +54,7 @@ func buildTestMCPApp(t *testing.T) *uai.App {
 		"skills/data-gouv-fr/SKILL.md":        {Data: []byte("---\nname: data-gouv-fr\ndescription: Query data.gouv.fr safely.\n---\n# data.gouv.fr\n")},
 		"skills/data-gouv-fr/assets/cfg.json": {Data: []byte(`{"limit":20}` + "\n")},
 	}
-	app.PromptsFS = fstest.MapFS{
+	app.PromptFS = fstest.MapFS{
 		"prompts/inspect.md": {Data: []byte("---\nname: inspect\ntitle: Inspect\ndescription: Inspect dataset\narguments:\n  - name: id\n    description: Dataset ID\n    required: true\n---\nInspect {{.id}}\n")},
 	}
 	if err := uai.Handle(app, uai.OpSpec[getIn, getOut]{
@@ -62,7 +63,7 @@ func buildTestMCPApp(t *testing.T) *uai.App {
 		CLIPath:          []string{"datasets", "get"},
 		HTTPMethod:       http.MethodGet,
 		HTTPPath:         "/v1/datasets/{id}",
-		Annotations:      uai.ReadOnlyAnnotations(),
+		Annotations:      uai.ReadOnly(),
 		Auth:             uai.AuthSpec{Mode: uai.AuthOptional, Scopes: []string{"datasets:read"}},
 		SupportsFields:   true,
 		KeepRequired:     []string{"id"},
@@ -85,7 +86,7 @@ func buildTestMCPApp(t *testing.T) *uai.App {
 		CLIPath:     []string{"datasets", "delete"},
 		HTTPMethod:  http.MethodDelete,
 		HTTPPath:    "/v1/datasets/{id}",
-		Annotations: uai.MutatingAnnotations(true, true),
+		Annotations: uai.Mutating().AsDestructive().AsIdempotent(),
 		DryRun: func(_ context.Context, in delIn) (uai.DryRunResult, error) {
 			return uai.DryRunResult{
 				DryRun:         true,
@@ -245,7 +246,7 @@ func TestMCPTransportsAndHTTPModes(t *testing.T) {
 			if err != nil {
 				c.Fatal(err)
 			}
-			verifier, err := uaimcp.NewJWTVerifier(uaimcp.JWTConfig{
+			verifier, err := httpsec.NewJWTVerifier(httpsec.JWTConfig{
 				Issuer:      "https://idp.example.com",
 				Audience:    "https://mcp.example.com/mcp",
 				AllowedAlgs: []string{"EdDSA"},
@@ -255,9 +256,9 @@ func TestMCPTransportsAndHTTPModes(t *testing.T) {
 				c.Fatal(err)
 			}
 			h, err := srv.NewHTTPHandler(uaimcp.HTTPConfig{
-				Mode:                    uaimcp.ModeStateful,
 				PublicURL:               "https://mcp.example.com",
-				TokenVerifier:           verifier,
+				AuthVerifier:            verifier,
+				Mode:                    uaimcp.ModeStateful,
 				SessionTimeout:          40 * time.Millisecond,
 				MaxSessionsPerPrincipal: 1,
 			})
@@ -437,15 +438,17 @@ func TestMCPSecurityAndStructuredOutputs(t *testing.T) {
 		})
 
 		c.Step("Enforce OAuth 2.1 RS alg/iss/aud/scope checks, non-loopback bind gate, and Host/Origin defense", func() {
-			if _, err := srv.NewHTTPHandler(uaimcp.HTTPConfig{ListenAddr: "0.0.0.0:8080"}); err == nil {
-				c.Fatal("expected non-loopback MCP without TokenVerifier to fail closed")
+			if _, err := srv.NewHTTPHandler(uaimcp.HTTPConfig{
+				ListenAddr: "0.0.0.0:8080",
+			}); err == nil {
+				c.Fatal("expected non-loopback MCP without AuthVerifier to fail closed")
 			}
 
 			pub, priv, err := ed25519.GenerateKey(rand.Reader)
 			if err != nil {
 				c.Fatal(err)
 			}
-			verifier, err := uaimcp.NewJWTVerifier(uaimcp.JWTConfig{
+			verifier, err := httpsec.NewJWTVerifier(httpsec.JWTConfig{
 				Issuer:      "https://idp.example.com",
 				Audience:    "https://mcp.example.com/mcp",
 				AllowedAlgs: []string{"EdDSA"},
@@ -454,16 +457,16 @@ func TestMCPSecurityAndStructuredOutputs(t *testing.T) {
 			if err != nil {
 				c.Fatal(err)
 			}
-			if _, err := uaimcp.NewJWTVerifier(uaimcp.JWTConfig{
+			if _, err := httpsec.NewJWTVerifier(httpsec.JWTConfig{
 				Issuer: "https://idp.example.com", Audience: "aud", AllowedAlgs: []string{"HS256"}, PublicKey: pub,
 			}); err == nil {
 				c.Fatal("expected symmetric HS256 JWT algorithm rejection")
 			}
 
 			h, err := srv.NewHTTPHandler(uaimcp.HTTPConfig{
-				Mode:          uaimcp.ModeStatelessJSON,
-				PublicURL:     "https://mcp.example.com",
-				TokenVerifier: verifier,
+				PublicURL:    "https://mcp.example.com",
+				AuthVerifier: verifier,
+				Mode:         uaimcp.ModeStatelessJSON,
 			})
 			if err != nil {
 				c.Fatal(err)
@@ -543,7 +546,7 @@ func TestMCPSecurityAndStructuredOutputs(t *testing.T) {
 			}
 
 			// RFC 9728 Protected Resource Metadata handler uses explicit PublicURL.
-			prm, err := uaimcp.ProtectedResourceMetadataHandler("https://mcp.example.com", []string{"https://idp.example.com"}, []string{"datasets:read"})
+			prm, err := httpsec.ProtectedResourceMetadataHandler("https://mcp.example.com", "/mcp", []string{"https://idp.example.com"}, []string{"datasets:read"})
 			if err != nil {
 				c.Fatal(err)
 			}

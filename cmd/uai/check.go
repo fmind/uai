@@ -19,12 +19,16 @@ import (
 	ufcli "github.com/urfave/cli/v3"
 
 	"github.com/fmind/uai"
+	"github.com/fmind/uai/internal/safefs"
 	"github.com/fmind/uai/manifest"
 	"github.com/fmind/uai/prompt"
 	"github.com/fmind/uai/skill"
 )
 
-const defaultCheckTimeout = 15 * time.Second
+const (
+	defaultCheckTimeout  = 15 * time.Second
+	maxManifestCheckSize = 1 << 20
+)
 
 type checkOptions struct {
 	Bin           string
@@ -217,14 +221,27 @@ func checkCLISchemaOp(ctx context.Context, bin, opID string, report *checkReport
 		report.fail("cli.schema.op", fmt.Sprintf("schema %s exited %d: %s", opID, code, compactLine(errOut)))
 		return
 	}
-	var doc map[string]any
+	var doc struct {
+		InputSchema  jsontext.Value `json:"input_schema"`
+		OutputSchema jsontext.Value `json:"output_schema"`
+		ErrorSchema  jsontext.Value `json:"error_schema"`
+		ExitCodes    jsontext.Value `json:"exit_codes"`
+	}
 	if err := json.Unmarshal([]byte(out), &doc); err != nil {
 		report.fail("cli.schema.op", "invalid JSON from schema "+opID)
 		return
 	}
-	for _, key := range []string{"input_schema", "output_schema", "error_schema", "exit_codes"} {
-		if _, ok := doc[key]; !ok {
-			report.fail("cli.schema.op", "schema "+opID+" missing "+key)
+	for _, field := range []struct {
+		name string
+		raw  jsontext.Value
+	}{
+		{"input_schema", doc.InputSchema},
+		{"output_schema", doc.OutputSchema},
+		{"error_schema", doc.ErrorSchema},
+		{"exit_codes", doc.ExitCodes},
+	} {
+		if len(field.raw) == 0 || string(field.raw) == "null" {
+			report.fail("cli.schema.op", "schema "+opID+" missing "+field.name)
 			return
 		}
 	}
@@ -255,12 +272,16 @@ func checkCLIUTCP(ctx context.Context, bin string, report *checkReport) {
 		report.fail("cli.utcp", fmt.Sprintf("utcp exited %d: %s", code, compactLine(errOut)))
 		return
 	}
-	var doc map[string]any
+	var doc struct {
+		ManualVersion string         `json:"manual_version"`
+		UTCPVersion   string         `json:"utcp_version"`
+		Tools         jsontext.Value `json:"tools"`
+	}
 	if err := json.Unmarshal([]byte(out), &doc); err != nil {
 		report.fail("cli.utcp", "invalid UTCP manual JSON")
 		return
 	}
-	if doc["manual_version"] == nil || doc["utcp_version"] == nil || doc["tools"] == nil {
+	if doc.ManualVersion == "" || doc.UTCPVersion == "" || len(doc.Tools) == 0 || string(doc.Tools) == "null" {
 		report.fail("cli.utcp", "UTCP manual missing manual_version, utcp_version, or tools")
 		return
 	}
@@ -311,7 +332,7 @@ func checkRepoDir(dir string, report *checkReport) {
 }
 
 func checkManifestFile(dir, filename, id string, verify func([]byte) error, report *checkReport) int {
-	raw, err := os.ReadFile(filepath.Join(dir, filename)) //nolint:gosec // explicit user --dir with fixed manifest filename
+	raw, err := safefs.ReadBoundedRootFile(dir, filename, maxManifestCheckSize)
 	if err != nil {
 		if os.IsNotExist(err) {
 			report.skip(id, filename+" not present")
@@ -329,16 +350,31 @@ func checkManifestFile(dir, filename, id string, verify func([]byte) error, repo
 }
 
 func checkRepoSkills(dir string, report *checkReport) int {
-	entries, err := os.ReadDir(filepath.Join(dir, "skills"))
+	root, err := os.OpenRoot(dir)
 	if err != nil {
-		if os.IsNotExist(err) {
+		report.fail("dir.skills", "open repo root: "+err.Error())
+		return 1
+	}
+	defer func() { _ = root.Close() }()
+
+	if info, statErr := root.Lstat("skills"); statErr != nil {
+		if os.IsNotExist(statErr) {
 			report.skip("dir.skills", "skills/ directory not present")
 			return 0
 		}
+		report.fail("dir.skills", "inspect skills/: "+statErr.Error())
+		return 1
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		report.fail("dir.skills", "skills/ must be a regular directory (not a symlink)")
+		return 1
+	}
+
+	entries, err := os.ReadDir(filepath.Join(dir, "skills"))
+	if err != nil {
 		report.fail("dir.skills", "read skills/: "+err.Error())
 		return 1
 	}
-	fsys := os.DirFS(dir)
+	fsys := root.FS()
 	validated := 0
 	for _, e := range entries {
 		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
@@ -359,15 +395,25 @@ func checkRepoSkills(dir string, report *checkReport) int {
 }
 
 func checkRepoPrompts(dir string, report *checkReport) int {
-	if _, err := os.Stat(filepath.Join(dir, "prompts")); err != nil {
-		if os.IsNotExist(err) {
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		report.fail("dir.prompts", "open repo root: "+err.Error())
+		return 1
+	}
+	defer func() { _ = root.Close() }()
+
+	if info, statErr := root.Lstat("prompts"); statErr != nil {
+		if os.IsNotExist(statErr) {
 			report.skip("dir.prompts", "prompts/ directory not present")
 			return 0
 		}
-		report.fail("dir.prompts", "stat prompts/: "+err.Error())
+		report.fail("dir.prompts", "inspect prompts/: "+statErr.Error())
+		return 1
+	} else if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		report.fail("dir.prompts", "prompts/ must be a regular directory (not a symlink)")
 		return 1
 	}
-	cat, err := prompt.Load(os.DirFS(dir))
+	cat, err := prompt.Load(root.FS())
 	if err != nil {
 		report.fail("dir.prompts", err.Error())
 		return 1

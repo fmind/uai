@@ -2,61 +2,130 @@ package cli
 
 import (
 	"context"
-	"crypto/rand"
 	"encoding/json/v2"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
+	"github.com/google/jsonschema-go/jsonschema"
 	ufcli "github.com/urfave/cli/v3"
 
 	"github.com/fmind/uai"
+	"github.com/fmind/uai/internal/safefs"
 	"github.com/fmind/uai/manifest"
 	"github.com/fmind/uai/prompt"
-	"github.com/fmind/uai/runner"
 	"github.com/fmind/uai/skill"
 )
 
-func buildSchemaCommand(rt *runner.Runtime) *ufcli.Command {
+type opSummaryDoc struct {
+	ID          string       `json:"id"`
+	CLIPath     []string     `json:"cli_path,omitempty"`
+	Summary     string       `json:"summary"`
+	ReadOnly    bool         `json:"read_only"`
+	Destructive bool         `json:"destructive"`
+	Auth        uai.AuthSpec `json:"auth"`
+}
+
+type schemaCatalogDoc struct {
+	Service         string         `json:"service"`
+	Version         string         `json:"version"`
+	ContractVersion string         `json:"contract_version"`
+	Operations      []opSummaryDoc `json:"operations"`
+}
+
+type schemaOpDoc struct {
+	ID           string             `json:"id"`
+	Summary      string             `json:"summary"`
+	CLIPath      []string           `json:"cli_path"`
+	HTTPMethod   string             `json:"http_method"`
+	HTTPPath     string             `json:"http_path"`
+	Annotations  uai.Annotations    `json:"annotations"`
+	Auth         uai.AuthSpec       `json:"auth"`
+	InputSchema  *jsonschema.Schema `json:"input_schema"`
+	OutputSchema *jsonschema.Schema `json:"output_schema"`
+	ErrorSchema  *jsonschema.Schema `json:"error_schema"`
+	ExitCodes    map[string]int     `json:"exit_codes"`
+	DryRunSchema *jsonschema.Schema `json:"dry_run_schema,omitempty"`
+	Examples     []uai.Example      `json:"examples,omitempty"`
+}
+
+type skillListDoc struct {
+	Slug       string            `json:"slug"`
+	SingleFile bool              `json:"single_file"`
+	Files      []skill.FileEntry `json:"files"`
+}
+
+type skillExportDoc struct {
+	Slug  string   `json:"slug"`
+	Dir   string   `json:"dir"`
+	Files []string `json:"files"`
+}
+
+type skillCheckDoc struct {
+	OK        bool   `json:"ok"`
+	Slug      string `json:"slug"`
+	FileCount int    `json:"file_count"`
+}
+
+type promptListDoc struct {
+	Prompts []prompt.Frontmatter `json:"prompts"`
+}
+
+type promptSchemaDoc struct {
+	Name   string             `json:"name"`
+	Schema *jsonschema.Schema `json:"schema"`
+}
+
+type promptRenderDoc struct {
+	Name     string `json:"name"`
+	Rendered string `json:"rendered"`
+}
+
+type promptCheckDoc struct {
+	OK          bool `json:"ok"`
+	PromptCount int  `json:"prompt_count"`
+}
+
+type manifestResultDoc struct {
+	OK    bool     `json:"ok"`
+	Dir   string   `json:"dir"`
+	Files []string `json:"files"`
+}
+
+func buildSchemaCommand(rt *Runtime) *ufcli.Command {
 	return &ufcli.Command{
 		Name:      "schema",
 		Usage:     "Inspect JSON Schema 2020-12 operation contracts at runtime",
 		ArgsUsage: "[op-id]",
 		Action: func(_ context.Context, c *ufcli.Command) error {
 			if c.Args().Len() == 0 {
-				type summary struct {
-					ID          string       `json:"id"`
-					CLIPath     []string     `json:"cli_path,omitempty"`
-					Summary     string       `json:"summary"`
-					ReadOnly    bool         `json:"read_only"`
-					Destructive bool         `json:"destructive"`
-					Auth        uai.AuthSpec `json:"auth"`
-				}
 				ops := rt.App.Operations()
-				list := make([]summary, 0, len(ops))
+				list := make([]opSummaryDoc, 0, len(ops))
 				for _, op := range ops {
-					list = append(list, summary{
-						ID:          op.ID,
-						CLIPath:     op.CLIPath,
-						Summary:     op.Summary,
-						ReadOnly:    op.Annotations.ReadOnly,
-						Destructive: op.Annotations.Destructive,
-						Auth:        op.Auth,
+					ann := op.Annotations()
+					list = append(list, opSummaryDoc{
+						ID:          op.ID(),
+						CLIPath:     op.CLIPath(),
+						Summary:     op.Summary(),
+						ReadOnly:    ann.ReadOnly,
+						Destructive: ann.Destructive,
+						Auth:        op.Auth(),
 					})
 				}
-				return writeOutput(rt, c, map[string]any{
-					"service":          rt.App.Name,
-					"version":          rt.App.Version,
-					"contract_version": uai.ContractVersion,
-					"operations":       list,
+				return WriteOutput(rt, c, schemaCatalogDoc{
+					Service:         rt.App.Name,
+					Version:         rt.App.Version,
+					ContractVersion: uai.ContractVersion,
+					Operations:      list,
 				})
 			}
 			opID := c.Args().First()
 			op, ok := rt.App.Operation(opID)
 			if !ok {
-				return uai.NotFoundError("unknown operation " + coerceCLIArg(opID))
+				return uai.NotFoundError("unknown operation " + strconv.Quote(opID))
 			}
 			errSchema, _, err := uai.ErrorSchema()
 			if err != nil {
@@ -66,31 +135,26 @@ func buildSchemaCommand(rt *runner.Runtime) *ufcli.Command {
 			for _, code := range uai.ErrorCodes() {
 				exitCodes[string(code)] = code.ExitCode()
 			}
-			payload := map[string]any{
-				"id":            op.ID,
-				"summary":       op.Summary,
-				"cli_path":      op.CLIPath,
-				"http_method":   op.HTTPMethod,
-				"http_path":     op.HTTPPath,
-				"annotations":   op.Annotations,
-				"auth":          op.Auth,
-				"input_schema":  op.InputSchema,
-				"output_schema": op.OutputSchema,
-				"error_schema":  errSchema,
-				"exit_codes":    exitCodes,
-			}
-			if op.DryRunSchema != nil {
-				payload["dry_run_schema"] = op.DryRunSchema
-			}
-			if len(op.Examples) > 0 {
-				payload["examples"] = op.Examples
-			}
-			return writeOutput(rt, c, payload)
+			return WriteOutput(rt, c, schemaOpDoc{
+				ID:           op.ID(),
+				Summary:      op.Summary(),
+				CLIPath:      op.CLIPath(),
+				HTTPMethod:   op.HTTPMethod(),
+				HTTPPath:     op.HTTPPath(),
+				Annotations:  op.Annotations(),
+				Auth:         op.Auth(),
+				InputSchema:  op.InputSchema(),
+				OutputSchema: op.OutputSchema(),
+				ErrorSchema:  errSchema,
+				ExitCodes:    exitCodes,
+				DryRunSchema: op.DryRunSchema(),
+				Examples:     op.Examples(),
+			})
 		},
 	}
 }
 
-func buildSkillCommand(rt *runner.Runtime) *ufcli.Command {
+func buildSkillCommand(rt *Runtime) *ufcli.Command {
 	return &ufcli.Command{
 		Name:  "skill",
 		Usage: "Inspect, check, or export the embedded Agent Skill",
@@ -122,10 +186,10 @@ func buildSkillCommand(rt *runner.Runtime) *ufcli.Command {
 					if err != nil {
 						return err
 					}
-					return writeOutput(rt, c, map[string]any{
-						"slug":        b.Slug,
-						"single_file": b.SingleFile,
-						"files":       b.Files,
+					return WriteOutput(rt, c, skillListDoc{
+						Slug:       b.Slug,
+						SingleFile: b.SingleFile,
+						Files:      b.Files,
 					})
 				},
 			},
@@ -145,10 +209,10 @@ func buildSkillCommand(rt *runner.Runtime) *ufcli.Command {
 					if err != nil {
 						return err
 					}
-					return writeOutput(rt, c, map[string]any{
-						"slug":  b.Slug,
-						"dir":   c.String("dir"),
-						"files": files,
+					return WriteOutput(rt, c, skillExportDoc{
+						Slug:  b.Slug,
+						Dir:   c.String("dir"),
+						Files: files,
 					})
 				},
 			},
@@ -160,10 +224,10 @@ func buildSkillCommand(rt *runner.Runtime) *ufcli.Command {
 					if err != nil {
 						return err
 					}
-					return writeOutput(rt, c, map[string]any{
-						"ok":         true,
-						"slug":       b.Slug,
-						"file_count": len(b.Files),
+					return WriteOutput(rt, c, skillCheckDoc{
+						OK:        true,
+						Slug:      b.Slug,
+						FileCount: len(b.Files),
 					})
 				},
 			},
@@ -171,7 +235,7 @@ func buildSkillCommand(rt *runner.Runtime) *ufcli.Command {
 	}
 }
 
-func buildPromptCommand(rt *runner.Runtime) *ufcli.Command {
+func buildPromptCommand(rt *Runtime) *ufcli.Command {
 	return &ufcli.Command{
 		Name:  "prompt",
 		Usage: "List, inspect, check, or render embedded prompt templates",
@@ -184,12 +248,12 @@ func buildPromptCommand(rt *runner.Runtime) *ufcli.Command {
 	}
 }
 
-func buildPromptListCommand(rt *runner.Runtime) *ufcli.Command {
+func buildPromptListCommand(rt *Runtime) *ufcli.Command {
 	return &ufcli.Command{
 		Name:  "list",
 		Usage: "List available prompts and argument metadata",
 		Action: func(_ context.Context, c *ufcli.Command) error {
-			cat, err := prompt.Load(rt.App.PromptsFS)
+			cat, err := prompt.Load(rt.App.PromptFS)
 			if err != nil {
 				return err
 			}
@@ -197,12 +261,12 @@ func buildPromptListCommand(rt *runner.Runtime) *ufcli.Command {
 			for _, p := range cat.Prompts() {
 				items = append(items, p.Meta)
 			}
-			return writeOutput(rt, c, map[string]any{"prompts": items})
+			return WriteOutput(rt, c, promptListDoc{Prompts: items})
 		},
 	}
 }
 
-func buildPromptSchemaCommand(rt *runner.Runtime) *ufcli.Command {
+func buildPromptSchemaCommand(rt *Runtime) *ufcli.Command {
 	return &ufcli.Command{
 		Name:      "schema",
 		Usage:     "Print JSON Schema 2020-12 for a prompt's arguments",
@@ -211,7 +275,7 @@ func buildPromptSchemaCommand(rt *runner.Runtime) *ufcli.Command {
 			if c.Args().Len() != 1 {
 				return uai.UsageError("prompt schema requires exactly one prompt name")
 			}
-			cat, err := prompt.Load(rt.App.PromptsFS)
+			cat, err := prompt.Load(rt.App.PromptFS)
 			if err != nil {
 				return err
 			}
@@ -219,12 +283,12 @@ func buildPromptSchemaCommand(rt *runner.Runtime) *ufcli.Command {
 			if !ok {
 				return uai.NotFoundError("unknown prompt")
 			}
-			return writeOutput(rt, c, map[string]any{"name": p.Meta.Name, "schema": p.Schema})
+			return WriteOutput(rt, c, promptSchemaDoc{Name: p.Meta.Name, Schema: p.Schema})
 		},
 	}
 }
 
-func buildPromptRenderCommand(rt *runner.Runtime) *ufcli.Command {
+func buildPromptRenderCommand(rt *Runtime) *ufcli.Command {
 	return &ufcli.Command{
 		Name:      "render",
 		Usage:     "Validate arguments and render a prompt template",
@@ -238,7 +302,7 @@ func buildPromptRenderCommand(rt *runner.Runtime) *ufcli.Command {
 			if c.Args().Len() != 1 {
 				return uai.UsageError("prompt render requires exactly one prompt name")
 			}
-			cat, err := prompt.Load(rt.App.PromptsFS)
+			cat, err := prompt.Load(rt.App.PromptFS)
 			if err != nil {
 				return err
 			}
@@ -258,29 +322,29 @@ func buildPromptRenderCommand(rt *runner.Runtime) *ufcli.Command {
 				_, err = io.WriteString(rt.Stdout, rendered)
 				return err
 			}
-			return writeOutput(rt, c, map[string]any{"name": p.Meta.Name, "rendered": rendered})
+			return WriteOutput(rt, c, promptRenderDoc{Name: p.Meta.Name, Rendered: rendered})
 		},
 	}
 }
 
-func buildPromptCheckCommand(rt *runner.Runtime) *ufcli.Command {
+func buildPromptCheckCommand(rt *Runtime) *ufcli.Command {
 	return &ufcli.Command{
 		Name:  "check",
 		Usage: "Dry-render all embedded prompts and verify operation references",
 		Action: func(_ context.Context, c *ufcli.Command) error {
-			cat, err := prompt.Load(rt.App.PromptsFS)
+			cat, err := prompt.Load(rt.App.PromptFS)
 			if err != nil {
 				return err
 			}
 			if err := cat.Check(rt.App); err != nil {
 				return err
 			}
-			return writeOutput(rt, c, map[string]any{"ok": true, "prompt_count": len(cat.Prompts())})
+			return WriteOutput(rt, c, promptCheckDoc{OK: true, PromptCount: len(cat.Prompts())})
 		},
 	}
 }
 
-func parsePromptArgs(rt *runner.Runtime, c *ufcli.Command) (map[string]string, error) {
+func parsePromptArgs(rt *Runtime, c *ufcli.Command) (map[string]string, error) {
 	args := make(map[string]string)
 	rawBytes, err := readBoundedInputBytes(rt, c)
 	if err != nil {
@@ -301,7 +365,7 @@ func parsePromptArgs(rt *runner.Runtime, c *ufcli.Command) (map[string]string, e
 	return args, nil
 }
 
-func buildManifestCommand(rt *runner.Runtime) *ufcli.Command {
+func buildManifestCommand(rt *Runtime) *ufcli.Command {
 	commonFlags := []ufcli.Flag{
 		&ufcli.StringFlag{Name: "dir", Value: ".", Usage: "Target directory containing plugin.json, mcp.json, and server.json"},
 		&ufcli.StringFlag{Name: "binary", Usage: "Binary name invoked by mcp.json (defaults to app name)"},
@@ -325,10 +389,10 @@ func buildManifestCommand(rt *runner.Runtime) *ufcli.Command {
 					if err := writeManifestFiles(dir, files); err != nil {
 						return err
 					}
-					return writeOutput(rt, c, map[string]any{
-						"ok":    true,
-						"dir":   dir,
-						"files": []string{"plugin.json", "mcp.json", "server.json"},
+					return WriteOutput(rt, c, manifestResultDoc{
+						OK:    true,
+						Dir:   dir,
+						Files: []string{"plugin.json", "mcp.json", "server.json"},
 					})
 				},
 			},
@@ -345,10 +409,10 @@ func buildManifestCommand(rt *runner.Runtime) *ufcli.Command {
 					if err := verifyManifestFiles(dir, files); err != nil {
 						return err
 					}
-					return writeOutput(rt, c, map[string]any{
-						"ok":    true,
-						"dir":   dir,
-						"files": []string{"plugin.json", "mcp.json", "server.json"},
+					return WriteOutput(rt, c, manifestResultDoc{
+						OK:    true,
+						Dir:   dir,
+						Files: []string{"plugin.json", "mcp.json", "server.json"},
 					})
 				},
 			},
@@ -368,7 +432,7 @@ func renderManifestFiles(app *uai.App, c *ufcli.Command) ([]manifestFile, error)
 	}
 	srvName := strings.TrimSpace(c.String("server-name"))
 	if srvName == "" {
-		srvName = defaultRegistryServerName(app)
+		srvName = manifest.DefaultServerName(app)
 	}
 	pJSON, err := manifest.GeneratePluginJSON(app)
 	if err != nil {
@@ -382,30 +446,11 @@ func renderManifestFiles(app *uai.App, c *ufcli.Command) ([]manifestFile, error)
 	if err != nil {
 		return nil, err
 	}
-	if err := manifest.VerifyPluginJSON(pJSON); err != nil {
-		return nil, err
-	}
-	if err := manifest.VerifyMCPJSON(mJSON); err != nil {
-		return nil, err
-	}
-	if err := manifest.VerifyServerJSON(sJSON); err != nil {
-		return nil, err
-	}
 	return []manifestFile{
 		{name: "plugin.json", data: pJSON},
 		{name: "mcp.json", data: mJSON},
 		{name: "server.json", data: sJSON},
 	}, nil
-}
-
-func defaultRegistryServerName(app *uai.App) string {
-	repo := strings.TrimRight(strings.TrimSpace(app.Repository), "/")
-	if after, ok := strings.CutPrefix(repo, "https://github.com/"); ok {
-		if owner, name, found := strings.Cut(after, "/"); found && owner != "" && name != "" {
-			return "io.github." + strings.ToLower(owner) + "/" + name
-		}
-	}
-	return "io.github.local/" + app.Name
 }
 
 func writeManifestFiles(dir string, files []manifestFile) error {
@@ -419,23 +464,8 @@ func writeManifestFiles(dir string, files []manifestFile) error {
 	defer func() { _ = root.Close() }()
 
 	for _, f := range files {
-		if info, statErr := root.Lstat(f.name); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
-			return uai.UsageError("manifest target must not be a symlink: " + f.name)
-		}
-		tmp := ".uai-manifest-" + rand.Text()
-		fh, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err != nil {
-			return uai.IOError("create temporary manifest file", err)
-		}
-		_, wErr := fh.Write(f.data)
-		cErr := fh.Close()
-		if wErr != nil || cErr != nil {
-			_ = root.Remove(tmp)
-			return uai.IOError("write manifest file "+f.name, wErr)
-		}
-		if err := root.Rename(tmp, f.name); err != nil {
-			_ = root.Remove(tmp)
-			return uai.IOError("commit manifest file "+f.name, err)
+		if err := safefs.WriteFileAtomic(root, f.name, f.data, 0o644, true, ""); err != nil {
+			return err
 		}
 	}
 	return nil

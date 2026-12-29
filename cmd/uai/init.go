@@ -1,9 +1,9 @@
 package main
 
 import (
-	"crypto/rand"
-	"errors"
 	"fmt"
+	"go/format"
+	"go/token"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/fmind/uai"
+	"github.com/fmind/uai/internal/safefs"
 )
 
 var projectNameRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$`)
@@ -65,7 +66,10 @@ func scaffoldProject(opts initOptions) (initReceipt, error) {
 		specOps = ops
 	}
 
-	files := renderProjectFiles(name, mod, tmpl, baseURL, specOps)
+	files, err := renderProjectFiles(name, mod, tmpl, baseURL, specOps)
+	if err != nil {
+		return initReceipt{}, err
+	}
 	if err := writeScaffoldFiles(dir, files, opts.Force); err != nil {
 		return initReceipt{}, err
 	}
@@ -84,7 +88,7 @@ func scaffoldProject(opts initOptions) (initReceipt, error) {
 	}, nil
 }
 
-func renderProjectFiles(name, mod, tmpl, baseURL string, specOps []openAPIOp) map[string]string {
+func renderProjectFiles(name, mod, tmpl, baseURL string, specOps []openAPIOp) (map[string]string, error) {
 	files := map[string]string{
 		"go.mod": renderGoMod(mod),
 		"skills/" + name + "/SKILL.md": fmt.Sprintf(
@@ -98,7 +102,11 @@ func renderProjectFiles(name, mod, tmpl, baseURL string, specOps []openAPIOp) ma
 	}
 	switch {
 	case len(specOps) > 0:
-		files["main.go"] = renderOpenAPIMain(name, baseURL, specOps)
+		mainSrc, err := renderOpenAPIMain(name, baseURL, specOps)
+		if err != nil {
+			return nil, err
+		}
+		files["main.go"] = mainSrc
 		files["main_test.go"] = renderMinimalTest(name)
 	case tmpl == "local":
 		files["main.go"] = renderLocalMain(name)
@@ -111,7 +119,16 @@ func renderProjectFiles(name, mod, tmpl, baseURL string, specOps []openAPIOp) ma
 		files["main.go"] = renderMinimalMain(name)
 		files["main_test.go"] = renderMinimalTest(name)
 	}
-	return files
+	for k, src := range files {
+		if strings.HasSuffix(k, ".go") {
+			formatted, err := format.Source([]byte(src))
+			if err != nil {
+				return nil, uai.RuntimeError("format generated Go file "+k, err)
+			}
+			files[k] = string(formatted)
+		}
+	}
+	return files, nil
 }
 
 func renderGoMod(mod string) string {
@@ -134,7 +151,7 @@ import (
 var skillFS embed.FS
 
 //go:embed prompts
-var promptsFS embed.FS
+var promptFS embed.FS
 
 type pingIn struct {
 	Query string `+"`json:\"q,omitzero\" jsonschema:\"Optional greeting message\" uai:\"default=hello\"`"+`
@@ -148,10 +165,10 @@ type pingOut struct {
 func buildApp() *uai.App {
 	app := uai.NewApp(%q, "0.1.0", "Universal Agentic Interface for %s")
 	app.SkillFS = skillFS
-	app.PromptsFS = promptsFS
+	app.PromptFS = promptFS
 	app.Groups = map[string]string{"items": "Inspect %s items"}
 
-	_ = uai.HandleRead(app, uai.OpSpec[pingIn, pingOut]{
+	uai.MustHandleRead(app, uai.OpSpec[pingIn, pingOut]{
 		ID:             "items.ping",
 		Summary:        "Verify service connectivity and echo input",
 		HTTPPath:       "/v1/ping",
@@ -185,7 +202,7 @@ import (
 var skillFS embed.FS
 
 //go:embed prompts
-var promptsFS embed.FS
+var promptFS embed.FS
 
 type statusIn struct {
 	Target string `+"`json:\"target,omitzero\" jsonschema:\"Local target name\" uai:\"default=default\"`"+`
@@ -199,13 +216,12 @@ type statusOut struct {
 func buildApp() *uai.App {
 	app := uai.NewApp(%q, "0.1.0", "Local Universal Agentic Interface for %s")
 	app.SkillFS = skillFS
-	app.PromptsFS = promptsFS
+	app.PromptFS = promptFS
 
-	_ = uai.Handle(app, uai.OpSpec[statusIn, statusOut]{
-		ID:          "local.status",
-		Summary:     "Check local tool status",
-		HTTPPath:    "/v1/status",
-		Annotations: uai.LocalReadOnlyAnnotations(),
+	uai.MustHandleLocalRead(app, uai.OpSpec[statusIn, statusOut]{
+		ID:       "local.status",
+		Summary:  "Check local tool status",
+		HTTPPath: "/v1/status",
 	}, func(_ context.Context, in statusIn) (statusOut, error) {
 		return statusOut{Target: in.Target, Ready: true}, nil
 	})
@@ -219,7 +235,7 @@ func main() {
 }
 
 func renderSDKClient(name string) string {
-	pkg := strings.ReplaceAll(name, "-", "")
+	pkg := sanitizeGoPackageName(name)
 	return fmt.Sprintf(`// Package %s provides a pure Go SDK free of CLI or MCP transport bloat.
 package %s
 
@@ -232,7 +248,7 @@ import (
 var SkillFS embed.FS
 
 //go:embed prompts
-var PromptsFS embed.FS
+var PromptFS embed.FS
 
 // GetInput identifies a record to inspect.
 type GetInput struct {
@@ -273,8 +289,8 @@ func buildApp() *uai.App {
 	client := sdk.NewClient()
 	app := uai.NewApp(%q, "0.1.0", "Universal Agentic Interface for %s")
 	app.SkillFS = sdk.SkillFS
-	app.PromptsFS = sdk.PromptsFS
-	_ = uai.HandleRead(app, uai.OpSpec[sdk.GetInput, sdk.Record]{
+	app.PromptFS = sdk.PromptFS
+	uai.MustHandleRead(app, uai.OpSpec[sdk.GetInput, sdk.Record]{
 		ID:             "records.get",
 		Summary:        "Fetch one record by ID",
 		HTTPPath:       "/v1/records/{id}",
@@ -361,49 +377,20 @@ func writeScaffoldFiles(dir string, files map[string]string, force bool) error {
 
 	for _, rel := range keys {
 		osRel := filepath.FromSlash(rel)
-		if parent := filepath.Dir(osRel); parent != "." && parent != "" {
-			if err := root.MkdirAll(parent, 0o750); err != nil {
-				return uai.IOError("create project subdirectory", err)
-			}
-		}
-		if err := writeScaffoldFile(root, osRel, []byte(files[rel]), force); err != nil {
+		if err := safefs.WriteFileAtomic(root, osRel, []byte(files[rel]), 0o644, force, "file already exists: "+osRel+" (pass --force to overwrite)"); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func writeScaffoldFile(root *os.Root, osRel string, data []byte, force bool) error {
-	if !force {
-		f, err := root.OpenFile(osRel, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err != nil {
-			if os.IsExist(err) {
-				return uai.ConflictError("file already exists: " + osRel + " (pass --force to overwrite)")
-			}
-			return uai.IOError("create file "+osRel, err)
-		}
-		_, wErr := f.Write(data)
-		cErr := f.Close()
-		if wErr != nil || cErr != nil {
-			_ = root.Remove(osRel)
-			return uai.IOError("write file "+osRel, errors.Join(wErr, cErr))
-		}
-		return nil
+func sanitizeGoPackageName(name string) string {
+	pkg := strings.ReplaceAll(strings.ToLower(name), "-", "")
+	if pkg == "" || (pkg[0] >= '0' && pkg[0] <= '9') {
+		pkg = "pkg" + pkg
 	}
-	tmp := filepath.Join(filepath.Dir(osRel), ".uai-init-"+rand.Text())
-	f, err := root.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-	if err != nil {
-		return uai.IOError("create temporary file", err)
+	if token.Lookup(pkg).IsKeyword() {
+		pkg += "sdk"
 	}
-	_, wErr := f.Write(data)
-	cErr := f.Close()
-	if wErr != nil || cErr != nil {
-		_ = root.Remove(tmp)
-		return uai.IOError("write file "+osRel, errors.Join(wErr, cErr))
-	}
-	if err := root.Rename(tmp, osRel); err != nil {
-		_ = root.Remove(tmp)
-		return uai.IOError("commit file "+osRel, err)
-	}
-	return nil
+	return pkg
 }

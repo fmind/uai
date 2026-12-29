@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/fmind/uai"
 	"github.com/fmind/uai/logx"
@@ -35,6 +36,10 @@ type Resolver struct {
 	AllowStdinFor string
 	Redactor      *logx.Redactor
 	LookupEnv     func(string) (string, bool)
+
+	stdinOnce sync.Once
+	stdinVal  string
+	stdinErr  error
 }
 
 // Get resolves name according to Resolver precedence. When found, the value is
@@ -75,13 +80,15 @@ func (r *Resolver) Get(ctx context.Context, name string) (string, bool, error) {
 		if r.Stdin == nil {
 			return "", false, uai.AuthError("stdin secret reader is not configured", "pipe secret to stdin or set "+cleaned)
 		}
-		val, err := readBoundedSecret(r.Stdin)
-		if err != nil {
-			return "", false, err
+		r.stdinOnce.Do(func() {
+			r.stdinVal, r.stdinErr = readBoundedSecret(r.Stdin)
+		})
+		if r.stdinErr != nil {
+			return "", false, r.stdinErr
 		}
-		if val != "" {
-			r.register(val)
-			return val, true, nil
+		if r.stdinVal != "" {
+			r.register(r.stdinVal)
+			return r.stdinVal, true, nil
 		}
 	}
 	return "", false, nil

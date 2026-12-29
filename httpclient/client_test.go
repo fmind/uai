@@ -24,6 +24,11 @@ func TestClientValidationRedirectsAndRetries(t *testing.T) {
 	if err := httpclient.ValidateIP(netip.MustParseAddr("fe80::1%eth0"), false); err == nil {
 		t.Fatal("expected zoned IP rejection")
 	}
+	for _, blocked := range []string{"::169.254.169.254", "::ffff:0:127.0.0.1", "fec0::1", "192.0.0.1", "192.88.99.1", "2001:2::1", "2001:10::1", "2001:20::1"} {
+		if err := httpclient.ValidateIP(netip.MustParseAddr(blocked), false); err == nil {
+			t.Fatalf("expected RFC 6890 / translation IP %s to be blocked", blocked)
+		}
+	}
 
 	var attempts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -50,12 +55,12 @@ func TestClientValidationRedirectsAndRetries(t *testing.T) {
 
 	u, _ := url.Parse(srv.URL)
 	hc, err := httpclient.New(httpclient.Config{
-		AllowedHosts:            []string{u.Hostname()},
-		AllowedPathPrefixes:     []string{"/api/"},
-		AllowLoopbackForTesting: true,
-		AllowHTTPForTesting:     true,
-		MaxRetries:              2,
-		MaxRetrySleep:           2 * time.Second,
+		AllowedHosts:        []string{u.Hostname()},
+		AllowedPathPrefixes: []string{"/api/"},
+		AllowLoopback:       true,
+		AllowInsecureHTTP:   true,
+		MaxRetries:          2,
+		MaxRetrySleep:       2 * time.Second,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -118,6 +123,8 @@ func TestClientValidationRedirectsAndRetries(t *testing.T) {
 		"https://api.example.com/v1/../admin",
 		"https://api.example.com/v1-other/x",
 		"https://api.example.com/v1/%2e%2e/admin",
+		"https://api.example.com/v1/%252fadmin",
+		"https://api.example.com/v1/a%00b",
 		"https://api.example.com/v1/a;b",
 	} {
 		if _, err := strict.ValidateURL(bad); err == nil {
@@ -206,8 +213,8 @@ func TestOriginClientJSONVerbsTraceparentAndStreamingDownload(t *testing.T) {
 		SecretName: "DEMO_KEY",
 		AuthHeader: "X-API-KEY",
 	}, func(cfg *httpclient.Config) {
-		cfg.AllowLoopbackForTesting = true
-		cfg.AllowHTTPForTesting = true
+		cfg.AllowLoopback = true
+		cfg.AllowInsecureHTTP = true
 	})
 	if err != nil {
 		t.Fatalf("NewForOrigin error = %v", err)
@@ -231,6 +238,17 @@ func TestOriginClientJSONVerbsTraceparentAndStreamingDownload(t *testing.T) {
 	}
 	if _, err := hc.DeleteJSON(ctx, srv.URL+"/v1/items", nil, &out); err != nil || out["method"] != http.MethodDelete {
 		t.Fatalf("DeleteJSON failed: err=%v out=%v", err, out)
+	}
+
+	// AllowPublicHTTPS + Origin SecretName fails closed.
+	if _, err := httpclient.NewForOrigin(uai.Origin{
+		Name:       "bad",
+		BaseURL:    "https://api.example.com/v1",
+		SecretName: "SECRET_KEY",
+	}, func(cfg *httpclient.Config) {
+		cfg.AllowPublicHTTPS = true
+	}); err == nil {
+		t.Fatal("expected AllowPublicHTTPS + SecretName to fail closed")
 	}
 
 	dir := t.TempDir()

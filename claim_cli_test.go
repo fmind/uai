@@ -14,8 +14,7 @@ import (
 	"github.com/fmind/go-claims"
 
 	"github.com/fmind/uai"
-	"github.com/fmind/uai/runner"
-	"github.com/fmind/uai/transport/cli"
+	"github.com/fmind/uai/cli"
 )
 
 var modCLI = claims.Module{
@@ -47,7 +46,7 @@ func buildTestCLIApp(t *testing.T) *uai.App {
 	app.SkillFS = fstest.MapFS{
 		"skills/demo-cli/SKILL.md": {Data: []byte("---\nname: demo-cli\ndescription: Demo skill.\n---\n# Demo\n")},
 	}
-	app.PromptsFS = fstest.MapFS{
+	app.PromptFS = fstest.MapFS{
 		"prompts/audit.md": {Data: []byte("---\nname: audit\ntitle: Audit\ndescription: Audit item\noperations:\n  - items.search\narguments:\n  - name: query\n    description: Query\n    required: true\n---\nSearch {{.query}}\n")},
 	}
 
@@ -57,7 +56,7 @@ func buildTestCLIApp(t *testing.T) *uai.App {
 		CLIPath:        []string{"items", "search"},
 		HTTPMethod:     "GET",
 		HTTPPath:       "/v1/items",
-		Annotations:    uai.ReadOnlyAnnotations(),
+		Annotations:    uai.ReadOnly(),
 		SupportsFields: true,
 		KeepRequired:   []string{"id"},
 	}, func(_ context.Context, in searchIn) (uai.Page[item], error) {
@@ -87,7 +86,7 @@ func buildTestCLIApp(t *testing.T) *uai.App {
 		CLIPath:     []string{"items", "delete"},
 		HTTPMethod:  "DELETE",
 		HTTPPath:    "/v1/items/{id}",
-		Annotations: uai.MutatingAnnotations(true, true),
+		Annotations: uai.Mutating().AsDestructive().AsIdempotent(),
 		DryRun: func(_ context.Context, in deleteIn) (uai.DryRunResult, error) {
 			return uai.DryRunResult{
 				DryRun:         true,
@@ -116,7 +115,7 @@ func TestCLIJSONDefaultAndStreams(t *testing.T) {
 
 		c.Step("Emit compact deterministic JSON on stdout by default, plus --pretty and --format text", func() {
 			var out, errBuf bytes.Buffer
-			code := runner.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--q", "dvf", "--fields", "title"}, runner.IO{
+			code := cli.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--q", "dvf", "--fields", "title"}, cli.IO{
 				Stdout:    &out,
 				Stderr:    &errBuf,
 				ConfigDir: cfgDir,
@@ -134,12 +133,12 @@ func TestCLIJSONDefaultAndStreams(t *testing.T) {
 
 			// --pretty indents cleanly; --format text renders table safely.
 			out.Reset()
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "--pretty", "items", "search", "--q", "dvf"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "--pretty", "items", "search", "--q", "dvf"}, cli.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
 			if code != uai.ExitOK || !strings.Contains(out.String(), "\n  \"items\"") {
 				c.Fatalf("expected pretty JSON, code=%d out=%s", code, out.String())
 			}
 			out.Reset()
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "--format", "text", "items", "search", "--q", "dvf"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "--format", "text", "items", "search", "--q", "dvf"}, cli.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
 			if code != uai.ExitOK || !strings.Contains(out.String(), "first dvf") {
 				c.Fatalf("expected text table output, code=%d out=%s", code, out.String())
 			}
@@ -148,7 +147,7 @@ func TestCLIJSONDefaultAndStreams(t *testing.T) {
 
 		c.Step("Stream NDJSON with --jsonl --all-pages --max-pages and emit semantic error envelopes on stderr", func() {
 			var out, errBuf bytes.Buffer
-			code := runner.Execute(t.Context(), app, []string{"demo-cli", "--jsonl", "items", "search", "--q", "dvf", "--all-pages", "--max-pages", "5"}, runner.IO{
+			code := cli.Execute(t.Context(), app, []string{"demo-cli", "--jsonl", "items", "search", "--q", "dvf", "--all-pages", "--max-pages", "5"}, cli.IO{
 				Stdout:    &out,
 				Stderr:    &errBuf,
 				ConfigDir: cfgDir,
@@ -164,7 +163,7 @@ func TestCLIJSONDefaultAndStreams(t *testing.T) {
 			// --max-pages 1 caps pagination to the first page and emits a stderr notice.
 			out.Reset()
 			errBuf.Reset()
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "--jsonl", "items", "search", "--q", "dvf", "--all-pages", "--max-pages", "1"}, runner.IO{
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "--jsonl", "items", "search", "--q", "dvf", "--all-pages", "--max-pages", "1"}, cli.IO{
 				Stdout:    &out,
 				Stderr:    &errBuf,
 				ConfigDir: cfgDir,
@@ -174,15 +173,15 @@ func TestCLIJSONDefaultAndStreams(t *testing.T) {
 			}
 
 			// EPIPE maps to exit 0 cleanly without error output.
-			rt := &runner.Runtime{App: app, Stderr: &errBuf, Redactor: nil}
-			if epCode := runner.MapExitError(t.Context(), rt, syscall.EPIPE); epCode != uai.ExitOK {
+			rt := &cli.Runtime{App: app, Stderr: &errBuf, Redactor: nil}
+			if epCode := cli.MapExitError(t.Context(), rt, syscall.EPIPE); epCode != uai.ExitOK {
 				c.Fatalf("expected EPIPE -> exit 0, got %d", epCode)
 			}
 
 			// Not-found failure exits 5 with empty stdout and JSON error envelope on stderr.
 			out.Reset()
 			errBuf.Reset()
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--q", "dvf", "--cursor", "bad"}, runner.IO{
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--q", "dvf", "--cursor", "bad"}, cli.IO{
 				Stdout:    &out,
 				Stderr:    &errBuf,
 				ConfigDir: cfgDir,
@@ -213,17 +212,17 @@ func TestCLISchemaInputAndConfigSafety(t *testing.T) {
 
 		c.Step("Inspect schema catalog and operation tri-schema, plus skill and prompt subcommands", func() {
 			var out, errBuf bytes.Buffer
-			code := runner.Execute(t.Context(), app, []string{"demo-cli", "schema", "items.delete"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			code := cli.Execute(t.Context(), app, []string{"demo-cli", "schema", "items.delete"}, cli.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
 			if code != uai.ExitOK || !strings.Contains(out.String(), `"dry_run_schema"`) || !strings.Contains(out.String(), `"input_schema"`) {
 				c.Fatalf("schema op failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
 			}
 			out.Reset()
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "skill", "check"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "skill", "check"}, cli.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
 			if code != uai.ExitOK || !strings.Contains(out.String(), `"ok":true`) {
 				c.Fatalf("skill check failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
 			}
 			out.Reset()
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "prompt", "render", "audit", "--arg", "query=dvf", "--raw"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "prompt", "render", "audit", "--arg", "query=dvf", "--raw"}, cli.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
 			if code != uai.ExitOK || strings.TrimSpace(out.String()) != "Search dvf" {
 				c.Fatalf("prompt render failed: code=%d out=%q err=%s", code, out.String(), errBuf.String())
 			}
@@ -234,7 +233,7 @@ func TestCLISchemaInputAndConfigSafety(t *testing.T) {
 			// --input JSON AST merges with explicit flags before schema validation.
 			out.Reset()
 			errBuf.Reset()
-			code := runner.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--input", `{"q":"from-json","limit":1}`, "--q", "flag-wins"}, runner.IO{
+			code := cli.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--input", `{"q":"from-json","limit":1}`, "--q", "flag-wins"}, cli.IO{
 				Stdout:    &out,
 				Stderr:    &errBuf,
 				ConfigDir: cfgDir,
@@ -244,32 +243,32 @@ func TestCLISchemaInputAndConfigSafety(t *testing.T) {
 			}
 
 			// Oversized --input (> 1 MiB) and deep JSON (> 64) fail closed with exit 2.
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--input", `{"q":"` + strings.Repeat("a", cli.MaxInputBytes+10) + `"}`}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--input", `{"q":"` + strings.Repeat("a", cli.MaxInputBytes+10) + `"}`}, cli.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
 			if code != uai.ExitUsage {
 				c.Fatalf("expected exit 2 for oversized --input, got %d", code)
 			}
 			deep := strings.Repeat(`{"a":`, 70) + `1` + strings.Repeat(`}`, 70)
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--input", deep}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--input", deep}, cli.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
 			if code != uai.ExitUsage {
 				c.Fatalf("expected exit 2 for deeply nested --input, got %d", code)
 			}
 
 			// Destructive without --yes fails with exit 2.
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "items", "delete", "--id", "i-1"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "items", "delete", "--id", "i-1"}, cli.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
 			if code != uai.ExitUsage {
 				c.Fatalf("expected exit 2 without --yes, got %d", code)
 			}
 			// --dry-run succeeds and returns DryRunResult.
 			out.Reset()
 			errBuf.Reset()
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "items", "delete", "--input", `{"id":"i-1"}`, "--dry-run"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "items", "delete", "--input", `{"id":"i-1"}`, "--dry-run"}, cli.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
 			if code != uai.ExitOK || !strings.Contains(out.String(), `"dry_run":true`) {
 				c.Fatalf("expected dry-run success, code=%d out=%s err=%s", code, out.String(), errBuf.String())
 			}
 			// --secret-stdin combined with --input - fails closed with exit 2.
 			out.Reset()
 			errBuf.Reset()
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "--secret-stdin", "API_KEY", "items", "search", "--input", "-"}, runner.IO{
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "--secret-stdin", "API_KEY", "items", "search", "--input", "-"}, cli.IO{
 				Stdin:     strings.NewReader(`{"q":"dvf"}`),
 				Stdout:    &out,
 				Stderr:    &errBuf,
@@ -281,7 +280,7 @@ func TestCLISchemaInputAndConfigSafety(t *testing.T) {
 			// Unknown command MUST exit 2 with usage_error envelope (never exit 0).
 			out.Reset()
 			errBuf.Reset()
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "nonexistent"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "nonexistent"}, cli.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
 			if code != uai.ExitUsage || !strings.Contains(errBuf.String(), `"usage_error"`) {
 				c.Fatalf("expected exit 2 on unknown command, got code=%d stderr=%s", code, errBuf.String())
 			}
@@ -289,7 +288,7 @@ func TestCLISchemaInputAndConfigSafety(t *testing.T) {
 			// --input null with a flag MUST fail cleanly with exit 2 (never nil-map panic).
 			out.Reset()
 			errBuf.Reset()
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--input", "null", "--q", "dvf"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--input", "null", "--q", "dvf"}, cli.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
 			if code != uai.ExitUsage {
 				c.Fatalf("expected exit 2 on --input null, got code=%d stderr=%s", code, errBuf.String())
 			}
@@ -297,14 +296,14 @@ func TestCLISchemaInputAndConfigSafety(t *testing.T) {
 			// Unexpected positional arguments MUST fail with exit 2.
 			out.Reset()
 			errBuf.Reset()
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--q", "dvf", "stray-arg"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "items", "search", "--q", "dvf", "stray-arg"}, cli.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
 			if code != uai.ExitUsage {
 				c.Fatalf("expected exit 2 on stray positional arg, got code=%d stderr=%s", code, errBuf.String())
 			}
 
 			// Non-field, non-paged op hides irrelevant --fields and --all-pages flags in --help.
 			out.Reset()
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "items", "delete", "--help"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "items", "delete", "--help"}, cli.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
 			if code != uai.ExitOK || strings.Contains(out.String(), "--fields") || strings.Contains(out.String(), "--all-pages") {
 				c.Fatalf("expected non-field/non-paged op --help to hide irrelevant flags: %s", out.String())
 			}
@@ -314,7 +313,7 @@ func TestCLISchemaInputAndConfigSafety(t *testing.T) {
 			if err := os.WriteFile(badCfg, []byte("a: &x 1\nb: *x\n"), 0o600); err != nil {
 				c.Fatal(err)
 			}
-			code = runner.Execute(t.Context(), app, []string{"demo-cli", "--config", badCfg, "schema"}, runner.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
+			code = cli.Execute(t.Context(), app, []string{"demo-cli", "--config", badCfg, "schema"}, cli.IO{Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir}, cli.NewSurface())
 			if code != uai.ExitUsage {
 				c.Fatalf("expected YAML alias rejection on explicit --config, got %d", code)
 			}

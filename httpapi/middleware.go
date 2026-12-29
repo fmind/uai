@@ -21,12 +21,16 @@ import (
 // MaxIdempotencyKeyBytes caps Idempotency-Key header length.
 const MaxIdempotencyKeyBytes = 256
 
+// DefaultMaxIdempotencyBytes caps total buffered body bytes in MemoryIdempotencyStore.
+const DefaultMaxIdempotencyBytes int64 = 64 << 20
+
 // IdempotencyEntry stores a cached write response tied to a body SHA-256 digest.
 type IdempotencyEntry struct {
-	BodySHA256 string
-	Status     int
-	Body       []byte
-	ExpiresAt  time.Time
+	BodySHA256     string
+	Status         int
+	Body           []byte
+	PrivateNoStore bool
+	ExpiresAt      time.Time
 }
 
 // IdempotencyStore persists principal-scoped Idempotency-Key records.
@@ -38,10 +42,16 @@ type IdempotencyStore interface {
 // MemoryIdempotencyStore is a bounded single-instance in-memory IdempotencyStore.
 // Multi-replica deployments must supply a shared backing IdempotencyStore.
 type MemoryIdempotencyStore struct {
-	mu         sync.Mutex
-	maxEntries int
-	ttl        time.Duration
-	entries    map[string]IdempotencyEntry
+	mu                   sync.Mutex
+	maxEntries           int
+	maxPerPrincipal      int
+	maxTotalBytes        int64
+	maxBytesPerPrincipal int64
+	ttl                  time.Duration
+	totalBytes           int64
+	entries              map[string]IdempotencyEntry
+	principalCounts      map[string]int
+	principalBytes       map[string]int64
 }
 
 // NewMemoryIdempotencyStore creates a bounded in-memory IdempotencyStore.
@@ -52,10 +62,21 @@ func NewMemoryIdempotencyStore(maxEntries int, ttl time.Duration) *MemoryIdempot
 	if ttl <= 0 {
 		ttl = 10 * time.Minute
 	}
+	perPrincipal := maxEntries
+	maxBytesPerPrincipal := DefaultMaxIdempotencyBytes
+	if maxEntries >= 4 {
+		perPrincipal = max(1, maxEntries/4)
+		maxBytesPerPrincipal = max(1, DefaultMaxIdempotencyBytes/4)
+	}
 	return &MemoryIdempotencyStore{
-		maxEntries: maxEntries,
-		ttl:        ttl,
-		entries:    make(map[string]IdempotencyEntry),
+		maxEntries:           maxEntries,
+		maxPerPrincipal:      perPrincipal,
+		maxTotalBytes:        DefaultMaxIdempotencyBytes,
+		maxBytesPerPrincipal: maxBytesPerPrincipal,
+		ttl:                  ttl,
+		entries:              make(map[string]IdempotencyEntry),
+		principalCounts:      make(map[string]int),
+		principalBytes:       make(map[string]int64),
 	}
 }
 
@@ -68,30 +89,77 @@ func (m *MemoryIdempotencyStore) Lookup(_ context.Context, scopedKey string) (Id
 		return IdempotencyEntry{}, false, nil
 	}
 	if time.Now().After(e.ExpiresAt) {
-		delete(m.entries, scopedKey)
+		m.deleteLocked(scopedKey)
 		return IdempotencyEntry{}, false, nil
 	}
 	return e, true, nil
 }
 
-// Store saves entry under scopedKey while enforcing TTL and maxEntries bounds.
+// Store saves entry under scopedKey while enforcing TTL, per-principal entry
+// and byte caps, and global total entry and byte ceilings.
 func (m *MemoryIdempotencyStore) Store(_ context.Context, scopedKey string, entry IdempotencyEntry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
-	if len(m.entries) >= m.maxEntries {
-		for k, v := range m.entries {
-			if now.After(v.ExpiresAt) {
-				delete(m.entries, k)
-			}
-		}
-		if len(m.entries) >= m.maxEntries {
-			return uai.RateLimitedError("idempotency cache capacity reached", time.Second)
-		}
+	principal := principalFromScopedKey(scopedKey)
+	entryBytes := int64(len(entry.Body))
+	if _, exists := m.entries[scopedKey]; exists {
+		m.deleteLocked(scopedKey)
+	}
+	if m.wouldExceedLimitsLocked(principal, entryBytes) {
+		m.sweepExpiredLocked(now)
+	}
+	if m.wouldExceedLimitsLocked(principal, entryBytes) {
+		return uai.RateLimitedError("idempotency cache capacity reached", time.Second)
 	}
 	entry.ExpiresAt = now.Add(m.ttl)
 	m.entries[scopedKey] = entry
+	m.principalCounts[principal]++
+	m.principalBytes[principal] += entryBytes
+	m.totalBytes += entryBytes
 	return nil
+}
+
+func (m *MemoryIdempotencyStore) wouldExceedLimitsLocked(principal string, entryBytes int64) bool {
+	return len(m.entries) >= m.maxEntries ||
+		m.principalCounts[principal] >= m.maxPerPrincipal ||
+		m.totalBytes+entryBytes > m.maxTotalBytes ||
+		m.principalBytes[principal]+entryBytes > m.maxBytesPerPrincipal
+}
+
+func (m *MemoryIdempotencyStore) sweepExpiredLocked(now time.Time) {
+	for k, v := range m.entries {
+		if now.After(v.ExpiresAt) {
+			m.deleteLocked(k)
+		}
+	}
+}
+
+func (m *MemoryIdempotencyStore) deleteLocked(scopedKey string) {
+	old, ok := m.entries[scopedKey]
+	if !ok {
+		return
+	}
+	delete(m.entries, scopedKey)
+	oldBytes := int64(len(old.Body))
+	m.totalBytes = max(0, m.totalBytes-oldBytes)
+	principal := principalFromScopedKey(scopedKey)
+	if m.principalCounts[principal] > 1 {
+		m.principalCounts[principal]--
+		m.principalBytes[principal] = max(0, m.principalBytes[principal]-oldBytes)
+	} else {
+		delete(m.principalCounts, principal)
+		delete(m.principalBytes, principal)
+	}
+}
+
+func principalFromScopedKey(scopedKey string) string {
+	var parts []string
+	if err := json.Unmarshal([]byte(scopedKey), &parts); err == nil && len(parts) > 0 {
+		return parts[0]
+	}
+	p, _, _ := strings.Cut(scopedKey, "\x00")
+	return p
 }
 
 // RateLimitInfo describes the IETF RateLimit and RateLimit-Policy header values.
@@ -176,10 +244,25 @@ func (m *MemoryRateLimiter) ensureCapacityLocked(now time.Time) bool {
 	return len(m.buckets) < m.maxBuckets
 }
 
+func (s *server) preAuthRateLimitMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		subject := "ip:" + httpsec.ClientIP(r, s.cfg.TrustedProxies)
+		info, ok := s.cfg.PreAuthRateLimiter.Allow(r.Context(), subject)
+		w.Header().Set("Ratelimit-Policy", fmt.Sprintf(`"preauth";q=%d;w=%d`, info.Limit, info.WindowSecs))
+		w.Header().Set("Ratelimit", fmt.Sprintf(`"preauth";r=%d;t=%d`, info.Remaining, info.ResetSecs))
+		if !ok {
+			w.Header().Set("Retry-After", strconv.Itoa(info.ResetSecs))
+			s.writeProblem(w, uai.RateLimitedError("rate limit exceeded", time.Duration(info.ResetSecs)*time.Second))
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *server) rateLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		subject := httpsec.ClientIP(r, s.cfg.TrustedProxies)
-		if p, ok := principalFromContext(r.Context()); ok && p.ID != "" {
+		if p, ok := httpsec.PrincipalFromContext(r.Context()); ok && p.ID != "" {
 			subject = "principal:" + p.ID
 		}
 		info, ok := s.cfg.RateLimiter.Allow(r.Context(), subject)
@@ -224,10 +307,12 @@ func (s *server) idempotencyMiddleware(next http.Handler) http.Handler {
 		rec := &captureWriter{ResponseWriter: w, status: http.StatusOK}
 		next.ServeHTTP(rec, r)
 		if rec.status >= 200 && rec.status < 300 {
+			privateNoStore := strings.Contains(strings.ToLower(w.Header().Get("Cache-Control")), "no-store")
 			if storeErr := s.cfg.IdempotencyStore.Store(r.Context(), scopedKey, IdempotencyEntry{
-				BodySHA256: bodyHash,
-				Status:     rec.status,
-				Body:       rec.buf.Bytes(),
+				BodySHA256:     bodyHash,
+				Status:         rec.status,
+				Body:           rec.buf.Bytes(),
+				PrivateNoStore: privateNoStore,
 			}); storeErr != nil && s.cfg.Logger != nil {
 				s.cfg.Logger.ErrorContext(r.Context(), "persist idempotency entry failed", "err", storeErr)
 			}
@@ -248,13 +333,16 @@ func (s *server) prepareIdempotencyRequest(w http.ResponseWriter, r *http.Reques
 		return "", "", err
 	}
 	r.Body = io.NopCloser(bytes.NewReader(rawBody))
-	sum := sha256.Sum256(rawBody)
+	hasher := sha256.New()
+	_, _ = hasher.Write(rawBody)
+	q := r.URL.Query()
+	_, _ = hasher.Write([]byte("\x00fields=" + strings.TrimSpace(q.Get("fields")) + "\x00max_bytes=" + strings.TrimSpace(q.Get("max_bytes"))))
 	principalID := "anonymous"
-	if p, ok := principalFromContext(r.Context()); ok && p.ID != "" {
+	if p, ok := httpsec.PrincipalFromContext(r.Context()); ok && p.ID != "" {
 		principalID = p.ID
 	}
-	scopedKey = encodeIdempotencyKey(principalID, r.Method, r.URL.Path, strings.TrimSpace(r.URL.Query().Get("fields")), key)
-	return scopedKey, hex.EncodeToString(sum[:]), nil
+	scopedKey = encodeIdempotencyKey(principalID, r.Method, r.URL.Path, key)
+	return scopedKey, hex.EncodeToString(hasher.Sum(nil)), nil
 }
 
 func (s *server) replayIdempotencyEntry(w http.ResponseWriter, entry IdempotencyEntry, bodyHash string) {
@@ -262,15 +350,18 @@ func (s *server) replayIdempotencyEntry(w http.ResponseWriter, entry Idempotency
 		s.writeProblem(w, uai.ConflictError("Idempotency-Key reused with different request payload"))
 		return
 	}
+	if entry.PrivateNoStore {
+		httpsec.SetPrivateNoStore(w)
+	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(entry.Status)
 	_, _ = w.Write(entry.Body)
 }
 
-func encodeIdempotencyKey(principal, method, reqPath, fields, key string) string {
-	b, err := json.Marshal([]string{principal, method, reqPath, fields, key})
+func encodeIdempotencyKey(principal, method, reqPath, key string) string {
+	b, err := json.Marshal([]string{principal, method, reqPath, key})
 	if err != nil {
-		return principal + "\x00" + method + "\x00" + reqPath + "\x00" + fields + "\x00" + key
+		return principal + "\x00" + method + "\x00" + reqPath + "\x00" + key
 	}
 	return string(b)
 }

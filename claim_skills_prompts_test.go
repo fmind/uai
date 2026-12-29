@@ -163,7 +163,7 @@ func TestPromptValidateAndSafeRender(t *testing.T) {
 				ID:          "datasets.get",
 				Summary:     "Fetch dataset metadata",
 				CLIPath:     []string{"datasets", "get"},
-				Annotations: uai.ReadOnlyAnnotations(),
+				Annotations: uai.ReadOnly(),
 			}, func(_ context.Context, _ in) (out, error) { return out{OK: true}, nil }); err != nil {
 				c.Fatal(err)
 			}
@@ -288,18 +288,33 @@ func TestManifestDeterministicGeneration(t *testing.T) {
 			if err := manifest.VerifyPluginJSON([]byte(`{"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json","name":"valid-name","extra":true}`)); err == nil {
 				c.Fatal("expected plugin.json unknown property rejection")
 			}
+			if err := manifest.VerifyPluginJSON([]byte(`{"$schema":"https://agent-plugins.org/schemas/1.1.0/plugin.schema.json","name":"valid-name","version":123}`)); err == nil {
+				c.Fatal("expected plugin.json wrong type rejection")
+			}
 			badMCPs := []string{
 				`{"mcpServers":{"x":{"type":"stdio","command":"tool","args":["mcp","stdio"]}}}`,
 				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"sh","args":["-c","evil"]}}}`,
+				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"python3","args":["-c","evil"]}}}`,
+				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"${PLUGIN_ROOT}/../../evil","args":[]}}}`,
 				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"npx","args":["-y","unpinned"]}}}`,
 				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"tool","args":["mcp","stdio","--allow-mutations"]}}}`,
+				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"tool","args":["mcp","http","--allow-unauthenticated"]}}}`,
+				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"tool","args":["mcp","http","--listen",":8080"]}}}`,
 				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"tool","args":["${PLUGIN_ROOT}/../escape"]}}}`,
 				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"tool","args":["mcp","stdio"],"env":{"API_KEY":"hardcoded"}}}}`,
+				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"tool","args":["mcp","stdio"],"env":{"API_KEY":"${A}hardcoded${B}"}}}}`,
+				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"stdio","command":"tool","args":["mcp","stdio"],"env":{"LD_PRELOAD":"${EVIL}"}}}}`,
+				`{"$schema":"https://agent-plugins.org/schemas/1.1.0/mcp.schema.json","mcpServers":{"x":{"type":"streamable-http","url":"http://insecure.example.com/mcp"}}}`,
 			}
 			for _, raw := range badMCPs {
 				if err := manifest.VerifyMCPJSON([]byte(raw)); err == nil {
 					c.Fatalf("expected VerifyMCPJSON to reject %s", raw)
 				}
+			}
+			upperApp := uai.NewApp("demo", "0.1.0", "demo")
+			upperApp.Repository = "https://github.com/Owner/MyRepo.git"
+			if got := manifest.DefaultServerName(upperApp); got != "io.github.owner/myrepo" {
+				c.Fatalf("DefaultServerName() = %q, want io.github.owner/myrepo", got)
 			}
 			if err := manifest.VerifyServerJSON([]byte(`{"$schema":"https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json","name":"badname","version":"0.1.0"}`)); err == nil {
 				c.Fatal("expected VerifyServerJSON to reject invalid reverse-DNS name")

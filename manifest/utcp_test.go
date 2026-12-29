@@ -1,4 +1,4 @@
-package utcp_test
+package manifest_test
 
 import (
 	"context"
@@ -9,10 +9,10 @@ import (
 	"testing"
 
 	"github.com/fmind/uai"
-	"github.com/fmind/uai/transport/utcp"
+	"github.com/fmind/uai/manifest"
 )
 
-func TestGenerateManualAndHandler(t *testing.T) {
+func TestGenerateUTCPManualAndHandler(t *testing.T) {
 	t.Parallel()
 
 	type getIn struct {
@@ -38,16 +38,15 @@ func TestGenerateManualAndHandler(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := uai.Handle(app, uai.OpSpec[getIn, getOut]{
-		ID:          "local.inspect",
-		Summary:     "Inspect local item",
-		Annotations: uai.LocalReadOnlyAnnotations(),
+	if err := uai.HandleLocalRead(app, uai.OpSpec[getIn, getOut]{
+		ID:      "local.inspect",
+		Summary: "Inspect local item",
 	}, func(_ context.Context, in getIn) (getOut, error) {
 		return getOut(in), nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := uai.HandleWrite(app, false, false, uai.OpSpec[writeIn, writeOut]{
+	if err := uai.HandleWrite(app, uai.OpSpec[writeIn, writeOut]{
 		ID:       "items.create",
 		Summary:  "Create an item",
 		HTTPPath: "/v1/items",
@@ -58,15 +57,15 @@ func TestGenerateManualAndHandler(t *testing.T) {
 	}
 
 	// Read-only default hides mutating ops and projects both HTTP and local CLI call templates.
-	raw, err := utcp.GenerateManual(app, "https://api.example.com", false)
+	raw, err := manifest.GenerateUTCPManual(app, "https://api.example.com", false)
 	if err != nil {
-		t.Fatalf("GenerateManual error = %v", err)
+		t.Fatalf("GenerateUTCPManual error = %v", err)
 	}
-	var manual utcp.Manual
+	var manual manifest.UTCPManual
 	if err := json.Unmarshal(raw, &manual); err != nil {
 		t.Fatalf("unmarshal manual: %v", err)
 	}
-	if manual.UTCPVersion != utcp.UTCPVersion || len(manual.Tools) != 2 {
+	if manual.UTCPVersion != manifest.UTCPVersion || len(manual.Tools) != 2 {
 		t.Fatalf("unexpected read-only manual: %+v", manual)
 	}
 	if manual.Tools[0].ToolCallTemplate.CallTemplateType != "http" || manual.Tools[0].ToolCallTemplate.URL != "https://api.example.com/v1/items/{id}" {
@@ -77,9 +76,9 @@ func TestGenerateManualAndHandler(t *testing.T) {
 	}
 
 	// AllowMutations exposes POST op with application/json Content-Type.
-	h, err := utcp.Handler(app, "https://api.example.com", true)
+	h, err := manifest.UTCPHandler(app, "https://api.example.com", true)
 	if err != nil {
-		t.Fatalf("Handler error = %v", err)
+		t.Fatalf("UTCPHandler error = %v", err)
 	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1/.well-known/utcp", http.NoBody))

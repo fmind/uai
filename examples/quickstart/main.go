@@ -1,5 +1,5 @@
-// Command quickstart is a minimal 40-line UAI adapter projecting one typed
-// Go operation across CLI, MCP (stdio + Streamable HTTP), HTTP api-agent
+// Command quickstart is a minimal UAI adapter projecting one typed Go
+// operation across CLI, MCP (stdio + Streamable HTTP), HTTP api-agent
 // (OpenAPI 3.1.0, /llms.txt, .well-known), HTTP api-native, UTCP, and Skills.
 package main
 
@@ -33,13 +33,13 @@ func buildApp() *uai.App {
 	app.SkillFS = skillFS
 	app.Groups = map[string]string{"forecast": "Query weather forecasts"}
 
-	_ = uai.HandleRead(app, uai.OpSpec[forecastIn, forecastOut]{
+	uai.MustHandleRead(app, uai.OpSpec[forecastIn, forecastOut]{
 		ID:             "forecast.get",
 		Summary:        "Get a bounded city forecast",
 		HTTPPath:       "/v1/forecast/{city}",
 		SupportsFields: true,
 		KeepRequired:   []string{"city"},
-		Examples:       []uai.Example{{Name: "paris", Input: map[string]any{"city": "Paris", "days": 3}}},
+		Examples:       []uai.Example{{Name: "paris", Input: forecastIn{City: "Paris", Days: 3}}},
 	}, func(_ context.Context, in forecastIn) (forecastOut, error) {
 		return forecastOut{
 			City:     in.City,

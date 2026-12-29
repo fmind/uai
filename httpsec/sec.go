@@ -1,6 +1,6 @@
-// Package httpsec provides shared fail-closed HTTP security middlewares used
-// across transport/mcp, transport/httpapi, transport/proxy, and custom UAI
-// protocol surfaces.
+// Package httpsec provides shared fail-closed HTTP security middlewares,
+// unified OAuth 2.1 JWT/JWKS authentication, and shared ServerConfig used
+// across mcp, httpapi, and custom UAI protocol surfaces.
 package httpsec
 
 import (
@@ -22,11 +22,27 @@ import (
 // DefaultLoopbackHosts is the default Host allowlist for local servers.
 var DefaultLoopbackHosts = []string{"127.0.0.1", "localhost", "::1"}
 
-// GuardOptions configures Host, Origin, and explicit cross-origin allowlists
-// for GuardHostAndOriginWithOptions.
+// GuardOptions configures Host, Origin, optional public URL scheme, and
+// explicit cross-origin allowlists for GuardHostAndOriginWithOptions and Harden.
 type GuardOptions struct {
 	AllowedHosts   []string
 	AllowedOrigins []string
+	PublicURL      string
+}
+
+// Harden wraps next with UAI's canonical 4-layer HTTP security stack:
+// baseline security headers -> W3C traceparent -> Host/Origin/CORS guard ->
+// compressed-body rejection.
+func Harden(opts GuardOptions, next http.Handler) http.Handler {
+	effectiveHosts := AutoAllowPublicHost(opts.AllowedHosts, opts.PublicURL)
+	h := RejectCompressed(next)
+	h = GuardHostAndOriginWithOptions(GuardOptions{
+		AllowedHosts:   effectiveHosts,
+		AllowedOrigins: opts.AllowedOrigins,
+		PublicURL:      opts.PublicURL,
+	}, h)
+	h = PropagateTraceparent(h)
+	return BaselineHeadersMiddleware(h)
 }
 
 // ApplyBaselineHeaders sets baseline defense-in-depth HTTP security headers.
@@ -65,6 +81,7 @@ func GuardHostAndOrigin(allowedHosts []string, next http.Handler) http.Handler {
 func GuardHostAndOriginWithOptions(opts GuardOptions, next http.Handler) http.Handler {
 	hosts := normalizeHosts(opts.AllowedHosts)
 	trustedOrigins := normalizeOrigins(opts.AllowedOrigins)
+	publicScheme := extractPublicScheme(opts.PublicURL)
 	cop := http.NewCrossOriginProtection()
 	for _, orig := range trustedOrigins {
 		_ = cop.AddTrustedOrigin(orig)
@@ -84,7 +101,7 @@ func GuardHostAndOriginWithOptions(opts GuardOptions, next http.Handler) http.Ha
 			}
 		}
 		if origin != "" && !trustedOrigin {
-			if !isSameOriginHeader(origin, r, hosts) {
+			if !isSameOriginHeader(origin, r, hosts, publicScheme) {
 				http.Error(w, "Cross-origin request rejected", http.StatusForbidden)
 				return
 			}
@@ -343,7 +360,7 @@ func canonicalOrigin(raw string) (string, bool) {
 	if scheme != "http" && scheme != "https" {
 		return "", false
 	}
-	return scheme + "://" + normalizeHostPort(u.Host, scheme), true
+	return scheme + "://" + formatOriginHost(u.Host, scheme), true
 }
 
 func matchesTrustedOrigin(origin string, trusted []string) bool {
@@ -354,7 +371,7 @@ func matchesTrustedOrigin(origin string, trusted []string) bool {
 	return ok && slices.Contains(trusted, norm)
 }
 
-func isSameOriginHeader(origin string, r *http.Request, allowedHosts []string) bool {
+func isSameOriginHeader(origin string, r *http.Request, allowedHosts []string, publicScheme string) bool {
 	if strings.EqualFold(origin, "null") {
 		return false
 	}
@@ -376,17 +393,39 @@ func isSameOriginHeader(origin string, r *http.Request, allowedHosts []string) b
 	if !slices.Contains(allowedHosts, originHost) {
 		return false
 	}
-	return normalizeHostPort(u.Host, scheme) == normalizeHostPort(r.Host, requestScheme(r))
+	reqScheme := requestScheme(r, publicScheme)
+	if r.TLS == nil && publicScheme == "https" && scheme == "https" {
+		return formatOriginHost(u.Host, "https") == formatOriginHost(r.Host, "https")
+	}
+	if scheme != reqScheme {
+		return false
+	}
+	return formatOriginHost(u.Host, scheme) == formatOriginHost(r.Host, reqScheme)
 }
 
-func requestScheme(r *http.Request) string {
+func requestScheme(r *http.Request, publicScheme string) string {
 	if r.TLS != nil {
+		return "https"
+	}
+	if publicScheme == "https" && !IsLoopbackListen(r.Host) {
 		return "https"
 	}
 	return "http"
 }
 
-func normalizeHostPort(hostPort, scheme string) string {
+func extractPublicScheme(publicURL string) string {
+	pub := strings.TrimSpace(publicURL)
+	if pub == "" {
+		return ""
+	}
+	u, err := url.Parse(pub)
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(u.Scheme)
+}
+
+func formatOriginHost(hostPort, scheme string) string {
 	trimmed := strings.TrimSpace(hostPort)
 	host, port, err := net.SplitHostPort(trimmed)
 	if err != nil {
@@ -394,14 +433,14 @@ func normalizeHostPort(hostPort, scheme string) string {
 		port = ""
 	}
 	host = strings.ToLower(strings.Trim(host, "[]"))
-	if port == "" {
-		if scheme == "https" {
-			port = "443"
-		} else {
-			port = "80"
+	isDefaultPort := port == "" || (scheme == "https" && port == "443") || (scheme == "http" && port == "80")
+	if isDefaultPort {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
 		}
+		return host
 	}
-	return host + ":" + port
+	return net.JoinHostPort(host, port)
 }
 
 func isValidTraceparent(tp string) bool {

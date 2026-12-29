@@ -47,25 +47,33 @@ var (
 	prefixBenchV4    = netip.MustParsePrefix("198.18.0.0/15")
 	prefixThisNet    = netip.MustParsePrefix("0.0.0.0/8")
 	prefixReservedV4 = netip.MustParsePrefix("240.0.0.0/4")
+	prefixIETFProto  = netip.MustParsePrefix("192.0.0.0/24")
+	prefix6to4Relay  = netip.MustParsePrefix("192.88.99.0/24")
 	prefixDocV6      = netip.MustParsePrefix("2001:db8::/32")
 	prefixDiscardV6  = netip.MustParsePrefix("100::/64")
+	prefixCompatV6   = netip.MustParsePrefix("::/96")
+	prefixTransV6    = netip.MustParsePrefix("::ffff:0:0:0/96")
+	prefixSiteLocal  = netip.MustParsePrefix("fec0::/10")
+	prefixBenchV6    = netip.MustParsePrefix("2001:2::/48")
+	prefixOrchidV6   = netip.MustParsePrefix("2001:10::/28")
+	prefixOrchid2V6  = netip.MustParsePrefix("2001:20::/28")
 	addrAWSMetadata  = netip.MustParseAddr("fd00:ec2::254")
 )
 
 // Config configures a hardened outbound HTTP Client.
 type Config struct {
-	AllowedHosts            []string
-	AllowedHostSuffixes     []string
-	AllowPublicHTTPS        bool
-	AllowedPathPrefixes     []string
-	AllowLoopbackForTesting bool
-	AllowHTTPForTesting     bool
-	Timeout                 time.Duration
-	MaxResponseBytes        int64
-	MaxRetries              int
-	MaxRetrySleep           time.Duration
-	UserAgent               string
-	Logger                  *slog.Logger
+	AllowedHosts        []string
+	AllowedHostSuffixes []string
+	AllowPublicHTTPS    bool
+	AllowedPathPrefixes []string
+	AllowLoopback       bool
+	AllowInsecureHTTP   bool
+	Timeout             time.Duration
+	MaxResponseBytes    int64
+	MaxRetries          int
+	MaxRetrySleep       time.Duration
+	UserAgent           string
+	Logger              *slog.Logger
 }
 
 // Client is a hardened outbound HTTP client enforcing SSRF and budget bounds.
@@ -96,6 +104,9 @@ func NewForOrigin(orig uai.Origin, customize ...func(*Config)) (*Client, error) 
 		if fn != nil {
 			fn(&cfg)
 		}
+	}
+	if cfg.AllowPublicHTTPS && orig.SecretName != "" {
+		return nil, uai.UsageError("AllowPublicHTTPS cannot be combined with an origin SecretName")
 	}
 	c, err := New(cfg)
 	if err != nil {
@@ -202,8 +213,16 @@ func ValidateIP(addr netip.Addr, allowLoopback bool) error {
 		prefixBenchV4.Contains(addr) ||
 		prefixThisNet.Contains(addr) ||
 		prefixReservedV4.Contains(addr) ||
+		prefixIETFProto.Contains(addr) ||
+		prefix6to4Relay.Contains(addr) ||
 		prefixDocV6.Contains(addr) ||
-		prefixDiscardV6.Contains(addr) {
+		prefixDiscardV6.Contains(addr) ||
+		prefixCompatV6.Contains(addr) ||
+		prefixTransV6.Contains(addr) ||
+		prefixSiteLocal.Contains(addr) ||
+		prefixBenchV6.Contains(addr) ||
+		prefixOrchidV6.Contains(addr) ||
+		prefixOrchid2V6.Contains(addr) {
 		return uai.UsageError("target IP address is in a blocked range")
 	}
 	return nil
@@ -221,11 +240,11 @@ func (c *Client) ValidateURL(rawURL string) (*url.URL, error) {
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
 	case "https":
-		if p := u.Port(); p != "" && p != "443" && !c.cfg.AllowHTTPForTesting {
+		if p := u.Port(); p != "" && p != "443" && !c.cfg.AllowInsecureHTTP {
 			return nil, uai.UsageError("non-443 HTTPS ports are forbidden")
 		}
 	case "http":
-		if !c.cfg.AllowHTTPForTesting {
+		if !c.cfg.AllowInsecureHTTP {
 			return nil, uai.UsageError("plain HTTP is forbidden; HTTPS is required")
 		}
 	default:
@@ -245,10 +264,13 @@ func (c *Client) ValidateURL(rawURL string) (*url.URL, error) {
 
 func validateURLPathAllowed(u *url.URL, prefixes []string) error {
 	rawEscaped := strings.ToLower(u.EscapedPath())
-	for _, bad := range []string{"..", "%2e", "%2f", "%5c", `\`, ";", "%3b"} {
+	for _, bad := range []string{"..", "%2e", "%2f", "%5c", "%25", `\`, ";", "%3b", "%00", "%7f"} {
 		if strings.Contains(rawEscaped, bad) {
 			return uai.UsageError("upstream URL path contains disallowed traversal or encoding")
 		}
+	}
+	if hasEncodedControlByte(rawEscaped) {
+		return uai.UsageError("upstream URL path contains percent-encoded control bytes")
 	}
 	for _, r := range u.Path {
 		if r < 0x20 || r == 0x7F || r == '\\' || r == ';' {
@@ -263,6 +285,22 @@ func validateURLPathAllowed(u *url.URL, prefixes []string) error {
 		}
 	}
 	return uai.UsageError("upstream path is outside allowed prefixes")
+}
+
+func hasEncodedControlByte(lower string) bool {
+	for i := 0; i+2 < len(lower); i++ {
+		if lower[i] != '%' {
+			continue
+		}
+		if (lower[i+1] == '0' || lower[i+1] == '1') && isHexDigit(lower[i+2]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isHexDigit(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
 }
 
 // Response holds a bounded, decompressed upstream HTTP response.
@@ -281,12 +319,12 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (Response, error) {
 	if _, err := c.ValidateURL(req.URL.String()); err != nil {
 		return Response{}, err
 	}
-	if c.cfg.AllowPublicHTTPS && hasSensitiveRequestHeader(req.Header) {
-		return Response{}, uai.UsageError("credential headers are forbidden when AllowPublicHTTPS is enabled")
-	}
 	req = req.Clone(ctx)
 	if err := c.injectOriginAuth(ctx, req); err != nil {
 		return Response{}, err
+	}
+	if c.cfg.AllowPublicHTTPS && hasSensitiveRequestHeader(req.Header) {
+		return Response{}, uai.UsageError("credential headers are forbidden when AllowPublicHTTPS is enabled")
 	}
 	if tp := uai.TraceparentFromContext(ctx); tp != "" && req.Header.Get("Traceparent") == "" {
 		req.Header.Set("Traceparent", tp)
@@ -588,7 +626,7 @@ func (c *Client) pinnedDialContext(ctx context.Context, network, addr string) (n
 	}
 	var valid []netip.Addr
 	for _, ip := range ips {
-		if err := ValidateIP(ip, c.cfg.AllowLoopbackForTesting); err != nil {
+		if err := ValidateIP(ip, c.cfg.AllowLoopback); err != nil {
 			return nil, err
 		}
 		valid = append(valid, ip.Unmap())

@@ -11,7 +11,7 @@ import (
 	"testing"
 
 	"github.com/fmind/uai"
-	"github.com/fmind/uai/transport/httpapi"
+	"github.com/fmind/uai/httpapi"
 )
 
 func TestCheckCommandBinaryDirAndURL(t *testing.T) {
@@ -52,7 +52,9 @@ func TestCheckCommandBinaryDirAndURL(t *testing.T) {
 
 	// 2. Live --url conformance against an api-agent server with --allow-loopback.
 	app := uai.NewApp("url-demo", "0.1.0", "URL check demo")
-	h, err := httpapi.NewHandler(app, httpapi.Config{PublicURL: "http://127.0.0.1"})
+	h, err := httpapi.NewHandler(app, httpapi.Config{
+		PublicURL: "http://127.0.0.1",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,6 +73,7 @@ func TestCheckCommandBinaryDirAndURL(t *testing.T) {
 		{"uai", "check", "--dir", repoDir, "--format", "xml"},
 		{"uai", "check", "--bin", "/nonexistent/binary"},
 		{"uai", "check", "--url", ts.URL, "--allow-loopback", "--bearer-env", "UAI_MISSING_BEARER_TEST_ENV"},
+		{"uai", "check", "--url", "http://example.com", "--allow-loopback"},
 	} {
 		out.Reset()
 		errBuf.Reset()

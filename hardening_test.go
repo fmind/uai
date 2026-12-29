@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/fmind/uai"
-	"github.com/fmind/uai/runner"
+	"github.com/fmind/uai/cli"
 )
 
 func TestAdversarialCoreHardening(t *testing.T) {
@@ -32,7 +34,7 @@ func TestAdversarialCoreHardening(t *testing.T) {
 		CLIPath:     []string{"filter", "run"},
 		HTTPMethod:  http.MethodPost,
 		HTTPPath:    "/v1/filter",
-		Annotations: uai.ReadOnlyAnnotations(),
+		Annotations: uai.ReadOnly(),
 	}, func(_ context.Context, _ recFilter) (okOut, error) {
 		return okOut{OK: true}, nil
 	}); err == nil || !strings.Contains(err.Error(), "cycle") {
@@ -51,7 +53,7 @@ func TestAdversarialCoreHardening(t *testing.T) {
 		CLIPath:     []string{"bad", "batch"},
 		HTTPMethod:  http.MethodPost,
 		HTTPPath:    "/v1/bad",
-		Annotations: uai.ReadOnlyAnnotations(),
+		Annotations: uai.ReadOnly(),
 	}, func(_ context.Context, _ batchSecretIn) (okOut, error) {
 		return okOut{OK: true}, nil
 	}); err == nil {
@@ -89,31 +91,32 @@ func TestAdversarialCoreHardening(t *testing.T) {
 	if _, err := uai.WriteFileConfined(dir, "sub/data.bin", "application/octet-stream", strings.NewReader("world"), 1024, true); err != nil {
 		t.Fatalf("atomic overwrite failed: %v", err)
 	}
-	// Intra-root symlink directory is rejected.
+	// Intra-root symlink directory and `..` symlink traversal bypass are rejected.
 	if err := os.Symlink("sub", filepath.Join(dir, "linkdir")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := uai.WriteFileConfined(dir, "linkdir/pwn.bin", "application/octet-stream", strings.NewReader("x"), 1024, false); err == nil {
-		t.Fatal("expected intra-root directory symlink to be rejected")
+	for _, badRel := range []string{"linkdir/pwn.bin", "linkdir/../pwn.bin"} {
+		if _, err := uai.WriteFileConfined(dir, badRel, "application/octet-stream", strings.NewReader("x"), 1024, false); err == nil {
+			t.Fatalf("expected symlink path %q to be rejected", badRel)
+		}
 	}
 
-	// Register one valid op on a clean app so runner.Execute validates app cleanly and honors NO_COLOR / --color flags.
+	// Register valid op and verify NO_COLOR=1 suppresses ANSI color on real --format text output (not --help).
 	cleanApp := uai.NewApp("clean", "0.1.0", "Clean app")
-	type pingIn struct{}
-	if err := uai.Handle(cleanApp, uai.OpSpec[pingIn, okOut]{
-		ID:          "ping.run",
-		Summary:     "Ping",
-		CLIPath:     []string{"ping", "run"},
-		HTTPMethod:  http.MethodGet,
-		HTTPPath:    "/v1/ping",
-		Annotations: uai.ReadOnlyAnnotations(),
-	}, func(_ context.Context, _ pingIn) (okOut, error) {
-		return okOut{OK: true}, nil
+	type pingIn struct {
+		Count *int `json:"count,omitzero" uai:"enum=1|2|7;default=7"`
+	}
+	if err := uai.HandleRead(cleanApp, uai.OpSpec[pingIn, okOut]{
+		ID:       "ping.run",
+		Summary:  "Ping",
+		HTTPPath: "/v1/ping",
+	}, func(_ context.Context, in pingIn) (okOut, error) {
+		return okOut{OK: in.Count != nil && *in.Count == 7}, nil
 	}); err != nil {
 		t.Fatal(err)
 	}
 	var out, errBuf bytes.Buffer
-	code := runner.Execute(t.Context(), cleanApp, []string{"clean", "--format", "text", "--color", "never", "--help"}, runner.IO{
+	code := cli.Execute(t.Context(), cleanApp, []string{"clean", "--format", "text", "ping", "run"}, cli.IO{
 		Stdout:    &out,
 		Stderr:    &errBuf,
 		ConfigDir: t.TempDir(),
@@ -123,8 +126,86 @@ func TestAdversarialCoreHardening(t *testing.T) {
 			}
 			return "", false
 		},
-	})
-	if code != uai.ExitOK {
-		t.Fatalf("runner color check failed: %d err=%s", code, errBuf.String())
+	}, cli.NewSurface())
+	if code != uai.ExitOK || strings.Contains(out.String(), "\x1b[") || !strings.Contains(out.String(), "true") {
+		t.Fatalf("runner NO_COLOR text output failed: code=%d out=%q err=%s", code, out.String(), errBuf.String())
+	}
+
+	// Mutating op with HTTPPath and HTTPMethod GET fails closed; omitted HTTPMethod on mutating op defaults to POST; negative MaxResponseBytes fails.
+	badMutApp := uai.NewApp("badmut", "0.1.0", "Bad mutating GET")
+	if err := uai.Handle(badMutApp, uai.OpSpec[pingIn, okOut]{
+		ID:          "items.badget",
+		Summary:     "Mutating GET",
+		HTTPMethod:  http.MethodGet,
+		HTTPPath:    "/v1/bad",
+		Annotations: uai.Mutating().AsDestructive(),
+	}, func(_ context.Context, _ pingIn) (okOut, error) { return okOut{OK: true}, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := badMutApp.Validate(); err == nil {
+		t.Fatal("expected App.Validate to reject mutating operation on HTTP GET")
+	}
+	postDefaultApp := uai.NewApp("postdef", "0.1.0", "POST default")
+	if err := uai.Handle(postDefaultApp, uai.OpSpec[pingIn, okOut]{
+		ID:          "items.create",
+		Summary:     "Create item",
+		HTTPPath:    "/v1/items",
+		Annotations: uai.Mutating(),
+	}, func(_ context.Context, _ pingIn) (okOut, error) { return okOut{OK: true}, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if op, ok := postDefaultApp.Operation("items.create"); !ok || op.HTTPMethod() != http.MethodPost {
+		t.Fatalf("expected mutating op with omitted HTTPMethod to default to POST, got %+v", op)
+	}
+	if err := uai.HandleRead(postDefaultApp, uai.OpSpec[pingIn, okOut]{
+		ID:               "items.neg",
+		Summary:          "Negative max bytes",
+		MaxResponseBytes: -1,
+	}, func(_ context.Context, _ pingIn) (okOut, error) { return okOut{OK: true}, nil }); err == nil {
+		t.Fatal("expected negative MaxResponseBytes to fail registration")
+	}
+}
+
+type raceSecretLookup struct{}
+
+func (raceSecretLookup) Get(_ context.Context, _ string) (string, bool, error) {
+	return "top-secret", true, nil
+}
+
+func (raceSecretLookup) Require(_ context.Context, _ string) (string, error) {
+	return "top-secret", nil
+}
+
+func TestOpInvokeResponseMetaConcurrentRaceSafety(t *testing.T) {
+	t.Parallel()
+
+	type in struct{}
+	type out struct {
+		OK bool `json:"ok"`
+	}
+	app := uai.NewApp("race-meta", "0.1.0", "Race safety")
+	if err := uai.HandleRead(app, uai.OpSpec[in, out]{
+		ID:      "items.get",
+		Summary: "Concurrent secret lookup and metadata write",
+	}, func(ctx context.Context, _ in) (out, error) {
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() {
+				if sec := uai.SecretsFromContext(ctx); sec != nil {
+					_, _, _ = sec.Get(ctx, "KEY")
+				}
+				uai.SetResponseMeta(ctx, uai.ResponseMeta{ETag: `"e1"`, CacheMaxAge: time.Minute})
+			})
+		}
+		wg.Wait()
+		return out{OK: true}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	op, _ := app.Operation("items.get")
+	ctx := uai.WithSecrets(t.Context(), raceSecretLookup{})
+	res, err := op.Invoke(ctx, map[string]any{}, uai.InvokeOptions{})
+	if err != nil || !res.Meta.Authenticated {
+		t.Fatalf("expected Authenticated=true preserved under concurrent SetResponseMeta, meta=%+v err=%v", res.Meta, err)
 	}
 }

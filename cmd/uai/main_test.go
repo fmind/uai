@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"go/parser"
+	"go/token"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,15 +41,20 @@ func TestInitMinimalSDKLocalAndOpenAPI(t *testing.T) {
 		}
 	}
 
-	// OpenAPI JSON scaffolding.
+	// OpenAPI JSON scaffolding: verify backtick code-injection neutralization, duplicate opID resolution, and valid Go AST.
 	specFile := filepath.Join(t.TempDir(), "openapi.json")
 	spec := `{
 		"openapi": "3.1.0",
 		"servers": [{"url": "https://petstore.example.com"}],
 		"paths": {
+			"/v1/pets": {
+				"get": {
+					"summary": "List pets",
+					"parameters": [{"name": "2fa_filter", "in": "query", "description": "evil ` + "`" + `; os.Exit(99) // ` + "`" + `"}]
+				}
+			},
 			"/v1/pets/{id}": {
 				"get": {
-					"operationId": "pets.get",
 					"summary": "Get pet by ID",
 					"parameters": [{"name": "id", "in": "path", "required": true, "description": "Pet ID"}]
 				},
@@ -69,8 +76,26 @@ func TestInitMinimalSDKLocalAndOpenAPI(t *testing.T) {
 		t.Fatalf("init --from-openapi failed: code=%d err=%s", code, errBuf.String())
 	}
 	mainSrc, err := os.ReadFile(filepath.Join(oaDir, "main.go"))
-	if err != nil || !strings.Contains(string(mainSrc), `"pets.get"`) || !strings.Contains(string(mainSrc), `"pets.delete"`) {
+	if err != nil || !strings.Contains(string(mainSrc), `"v1.pets.get"`) || !strings.Contains(string(mainSrc), `"v1.pets.get.by.id"`) || !strings.Contains(string(mainSrc), `"pets.delete"`) {
 		t.Fatalf("unexpected OpenAPI-generated main.go: err=%v src=%s", err, mainSrc)
+	}
+	if _, err := parser.ParseFile(token.NewFileSet(), "main.go", mainSrc, parser.AllErrors); err != nil {
+		t.Fatalf("generated OpenAPI main.go failed Go parser validation: %v\n%s", err, mainSrc)
+	}
+
+	// Digit-prefixed project name in SDK template produces valid Go package declaration.
+	numDir := filepath.Join(t.TempDir(), "2fa-tool")
+	out.Reset()
+	errBuf.Reset()
+	if code := run(t.Context(), []string{"uai", "init", "2fa-tool", "--dir", numDir, "--template", "sdk"}, &out, &errBuf); code != uai.ExitOK {
+		t.Fatalf("init 2fa-tool sdk failed: code=%d err=%s", code, errBuf.String())
+	}
+	clientSrc, err := os.ReadFile(filepath.Join(numDir, "client.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parser.ParseFile(token.NewFileSet(), "client.go", clientSrc, parser.AllErrors); err != nil {
+		t.Fatalf("generated digit-prefixed SDK client.go failed Go parser validation: %v\n%s", err, clientSrc)
 	}
 
 	// Invalid inputs fail with usage_error exit 2.
@@ -85,5 +110,12 @@ func TestInitMinimalSDKLocalAndOpenAPI(t *testing.T) {
 		if code := run(t.Context(), bad, &out, &errBuf); code != uai.ExitUsage {
 			t.Fatalf("expected exit 2 for %v, got %d (%s)", bad, code, errBuf.String())
 		}
+	}
+
+	// Verify covcheck subcommand is mounted and exposes --claims flag.
+	out.Reset()
+	errBuf.Reset()
+	if code := run(t.Context(), []string{"uai", "covcheck", "--help"}, &out, &errBuf); code != uai.ExitOK || !strings.Contains(out.String(), "--claims") {
+		t.Fatalf("expected covcheck --help to expose --claims, code=%d out=%s err=%s", code, out.String(), errBuf.String())
 	}
 }

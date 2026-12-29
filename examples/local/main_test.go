@@ -6,7 +6,7 @@ import (
 	"testing"
 
 	"github.com/fmind/uai"
-	"github.com/fmind/uai/runner"
+	"github.com/fmind/uai/cli"
 	"github.com/fmind/uai/surfaces"
 	"github.com/fmind/uai/uaitest"
 )
@@ -19,7 +19,7 @@ func TestLocalNonHTTPAdapter(t *testing.T) {
 
 	// Verify closed-world annotations (OpenWorld: false) and UTCP CLI templates.
 	op, ok := app.Operation("notes.list")
-	if !ok || op.Annotations.OpenWorld {
+	if !ok || op.Annotations().OpenWorld {
 		t.Fatalf("expected closed-world OpenWorld=false annotation, got %+v", op)
 	}
 
@@ -28,7 +28,7 @@ func TestLocalNonHTTPAdapter(t *testing.T) {
 	runCLI := func(args ...string) int {
 		out.Reset()
 		errBuf.Reset()
-		return surfaces.Execute(t.Context(), app, append([]string{"notes"}, args...), runner.IO{
+		return surfaces.Execute(t.Context(), app, append([]string{"notes"}, args...), cli.IO{
 			Stdin:     strings.NewReader(""),
 			Stdout:    &out,
 			Stderr:    &errBuf,

@@ -115,7 +115,7 @@ func TestCoreReservedRootCommands(t *testing.T) {
 	modCore.Test(t, claims.Spec{
 		ID:          "CORE-RESERVED-CMDS",
 		Title:       "Reserved top-level protocol commands are immutable and matched case-insensitively",
-		Description: "UAI reserves protocol namespaces at the CLI root so domain operations never shadow mcp, api, skill, prompt, schema, completion, help, or version.",
+		Description: "UAI reserves protocol namespaces at the CLI root so domain operations never shadow api, completion, help, manifest, mcp, prompt, schema, skill, utcp, or version.",
 		Tags:        []string{"core", "cli"},
 	}, func(c *claims.C) {
 		c.Step("Verify reserved root list is sorted and defensive", func() {
@@ -239,7 +239,7 @@ func TestCoreTriSchemaCompiler(t *testing.T) {
 			mwRan := false
 			app := uai.NewApp("precision-demo", "0.1.0", "precision")
 			app.Use(func(next uai.OpInvoker) uai.OpInvoker {
-				return func(ctx context.Context, op *uai.Operation, rawInput any, opts uai.InvokeOptions) (any, uai.ResponseMeta, error) {
+				return func(ctx context.Context, op *uai.Operation, rawInput any, opts uai.InvokeOptions) (uai.InvokeResult, error) {
 					mwRan = true
 					return next(ctx, op, rawInput, opts)
 				}
@@ -254,11 +254,11 @@ func TestCoreTriSchemaCompiler(t *testing.T) {
 				c.Fatal(err)
 			}
 			op, _ := app.Operation("records.get")
-			got, _, err := op.Invoke(t.Context(), map[string]any{"snowflake": exactSnowflake}, uai.InvokeOptions{MaxResponseBytes: 128 << 10})
+			got, err := op.Invoke(t.Context(), map[string]any{"snowflake": exactSnowflake}, uai.InvokeOptions{MaxResponseBytes: 128 << 10})
 			if err != nil {
 				c.Fatalf("expected raised max_bytes=128KiB and defaults to succeed, got %v", err)
 			}
-			rawGot, mErr := json.Marshal(got)
+			rawGot, mErr := got.MarshalJSONBytes()
 			if mErr != nil {
 				c.Fatal(mErr)
 			}
@@ -266,7 +266,7 @@ func TestCoreTriSchemaCompiler(t *testing.T) {
 				c.Fatalf("expected middleware, exact int64, and defaults applied: mw=%v raw=%s", mwRan, rawGot[:min(200, len(rawGot))])
 			}
 			// Requesting above hard MaxResponseBytesCeiling fails closed.
-			if _, _, err := op.Invoke(t.Context(), map[string]any{"snowflake": exactSnowflake}, uai.InvokeOptions{MaxResponseBytes: uai.MaxResponseBytesCeiling + 1}); err == nil {
+			if _, err := op.Invoke(t.Context(), map[string]any{"snowflake": exactSnowflake}, uai.InvokeOptions{MaxResponseBytes: uai.MaxResponseBytesCeiling + 1}); err == nil {
 				c.Fatal("expected max_bytes above hard ceiling to fail")
 			}
 
@@ -328,7 +328,7 @@ func TestCoreAppValidateFailClosed(t *testing.T) {
 				ID:          "bad.secret",
 				Summary:     "Attempt secret input",
 				CLIPath:     []string{"items", "get"},
-				Annotations: uai.ReadOnlyAnnotations(),
+				Annotations: uai.ReadOnly(),
 			}, func(_ context.Context, _ secretIn) (plainOut, error) {
 				return plainOut{OK: true}, nil
 			})
@@ -343,7 +343,7 @@ func TestCoreAppValidateFailClosed(t *testing.T) {
 				ID:          "bad.cli",
 				Summary:     "Shadow mcp root",
 				CLIPath:     []string{"mcp", "list"},
-				Annotations: uai.ReadOnlyAnnotations(),
+				Annotations: uai.ReadOnly(),
 			}, func(_ context.Context, _ plainIn) (plainOut, error) {
 				return plainOut{OK: true}, nil
 			})
@@ -391,7 +391,7 @@ func TestCoreAppValidateFailClosed(t *testing.T) {
 				CLIPath:     []string{"items", "delete"},
 				HTTPMethod:  http.MethodDelete,
 				HTTPPath:    "/v1/items/{id}",
-				Annotations: uai.MutatingAnnotations(true, true),
+				Annotations: uai.Mutating().AsDestructive().AsIdempotent(),
 				DryRun: func(_ context.Context, in plainIn) (uai.DryRunResult, error) {
 					return uai.DryRunResult{
 						DryRun:         true,
@@ -405,14 +405,14 @@ func TestCoreAppValidateFailClosed(t *testing.T) {
 				c.Fatalf("expected valid app, got regErr=%v valErr=%v", err, app.Validate())
 			}
 			op, _ := app.Operation("items.delete")
-			res, _, err := op.Invoke(t.Context(), map[string]any{"id": "item-1"}, uai.InvokeOptions{DryRun: true})
+			res, err := op.Invoke(t.Context(), map[string]any{"id": "item-1"}, uai.InvokeOptions{DryRun: true})
 			if err != nil {
 				c.Fatalf("DryRun invoke failed: %v", err)
 			}
-			m, ok := res.(map[string]any)
+			m, ok := res.Value.(map[string]any)
 			dryRunFlag, _ := m["dry_run"].(bool)
 			if !ok || !dryRunFlag {
-				c.Fatalf("unexpected dry-run result: %#v", res)
+				c.Fatalf("unexpected dry-run result: %#v", res.Value)
 			}
 			c.Record("dry_run_validated", true)
 		})
@@ -443,7 +443,7 @@ func TestCoreResponseBoundsAndFields(t *testing.T) {
 				ID:               "items.list",
 				Summary:          "List items with byte cap and field projection",
 				CLIPath:          []string{"items", "list"},
-				Annotations:      uai.ReadOnlyAnnotations(),
+				Annotations:      uai.ReadOnly(),
 				SupportsFields:   true,
 				KeepRequired:     []string{"id"},
 				MaxResponseBytes: 350,
@@ -463,20 +463,20 @@ func TestCoreResponseBoundsAndFields(t *testing.T) {
 			op, _ := app.Operation("items.list")
 
 			// Byte budget truncation + Unicode stripping.
-			res, _, err := op.Invoke(t.Context(), map[string]any{}, uai.InvokeOptions{})
+			res, err := op.Invoke(t.Context(), map[string]any{}, uai.InvokeOptions{})
 			if err != nil {
 				c.Fatalf("Invoke() error = %v", err)
 			}
-			raw, err := json.Marshal(res, json.Deterministic(true))
+			raw, err := res.MarshalJSONBytes()
 			if err != nil {
 				c.Fatal(err)
 			}
 			if len(raw) > 350 {
 				c.Fatalf("serialized response %d bytes > 350 byte budget", len(raw))
 			}
-			obj, ok := res.(map[string]any)
+			obj, ok := res.Value.(map[string]any)
 			if !ok {
-				c.Fatalf("expected map response, got %T", res)
+				c.Fatalf("expected map response, got %T", res.Value)
 			}
 			truncatedFlag, _ := obj["truncated"].(bool)
 			if !truncatedFlag {
@@ -487,16 +487,16 @@ func TestCoreResponseBoundsAndFields(t *testing.T) {
 			}
 
 			// Schema-safe --fields projection validates cleanly against OutputSchema!
-			proj, _, err := op.Invoke(t.Context(), map[string]any{}, uai.InvokeOptions{Fields: []string{"title"}, MaxResponseBytes: 4096})
+			proj, err := op.Invoke(t.Context(), map[string]any{}, uai.InvokeOptions{Fields: []string{"title"}, MaxResponseBytes: 4096})
 			if err != nil {
 				c.Fatalf("Invoke(fields) error = %v", err)
 			}
-			if err := op.OutputResolved.Validate(proj); err != nil {
+			if err := op.ValidateOutput(proj.Value); err != nil {
 				c.Fatalf("projected response failed OutputSchema validation: %v", err)
 			}
-			projMap, ok := proj.(map[string]any)
+			projMap, ok := proj.Value.(map[string]any)
 			if !ok {
-				c.Fatalf("expected projected map, got %T", proj)
+				c.Fatalf("expected projected map, got %T", proj.Value)
 			}
 			projItems, ok := projMap["items"].([]any)
 			if !ok || len(projItems) == 0 {
@@ -635,11 +635,11 @@ func TestCoreSecretsLogxAndHTTPClient(t *testing.T) {
 
 			u, _ := url.Parse(srv.URL)
 			hc, err := httpclient.New(httpclient.Config{
-				AllowedHosts:            []string{u.Hostname()},
-				AllowLoopbackForTesting: true,
-				AllowHTTPForTesting:     true,
-				MaxResponseBytes:        256,
-				MaxRetrySleep:           50 * time.Millisecond,
+				AllowedHosts:      []string{u.Hostname()},
+				AllowLoopback:     true,
+				AllowInsecureHTTP: true,
+				MaxResponseBytes:  256,
+				MaxRetrySleep:     50 * time.Millisecond,
 			})
 			if err != nil {
 				c.Fatal(err)

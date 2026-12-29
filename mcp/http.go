@@ -2,19 +2,14 @@ package mcp
 
 import (
 	"context"
-	"crypto"
-	"encoding/json/v2"
 	"fmt"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/golang-jwt/jwt/v5"
 	"github.com/modelcontextprotocol/go-sdk/auth"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
-	"github.com/modelcontextprotocol/go-sdk/oauthex"
 
 	"github.com/fmind/uai"
 	"github.com/fmind/uai/httpsec"
@@ -32,11 +27,12 @@ const (
 
 // Default HTTP MCP operational bounds.
 const (
-	DefaultMaxBodyBytes       int64 = 1 << 20
-	DefaultEventStoreMaxBytes       = 4 << 20
-	DefaultSessionTimeout           = 15 * time.Minute
-	DefaultMaxSessions              = 256
-	DefaultMaxSessionsPerUser       = 8
+	DefaultMaxBodyBytes            int64 = 1 << 20
+	DefaultEventStoreMaxBytes            = 4 << 20
+	DefaultSessionTimeout                = 15 * time.Minute
+	DefaultMaxSessions                   = 256
+	DefaultMaxSessionsPerUser            = 8
+	DefaultMaxConcurrentSSEStreams       = 64
 )
 
 // SessionOwnerStore persists stateful MCP session ownership across replicas.
@@ -50,24 +46,17 @@ type SessionOwnerStore interface {
 
 // HTTPConfig configures the Streamable HTTP handler for an MCP Server.
 type HTTPConfig struct {
-	Mode                    HTTPMode
-	ListenAddr              string
-	AllowedHosts            []string
-	AllowedOrigins          []string
-	PublicURL               string
-	AllowUnauthenticated    bool
-	MaxRequestBodyBytes     int64
-	SessionTimeout          time.Duration
-	MaxSessions             int
-	MaxSessionsPerPrincipal int
-	MultiReplica            bool
-	EventStore              sdkmcp.EventStore
-	SessionStore            SessionOwnerStore
-	TokenVerifier           auth.TokenVerifier
-	RequiredScopes          []string
-	AuthServers             []string
-	ClockSkew               time.Duration
-	PreGuarded              bool
+	httpsec.ServerConfig
+
+	Mode                                HTTPMode
+	SessionTimeout                      time.Duration
+	MaxSessions                         int
+	MaxSessionsPerPrincipal             int
+	MaxConcurrentSSEStreams             int
+	MaxConcurrentSSEStreamsPerPrincipal int
+	MultiReplica                        bool
+	EventStore                          sdkmcp.EventStore
+	SessionStore                        SessionOwnerStore
 }
 
 // NewHTTPHandler constructs a hardened Streamable HTTP handler supporting
@@ -80,22 +69,20 @@ func (s *Server) NewHTTPHandler(cfg HTTPConfig) (http.Handler, error) {
 	}
 	opts, sessions := s.buildStreamableOptions(cfg)
 	sdkHandler := sdkmcp.NewStreamableHTTPHandler(func(_ *http.Request) *sdkmcp.Server { return s.SDK }, opts)
+	streams := newSSEStreamLimiter(cfg.MaxConcurrentSSEStreams, cfg.MaxConcurrentSSEStreamsPerPrincipal)
 
 	var handler http.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		serveMCPHTTP(w, r, cfg, sessions, sdkHandler)
+		s.serveMCPHTTP(w, r, cfg, sessions, streams, sdkHandler)
 	})
-	if cfg.TokenVerifier != nil {
+	if cfg.AuthVerifier != nil {
 		handler = s.wrapBearerAuth(handler, cfg)
 	}
 	if !cfg.PreGuarded {
-		effectiveHosts := httpsec.AutoAllowPublicHost(cfg.AllowedHosts, cfg.PublicURL)
-		handler = httpsec.RejectCompressed(handler)
-		handler = httpsec.GuardHostAndOriginWithOptions(httpsec.GuardOptions{
-			AllowedHosts:   effectiveHosts,
+		handler = httpsec.Harden(httpsec.GuardOptions{
+			AllowedHosts:   cfg.AllowedHosts,
 			AllowedOrigins: cfg.AllowedOrigins,
+			PublicURL:      cfg.PublicURL,
 		}, handler)
-		handler = httpsec.PropagateTraceparent(handler)
-		handler = httpsec.BaselineHeadersMiddleware(handler)
 	}
 	return handler, nil
 }
@@ -107,9 +94,9 @@ func (s *Server) normalizeHTTPConfig(cfg HTTPConfig) (HTTPConfig, error) {
 	if cfg.Mode != ModeStatelessJSON && cfg.Mode != ModeStreamableSSE && cfg.Mode != ModeStateful {
 		return HTTPConfig{}, uai.UsageError(fmt.Sprintf("unsupported MCP HTTP mode %q", cfg.Mode))
 	}
-	if cfg.ListenAddr != "" && !httpsec.IsLoopbackListen(cfg.ListenAddr) && cfg.TokenVerifier == nil {
+	if cfg.ListenAddr != "" && !httpsec.IsLoopbackListen(cfg.ListenAddr) && cfg.AuthVerifier == nil {
 		if !cfg.AllowUnauthenticated || !s.isPublicReadOnlyNoSecrets() {
-			return HTTPConfig{}, uai.AuthError("non-loopback MCP HTTP requires an inbound OAuth 2.1 TokenVerifier", "bind to 127.0.0.1, configure TokenVerifier, or pass --allow-unauthenticated for read-only zero-secret services")
+			return HTTPConfig{}, uai.AuthError("non-loopback MCP HTTP requires an inbound OAuth 2.1 AuthVerifier", "bind to 127.0.0.1, configure AuthVerifier, or pass --allow-unauthenticated for read-only zero-secret services")
 		}
 	}
 	if cfg.Mode == ModeStateful && cfg.MultiReplica && (cfg.EventStore == nil || cfg.SessionStore == nil) {
@@ -127,32 +114,29 @@ func (s *Server) normalizeHTTPConfig(cfg HTTPConfig) (HTTPConfig, error) {
 	if cfg.MaxSessionsPerPrincipal <= 0 {
 		cfg.MaxSessionsPerPrincipal = DefaultMaxSessionsPerUser
 	}
+	if cfg.MaxConcurrentSSEStreams <= 0 {
+		cfg.MaxConcurrentSSEStreams = DefaultMaxConcurrentSSEStreams
+	}
+	if cfg.MaxConcurrentSSEStreamsPerPrincipal <= 0 {
+		cfg.MaxConcurrentSSEStreamsPerPrincipal = max(1, cfg.MaxConcurrentSSEStreams/8)
+	}
 	return cfg, nil
 }
 
 func (s *Server) isPublicReadOnlyNoSecrets() bool {
-	if s.AllowMutations {
-		return false
-	}
-	for _, orig := range s.App.Origins {
-		if orig.SecretName != "" {
-			return false
-		}
-	}
-	for _, op := range s.App.Operations() {
-		if op.Auth.Mode == uai.AuthRequired || len(op.Auth.Secrets) > 0 {
-			return false
-		}
-	}
-	return true
+	return !s.AllowMutations && !s.App.HasDeclaredSecrets()
 }
 
 func (s *Server) buildStreamableOptions(cfg HTTPConfig) (*sdkmcp.StreamableHTTPOptions, *principalSessionGuard) {
+	logger := s.Logger
+	if cfg.Logger != nil {
+		logger = cfg.Logger
+	}
 	opts := &sdkmcp.StreamableHTTPOptions{
 		Stateless:                    cfg.Mode != ModeStateful,
 		JSONResponse:                 cfg.Mode == ModeStatelessJSON,
 		MaxRequestBodyBytes:          cfg.MaxRequestBodyBytes,
-		Logger:                       s.Logger,
+		Logger:                       logger,
 		PropagateRequestCancellation: true,
 	}
 	if cfg.Mode != ModeStateful {
@@ -178,16 +162,66 @@ func (s *Server) buildStreamableOptions(cfg HTTPConfig) (*sdkmcp.StreamableHTTPO
 	}
 }
 
-func serveMCPHTTP(w http.ResponseWriter, r *http.Request, cfg HTTPConfig, sessions *principalSessionGuard, sdkHandler http.Handler) {
-	requireNoStore := cfg.TokenVerifier != nil || strings.Contains(strings.ToLower(w.Header().Get("Cache-Control")), "no-store")
-	if cfg.TokenVerifier != nil {
+type sseStreamLimiter struct {
+	mu         sync.Mutex
+	maxTotal   int
+	maxPerUser int
+	total      int
+	perUser    map[string]int
+}
+
+func newSSEStreamLimiter(maxTotal, maxPerUser int) *sseStreamLimiter {
+	return &sseStreamLimiter{
+		maxTotal:   maxTotal,
+		maxPerUser: maxPerUser,
+		perUser:    make(map[string]int),
+	}
+}
+
+func (l *sseStreamLimiter) acquire(principal string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.total >= l.maxTotal || l.perUser[principal] >= l.maxPerUser {
+		return false
+	}
+	l.total++
+	l.perUser[principal]++
+	return true
+}
+
+func (l *sseStreamLimiter) release(principal string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.total > 0 {
+		l.total--
+	}
+	if l.perUser[principal] > 1 {
+		l.perUser[principal]--
+	} else {
+		delete(l.perUser, principal)
+	}
+}
+
+func (s *Server) serveMCPHTTP(w http.ResponseWriter, r *http.Request, cfg HTTPConfig, sessions *principalSessionGuard, streams *sseStreamLimiter, sdkHandler http.Handler) {
+	principal, hasPrincipal := contextPrincipal(r.Context())
+	requireNoStore := cfg.AuthVerifier != nil || s.AuthEnabled || hasPrincipal || strings.Contains(strings.ToLower(w.Header().Get("Cache-Control")), "no-store")
+	if requireNoStore {
 		httpsec.SetPrivateNoStore(w)
 		r = r.WithContext(withAuthActive(r.Context()))
-	} else if !requireNoStore {
+		w = &noStoreWriter{ResponseWriter: w}
+	} else {
 		w.Header().Set("Cache-Control", "no-cache, no-transform")
 	}
-	if requireNoStore {
-		w = &noStoreWriter{ResponseWriter: w}
+	// Fail closed on RequiredScopes even when AuthVerifier is nil (e.g. external auth middleware).
+	if len(cfg.RequiredScopes) > 0 && cfg.AuthVerifier == nil {
+		if !hasPrincipal {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		if err := httpsec.RequireScopes(principal, cfg.RequiredScopes); err != nil {
+			http.Error(w, "Forbidden", http.StatusForbidden)
+			return
+		}
 	}
 	if cfg.Mode != ModeStateful && r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -195,6 +229,12 @@ func serveMCPHTTP(w http.ResponseWriter, r *http.Request, cfg HTTPConfig, sessio
 		return
 	}
 	if cfg.Mode == ModeStreamableSSE || cfg.Mode == ModeStateful {
+		principalID := callerPrincipal(r.Context())
+		if !streams.acquire(principalID) {
+			http.Error(w, "Too many concurrent MCP streams", http.StatusTooManyRequests)
+			return
+		}
+		defer streams.release(principalID)
 		httpsec.ClearWriteDeadline(w)
 	}
 	if sessions != nil {
@@ -231,132 +271,29 @@ func (s *Server) wrapBearerAuth(next http.Handler, cfg HTTPConfig) http.Handler 
 	if publicURL != "" {
 		metaURL = publicURL + "/.well-known/oauth-protected-resource"
 	}
-	return auth.RequireBearerToken(cfg.TokenVerifier, &auth.RequireBearerTokenOptions{
+	verifier := cfg.AuthVerifier
+	sdkVerifier := func(ctx context.Context, _ string, req *http.Request) (*auth.TokenInfo, error) {
+		p, err := verifier(ctx, req)
+		if err != nil {
+			return nil, auth.ErrInvalidToken
+		}
+		exp := p.Expiration
+		if exp.IsZero() {
+			exp = time.Now().Add(time.Minute)
+		}
+		return &auth.TokenInfo{
+			UserID:     p.ID,
+			Scopes:     p.Scopes,
+			Expiration: exp,
+		}, nil
+	}
+	return auth.RequireBearerToken(sdkVerifier, &auth.RequireBearerTokenOptions{
 		ResourceMetadataURL: metaURL,
 		Scopes:              cfg.RequiredScopes,
 		ClockSkew:           cfg.ClockSkew,
 	})(next)
 }
 
-// ProtectedResourceMetadataHandler serves RFC 9728 /.well-known/oauth-protected-resource
-// strictly from explicit publicURL (never r.Host or X-Forwarded-Host).
-func ProtectedResourceMetadataHandler(publicURL string, authServers, scopes []string) (http.Handler, error) {
-	base := strings.TrimRight(strings.TrimSpace(publicURL), "/")
-	if base == "" {
-		return nil, uai.UsageError("explicit --public-url is required for RFC 9728 metadata")
-	}
-	h := auth.ProtectedResourceMetadataHandler(&oauthex.ProtectedResourceMetadata{
-		Resource:             base + "/mcp",
-		AuthorizationServers: slices.Clone(authServers),
-		ScopesSupported:      slices.Clone(scopes),
-	})
-	return httpsec.BaselineHeadersMiddleware(h), nil
-}
-
-// JWTConfig configures an OAuth 2.1 Resource Server JWT verifier pinning
-// asymmetric algorithms, exact RFC 9207 issuer, exact RFC 8707 audience,
-// and bounded clock skew.
-type JWTConfig struct {
-	Issuer      string
-	Audience    string
-	AllowedAlgs []string
-	PublicKey   crypto.PublicKey
-	ClockSkew   time.Duration
-	KeyLookup   func(kid string) (crypto.PublicKey, error)
-}
-
-var allowedAsymmetricAlgs = []string{"RS256", "ES256", "EdDSA"}
-
-// NewJWTVerifier returns an auth.TokenVerifier enforcing asymmetric algorithm
-// pinning, exact RFC 9207 iss, exact RFC 8707 aud, and expiration leeway.
-func NewJWTVerifier(cfg JWTConfig) (auth.TokenVerifier, error) {
-	if strings.TrimSpace(cfg.Issuer) == "" || strings.TrimSpace(cfg.Audience) == "" {
-		return nil, uai.UsageError("JWT verifier requires explicit issuer and audience")
-	}
-	if cfg.PublicKey == nil && cfg.KeyLookup == nil {
-		return nil, uai.UsageError("JWT verifier requires PublicKey or KeyLookup")
-	}
-	algs := cfg.AllowedAlgs
-	if len(algs) == 0 {
-		algs = slices.Clone(allowedAsymmetricAlgs)
-	}
-	for _, alg := range algs {
-		if !slices.Contains(allowedAsymmetricAlgs, alg) {
-			return nil, uai.UsageError(fmt.Sprintf("disallowed JWT algorithm %q (asymmetric RS256/ES256/EdDSA only)", alg))
-		}
-	}
-	leeway := cfg.ClockSkew
-	if leeway <= 0 {
-		leeway = 30 * time.Second
-	}
-
-	return func(_ context.Context, rawToken string, _ *http.Request) (*auth.TokenInfo, error) {
-		claims := jwt.MapClaims{}
-		tok, err := jwt.ParseWithClaims(rawToken, claims, func(t *jwt.Token) (any, error) {
-			if !slices.Contains(algs, t.Method.Alg()) {
-				return nil, fmt.Errorf("%w: unexpected signing algorithm", auth.ErrInvalidToken)
-			}
-			if cfg.KeyLookup != nil {
-				kid, _ := t.Header["kid"].(string)
-				return cfg.KeyLookup(kid)
-			}
-			return cfg.PublicKey, nil
-		},
-			jwt.WithValidMethods(algs),
-			jwt.WithIssuer(cfg.Issuer),
-			jwt.WithAudience(cfg.Audience),
-			jwt.WithExpirationRequired(),
-			jwt.WithLeeway(leeway),
-		)
-		if err != nil || !tok.Valid {
-			return nil, fmt.Errorf("%w: token verification failed", auth.ErrInvalidToken)
-		}
-		exp, err := claims.GetExpirationTime()
-		if err != nil || exp == nil {
-			return nil, fmt.Errorf("%w: missing exp claim", auth.ErrInvalidToken)
-		}
-		sub, _ := claims.GetSubject()
-		clientID, _ := claims["client_id"].(string)
-		if strings.TrimSpace(sub) == "" && strings.TrimSpace(clientID) == "" {
-			return nil, fmt.Errorf("%w: token must carry sub or client_id", auth.ErrInvalidToken)
-		}
-		principal := formatPrincipalTuple(cfg.Issuer, sub, clientID)
-		return &auth.TokenInfo{
-			UserID:     principal,
-			Scopes:     parseScopeClaim(claims["scope"]),
-			Expiration: exp.Time,
-		}, nil
-	}, nil
-}
-
-func formatPrincipalTuple(issuer, sub, clientID string) string {
-	b, err := json.Marshal([]string{issuer, sub, clientID})
-	if err != nil {
-		return issuer + "\x00" + sub + "\x00" + clientID
-	}
-	return string(b)
-}
-
-func parseScopeClaim(raw any) []string {
-	switch v := raw.(type) {
-	case string:
-		return strings.Fields(v)
-	case []any:
-		out := make([]string, 0, len(v))
-		for _, elem := range v {
-			if s, ok := elem.(string); ok && s != "" {
-				out = append(out, s)
-			}
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
-// principalSessionGuard binds stateful Mcp-Session-Id values strictly to the
-// authenticated caller principal, sweeps expired sessions, reserves slots
-// atomically before session initialization, and fails closed on unknown IDs.
 type principalSessionGuard struct {
 	store      SessionOwnerStore
 	maxTotal   int
@@ -536,8 +473,8 @@ func (b *sessionBindWriter) bindIfReady(status int) {
 }
 
 func callerPrincipal(ctx context.Context) string {
-	if ti := auth.TokenInfoFromContext(ctx); ti != nil && ti.UserID != "" {
-		return ti.UserID
+	if p, ok := contextPrincipal(ctx); ok && p.ID != "" {
+		return p.ID
 	}
 	return "local-anonymous"
 }

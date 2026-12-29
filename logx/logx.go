@@ -34,8 +34,7 @@ var (
 		"passwd",
 		"api_key",
 		"apikey",
-		"x-api-key",
-		"x-insee-api-key",
+		"api-key",
 		"credential",
 		"private_key",
 	}

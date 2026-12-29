@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -9,10 +10,38 @@ import (
 	"net/url"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/fmind/uai/httpclient"
+	"github.com/fmind/uai/httpsec"
 )
+
+type cappedBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf bytes.Buffer
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	rem := c.max - c.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = c.buf.Write(p[:rem])
+		} else {
+			_, _ = c.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
 
 func checkLocalHTTPServer(ctx context.Context, bin string, report *checkReport) {
 	addr, err := reserveLoopbackAddr(ctx)
@@ -26,6 +55,8 @@ func checkLocalHTTPServer(ctx context.Context, bin string, report *checkReport) 
 	defer cancel()
 
 	cmd := exec.CommandContext(srvCtx, bin, "api", "agent", "--listen", addr, "--public-url", baseURL, "--mount-mcp") //nolint:gosec // user-selected --bin executable bound strictly to 127.0.0.1
+	stderrBuf := &cappedBuffer{max: 4096}
+	cmd.Stderr = stderrBuf
 	if err := cmd.Start(); err != nil {
 		report.fail("http.agent_local", "start api agent: "+err.Error())
 		return
@@ -41,7 +72,11 @@ func checkLocalHTTPServer(ctx context.Context, bin string, report *checkReport) 
 		return
 	}
 	if !waitForHealth(srvCtx, hc, baseURL) {
-		report.fail("http.agent_local", "api agent /health did not become ready within 3s")
+		detail := "api agent /health did not become ready within 3s"
+		if msg := compactLine(stderrBuf.String()); msg != "" {
+			detail += ": " + msg
+		}
+		report.fail("http.agent_local", detail)
 		return
 	}
 	checkHTTPURL(srvCtx, baseURL, "", true, true, report)
@@ -81,12 +116,13 @@ func newCheckHTTPClient(baseURL string, allowLoopback bool) (*httpclient.Client,
 	if err != nil || u.Hostname() == "" {
 		return nil, fmt.Errorf("invalid --url %q", baseURL)
 	}
+	isLoopbackTarget := allowLoopback && httpsec.IsLoopbackListen(u.Hostname())
 	return httpclient.New(httpclient.Config{
-		AllowedHosts:            []string{u.Hostname()},
-		AllowLoopbackForTesting: allowLoopback,
-		AllowHTTPForTesting:     allowLoopback,
-		Timeout:                 5 * time.Second,
-		MaxRetries:              0,
+		AllowedHosts:      []string{u.Hostname()},
+		AllowLoopback:     isLoopbackTarget,
+		AllowInsecureHTTP: isLoopbackTarget,
+		Timeout:           5 * time.Second,
+		MaxRetries:        0,
 	})
 }
 

@@ -1,6 +1,6 @@
 // Command local demonstrates a non-HTTP, closed-world UAI adapter wrapping a
-// local os.Root-confined JSON note store with LocalReadOnlyAnnotations,
-// LocalMutatingAnnotations, DryRun preview (<tool>_dry_run in MCP), and UTCP
+// local os.Root-confined JSON note store with LocalReadOnly,
+// LocalMutating, DryRun preview (<tool>_dry_run in MCP), and UTCP
 // CLI call templates.
 package main
 
@@ -47,10 +47,9 @@ func buildApp(storeDir string) *uai.App {
 	app.SkillFS = skillFS
 	app.Groups = map[string]string{"notes": "Read and update local notes"}
 
-	_ = uai.Handle(app, uai.OpSpec[listNotesIn, uai.Page[noteItem]]{
+	uai.MustHandleLocalRead(app, uai.OpSpec[listNotesIn, uai.Page[noteItem]]{
 		ID:             "notes.list",
 		Summary:        "List local notes in the confined notebook directory",
-		Annotations:    uai.LocalReadOnlyAnnotations(),
 		SupportsFields: true,
 		KeepRequired:   []string{"id"},
 	}, func(_ context.Context, in listNotesIn) (uai.Page[noteItem], error) {
@@ -61,10 +60,10 @@ func buildApp(storeDir string) *uai.App {
 		return uai.Page[noteItem]{Items: items, Limit: len(items)}, nil
 	})
 
-	_ = uai.Handle(app, uai.OpSpec[saveNoteIn, noteItem]{
+	uai.MustHandleLocalWrite(app, uai.OpSpec[saveNoteIn, noteItem]{
 		ID:          "notes.save",
 		Summary:     "Create or update a local note",
-		Annotations: uai.LocalMutatingAnnotations(false, true),
+		Annotations: uai.LocalMutating().AsIdempotent(),
 		DryRun: func(_ context.Context, in saveNoteIn) (uai.DryRunResult, error) {
 			return uai.DryRunResult{
 				DryRun:         true,
@@ -79,10 +78,10 @@ func buildApp(storeDir string) *uai.App {
 		return item, nil
 	})
 
-	_ = uai.Handle(app, uai.OpSpec[deleteNoteIn, deleteNoteOut]{
+	uai.MustHandleLocalWrite(app, uai.OpSpec[deleteNoteIn, deleteNoteOut]{
 		ID:          "notes.delete",
 		Summary:     "Delete a local note by ID",
-		Annotations: uai.LocalMutatingAnnotations(true, true),
+		Annotations: uai.LocalMutating().AsDestructive().AsIdempotent(),
 		DryRun: func(_ context.Context, in deleteNoteIn) (uai.DryRunResult, error) {
 			return uai.DryRunResult{
 				DryRun:         true,
@@ -99,15 +98,18 @@ func buildApp(storeDir string) *uai.App {
 }
 
 func readNotes(dir, prefix string) ([]noteItem, error) {
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, uai.IOError("prepare notes directory", err)
-	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return []noteItem{}, nil
+		}
 		return nil, uai.IOError("list notes directory", err)
 	}
 	root, err := os.OpenRoot(dir)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return []noteItem{}, nil
+		}
 		return nil, uai.IOError("open notes root", err)
 	}
 	defer func() { _ = root.Close() }()

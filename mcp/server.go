@@ -21,7 +21,9 @@ import (
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/fmind/uai"
+	"github.com/fmind/uai/httpsec"
 	"github.com/fmind/uai/logx"
+	"github.com/fmind/uai/manifest"
 	"github.com/fmind/uai/prompt"
 	"github.com/fmind/uai/skill"
 )
@@ -53,7 +55,6 @@ type ServerOptions struct {
 	PublicURL      string
 	ServerName     string
 	AuthEnabled    bool
-	AuthServers    []string
 	Logger         *slog.Logger
 	Redactor       *logx.Redactor
 	Secrets        uai.SecretLookup
@@ -68,7 +69,6 @@ type Server struct {
 	PublicURL      string
 	ServerName     string
 	AuthEnabled    bool
-	AuthServers    []string
 	Logger         *slog.Logger
 	Redactor       *logx.Redactor
 	Secrets        uai.SecretLookup
@@ -101,11 +101,12 @@ func NewServer(app *uai.App, opts ServerOptions) (*Server, error) {
 	caps := &sdkmcp.ServerCapabilities{Tools: &sdkmcp.ToolCapabilities{}}
 	if app.SkillFS != nil {
 		caps.Resources = &sdkmcp.ResourceCapabilities{}
-		caps.AddExtension(SkillsExtensionID, map[string]any{})
+		caps.AddExtension(SkillsExtensionID, map[string]any{}) //allow:dynamic-map MCP SDK AddExtension expects map[string]any
 	}
-	if app.PromptsFS != nil {
+	if app.PromptFS != nil {
 		caps.Prompts = &sdkmcp.PromptCapabilities{}
 	}
+	privateDefault := opts.AuthEnabled || app.HasDeclaredSecrets()
 
 	sdkSrv := sdkmcp.NewServer(
 		&sdkmcp.Implementation{
@@ -122,7 +123,7 @@ func NewServer(app *uai.App, opts ServerOptions) (*Server, error) {
 			SupportedProtocolVersions: SupportedProtocolVersions(),
 			SetCacheable: func(ctx context.Context, _ sdkmcp.Request, c *sdkmcp.Cacheable) {
 				c.TTLMs = 300_000
-				if isAuthActive(ctx) {
+				if privateDefault || isAuthActive(ctx) {
 					c.CacheScope = "private"
 				} else {
 					c.CacheScope = "public"
@@ -133,7 +134,7 @@ func NewServer(app *uai.App, opts ServerOptions) (*Server, error) {
 
 	srvName := strings.TrimSpace(opts.ServerName)
 	if srvName == "" {
-		srvName = deriveReverseDNSName(app)
+		srvName = manifest.DefaultServerName(app)
 	}
 	s := &Server{
 		App:            app,
@@ -141,8 +142,7 @@ func NewServer(app *uai.App, opts ServerOptions) (*Server, error) {
 		AllowMutations: opts.AllowMutations,
 		PublicURL:      strings.TrimRight(strings.TrimSpace(opts.PublicURL), "/"),
 		ServerName:     srvName,
-		AuthEnabled:    opts.AuthEnabled || len(opts.AuthServers) > 0,
-		AuthServers:    slices.Clone(opts.AuthServers),
+		AuthEnabled:    opts.AuthEnabled,
 		Logger:         opts.Logger,
 		Redactor:       opts.Redactor,
 		Secrets:        opts.Secrets,
@@ -170,6 +170,61 @@ func (s *Server) RunStdio(ctx context.Context) error {
 	return s.SDK.Run(ctx, &sdkmcp.StdioTransport{})
 }
 
+type serverCardAuth struct {
+	Type                   string `json:"type"`
+	OAuthProtectedResource string `json:"oauthProtectedResource"`
+}
+
+type serverCardRemote struct {
+	Type                      string          `json:"type"`
+	URL                       string          `json:"url"`
+	SupportedProtocolVersions []string        `json:"supportedProtocolVersions"`
+	Authentication            *serverCardAuth `json:"authentication,omitempty"`
+}
+
+type serverCardCapabilities struct {
+	Tools     bool `json:"tools"`
+	Resources bool `json:"resources"`
+	Prompts   bool `json:"prompts"`
+	Skills    bool `json:"skills"`
+}
+
+type serverCardRepository struct {
+	URL    string `json:"url"`
+	Source string `json:"source"`
+}
+
+type serverCardDoc struct {
+	Schema       string                 `json:"$schema"`
+	Name         string                 `json:"name"`
+	Title        string                 `json:"title"`
+	Version      string                 `json:"version"`
+	Description  string                 `json:"description"`
+	WebsiteURL   string                 `json:"websiteUrl,omitzero"`
+	Repository   *serverCardRepository  `json:"repository,omitempty"`
+	Remotes      []serverCardRemote     `json:"remotes"`
+	Capabilities serverCardCapabilities `json:"capabilities"`
+}
+
+type aiCatalogServer struct {
+	Name       string `json:"name"`
+	ServerCard string `json:"serverCard"`
+	MediaType  string `json:"mediaType"`
+}
+
+type aiCatalogResource struct {
+	Type string `json:"type"`
+	URL  string `json:"url"`
+}
+
+type aiCatalogDoc struct {
+	Service     string              `json:"service"`
+	Version     string              `json:"version"`
+	Description string              `json:"description,omitzero"`
+	Servers     []aiCatalogServer   `json:"servers"`
+	Resources   []aiCatalogResource `json:"resources"`
+}
+
 // RenderServerCard renders static SEP-2127 Final pre-auth metadata for
 // /mcp/server-card and /.well-known/mcp/server-card.json using an explicitly
 // configured publicBaseURL (never r.Host).
@@ -186,36 +241,34 @@ func (s *Server) RenderServerCard(publicBaseURL string) ([]byte, error) {
 	if title == "" {
 		title = s.App.Name
 	}
-	remote := map[string]any{
-		"type":                      "streamable-http",
-		"url":                       base + "/mcp",
-		"supportedProtocolVersions": versions,
+	remote := serverCardRemote{
+		Type:                      "streamable-http",
+		URL:                       base + "/mcp",
+		SupportedProtocolVersions: versions,
 	}
 	if s.AuthEnabled {
-		remote["authentication"] = map[string]any{
-			"type":                   "oauth2",
-			"oauthProtectedResource": base + "/.well-known/oauth-protected-resource",
+		remote.Authentication = &serverCardAuth{
+			Type:                   "oauth2",
+			OAuthProtectedResource: base + "/.well-known/oauth-protected-resource",
 		}
 	}
-	card := map[string]any{
-		"$schema":     ServerCardSchema,
-		"name":        s.ServerName,
-		"title":       title,
-		"version":     s.App.Version,
-		"description": s.App.Description,
-		"remotes":     []map[string]any{remote},
-		"capabilities": map[string]any{
-			"tools":     len(s.toolNames) > 0,
-			"resources": len(s.resourceURIs) > 0,
-			"prompts":   len(s.promptNames) > 0,
-			"skills":    s.skillBundle != nil,
+	card := serverCardDoc{
+		Schema:      ServerCardSchema,
+		Name:        s.ServerName,
+		Title:       title,
+		Version:     s.App.Version,
+		Description: s.App.Description,
+		WebsiteURL:  s.App.Homepage,
+		Remotes:     []serverCardRemote{remote},
+		Capabilities: serverCardCapabilities{
+			Tools:     len(s.toolNames) > 0,
+			Resources: len(s.resourceURIs) > 0,
+			Prompts:   len(s.promptNames) > 0,
+			Skills:    s.skillBundle != nil,
 		},
 	}
-	if s.App.Homepage != "" {
-		card["websiteUrl"] = s.App.Homepage
-	}
 	if s.App.Repository != "" {
-		card["repository"] = map[string]any{"url": s.App.Repository, "source": "github"}
+		card.Repository = &serverCardRepository{URL: s.App.Repository, Source: "github"}
 	}
 	raw, err := json.Marshal(card, json.Deterministic(true), jsontext.WithIndent("  "))
 	if err != nil {
@@ -224,7 +277,7 @@ func (s *Server) RenderServerCard(publicBaseURL string) ([]byte, error) {
 	return append(raw, '\n'), nil
 }
 
-// RenderAICatalog renders a SEP-2127 domain-level /.well-known/ai-catalog.json
+// RenderAICatalog renders a unified SEP-2127 /.well-known/ai-catalog.json
 // document pointing clients to this server's MCP Server Card.
 func (s *Server) RenderAICatalog(publicBaseURL string) ([]byte, error) {
 	base := strings.TrimRight(strings.TrimSpace(publicBaseURL), "/")
@@ -234,11 +287,19 @@ func (s *Server) RenderAICatalog(publicBaseURL string) ([]byte, error) {
 	if base == "" {
 		return nil, uai.UsageError("explicit --public-url is required for ai-catalog.json")
 	}
-	doc := map[string]any{
-		"servers": []map[string]any{{
-			"name":       s.ServerName,
-			"serverCard": base + "/mcp/server-card",
-			"mediaType":  "application/mcp-server-card+json",
+	cardURL := base + "/mcp/server-card"
+	doc := aiCatalogDoc{
+		Service:     s.App.Name,
+		Version:     s.App.Version,
+		Description: s.App.Description,
+		Servers: []aiCatalogServer{{
+			Name:       s.ServerName,
+			ServerCard: cardURL,
+			MediaType:  "application/mcp-server-card+json",
+		}},
+		Resources: []aiCatalogResource{{
+			Type: "application/mcp-server-card+json",
+			URL:  cardURL,
 		}},
 	}
 	raw, err := json.Marshal(doc, json.Deterministic(true), jsontext.WithIndent("  "))
@@ -250,39 +311,40 @@ func (s *Server) RenderAICatalog(publicBaseURL string) ([]byte, error) {
 
 func (s *Server) registerTools() {
 	for _, op := range s.App.Operations() {
-		toolName := formatToolName(s.App.Name, op.ID)
-		if op.Annotations.ReadOnly || s.AllowMutations {
+		ann := op.Annotations()
+		toolName := formatToolName(s.App.Name, op.ID())
+		if ann.ReadOnly || s.AllowMutations {
 			inSchema := cloneInputSchemaForMCP(op)
 			tool := &sdkmcp.Tool{
 				Name:         toolName,
-				Title:        op.Summary,
-				Description:  op.Summary,
+				Title:        op.Summary(),
+				Description:  op.Summary(),
 				InputSchema:  inSchema,
-				OutputSchema: op.OutputSchema,
+				OutputSchema: op.OutputSchema(),
 				Annotations: &sdkmcp.ToolAnnotations{
-					ReadOnlyHint:    op.Annotations.ReadOnly,
-					DestructiveHint: new(op.Annotations.Destructive),
-					IdempotentHint:  op.Annotations.Idempotent,
-					OpenWorldHint:   new(op.Annotations.OpenWorld),
+					ReadOnlyHint:    ann.ReadOnly,
+					DestructiveHint: new(ann.Destructive),
+					IdempotentHint:  ann.Idempotent,
+					OpenWorldHint:   new(ann.OpenWorld),
 				},
 			}
 			s.knownTools[toolName] = op
 			s.toolNames = append(s.toolNames, toolName)
 			s.SDK.AddTool(tool, s.makeToolHandler(op, false))
 		}
-		if op.HasDryRun && op.DryRunSchema != nil {
+		if op.HasDryRun() && op.DryRunSchema() != nil {
 			dryName := toolName + "_dry_run"
 			dryTool := &sdkmcp.Tool{
 				Name:         dryName,
-				Title:        "Dry-run preview: " + op.Summary,
-				Description:  "Preview planned side effects without mutating state: " + op.Summary,
-				InputSchema:  op.InputSchema,
-				OutputSchema: op.DryRunSchema,
+				Title:        "Dry-run preview: " + op.Summary(),
+				Description:  "Preview planned side effects without mutating state: " + op.Summary(),
+				InputSchema:  op.InputSchema(),
+				OutputSchema: op.DryRunSchema(),
 				Annotations: &sdkmcp.ToolAnnotations{
 					ReadOnlyHint:    true,
 					DestructiveHint: new(false),
 					IdempotentHint:  true,
-					OpenWorldHint:   new(op.Annotations.OpenWorld),
+					OpenWorldHint:   new(ann.OpenWorld),
 				},
 			}
 			s.dryRunTools[dryName] = op
@@ -294,10 +356,10 @@ func (s *Server) registerTools() {
 
 func (s *Server) makeToolHandler(op *uai.Operation, dryRun bool) sdkmcp.ToolHandler {
 	return func(ctx context.Context, req *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
-		if !dryRun && !op.Annotations.ReadOnly && !s.AllowMutations {
+		if !dryRun && !op.Annotations().ReadOnly && !s.AllowMutations {
 			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "mutating tool is disabled on this server"}
 		}
-		if err := checkTokenScopes(ctx, op.Auth.Scopes); err != nil {
+		if err := checkTokenScopes(ctx, op.Auth().Scopes); err != nil {
 			return s.errorToolResult(err), nil
 		}
 		args, fields, rpcErr := decodeMCPToolArgs(op, req, dryRun)
@@ -317,26 +379,26 @@ func (s *Server) makeToolHandler(op *uai.Operation, dryRun bool) sdkmcp.ToolHand
 				})
 			}
 		}
-		res, _, err := op.Invoke(callCtx, args, uai.InvokeOptions{DryRun: dryRun, Fields: fields})
+		res, err := op.Invoke(callCtx, args, uai.InvokeOptions{DryRun: dryRun, Fields: fields})
 		if err != nil {
 			if uerr, ok := errors.AsType[*uai.Error](err); ok && uerr.Code == uai.CodeUsage && !uerr.OutputBudget {
 				return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: formatInvalidParams(uerr.Envelope(s.redact))}
 			}
 			return s.errorToolResult(err), nil
 		}
-		compact, mErr := json.Marshal(res, json.Deterministic(true))
+		compact, mErr := res.MarshalJSONBytes()
 		if mErr != nil {
-			return s.errorToolResult(uai.RuntimeError("marshal tool result", mErr)), nil
+			return s.errorToolResult(mErr), nil
 		}
 		return &sdkmcp.CallToolResult{
 			Content:           []sdkmcp.Content{&sdkmcp.TextContent{Text: string(compact)}},
-			StructuredContent: res,
+			StructuredContent: res.Value,
 		}, nil
 	}
 }
 
-func decodeMCPToolArgs(op *uai.Operation, req *sdkmcp.CallToolRequest, dryRun bool) (map[string]any, []string, error) {
-	args := map[string]any{}
+func decodeMCPToolArgs(op *uai.Operation, req *sdkmcp.CallToolRequest, dryRun bool) (map[string]any, []string, error) { //allow:dynamic-map schema-less MCP JSON-RPC tool arguments
+	args := map[string]any{} //allow:dynamic-map schema-less MCP JSON-RPC tool arguments
 	if req.Params != nil && len(req.Params.Arguments) > 0 {
 		decoded, err := uai.DecodeExactJSONObject(req.Params.Arguments)
 		if err != nil {
@@ -344,7 +406,7 @@ func decodeMCPToolArgs(op *uai.Operation, req *sdkmcp.CallToolRequest, dryRun bo
 		}
 		args = decoded
 	}
-	if dryRun || !op.SupportsFields {
+	if dryRun || !op.SupportsFields() {
 		return args, nil, nil
 	}
 	rawFields, exists := args["fields"]
@@ -474,21 +536,11 @@ func (s *Server) buildSkillEntry() SkillEntry {
 	}
 }
 
-func deriveReverseDNSName(app *uai.App) string {
-	repo := strings.TrimRight(strings.TrimSpace(app.Repository), "/")
-	if after, ok := strings.CutPrefix(repo, "https://github.com/"); ok {
-		if owner, name, found := strings.Cut(after, "/"); found && owner != "" && name != "" {
-			return "io.github." + strings.ToLower(owner) + "/" + name
-		}
-	}
-	return "io.github.local/" + app.Name
-}
-
 func (s *Server) registerPrompts() error {
-	if s.App.PromptsFS == nil {
+	if s.App.PromptFS == nil {
 		return nil
 	}
-	cat, err := prompt.Load(s.App.PromptsFS)
+	cat, err := prompt.Load(s.App.PromptFS)
 	if err != nil {
 		return err
 	}
@@ -559,7 +611,7 @@ func (s *Server) checkMethodTarget(method string, req sdkmcp.Request) error {
 		if !exists {
 			return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "unknown tool: " + callReq.Params.Name}
 		}
-		if !op.Annotations.ReadOnly && !s.AllowMutations {
+		if !op.Annotations().ReadOnly && !s.AllowMutations {
 			return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "mutating tool is disabled"}
 		}
 	case "prompts/get":
@@ -625,28 +677,43 @@ func checkTokenScopes(ctx context.Context, required []string) error {
 	if len(required) == 0 {
 		return nil
 	}
-	ti := auth.TokenInfoFromContext(ctx)
-	if ti == nil {
+	p, ok := contextPrincipal(ctx)
+	if !ok {
 		if isAuthActive(ctx) {
 			return uai.AuthError("missing authenticated token info", "")
 		}
 		return nil
 	}
 	for _, scope := range required {
-		if !slices.Contains(ti.Scopes, scope) {
+		if !slices.Contains(p.Scopes, scope) {
 			return uai.ForbiddenError("insufficient OAuth scope for operation")
 		}
 	}
 	return nil
 }
 
-func cloneInputSchemaForMCP(op *uai.Operation) *jsonschema.Schema {
-	if !op.SupportsFields || op.InputSchema == nil {
-		return op.InputSchema
+func contextPrincipal(ctx context.Context) (httpsec.Principal, bool) {
+	if p, ok := httpsec.PrincipalFromContext(ctx); ok {
+		return p, true
 	}
-	cp := *op.InputSchema
-	props := make(map[string]*jsonschema.Schema, len(op.InputSchema.Properties)+1)
-	maps.Copy(props, op.InputSchema.Properties)
+	if ti := auth.TokenInfoFromContext(ctx); ti != nil {
+		return httpsec.Principal{
+			ID:         ti.UserID,
+			Scopes:     ti.Scopes,
+			Expiration: ti.Expiration,
+		}, true
+	}
+	return httpsec.Principal{}, false
+}
+
+func cloneInputSchemaForMCP(op *uai.Operation) *jsonschema.Schema {
+	inSchema := op.InputSchema()
+	if !op.SupportsFields() || inSchema == nil {
+		return inSchema
+	}
+	cp := *inSchema
+	props := make(map[string]*jsonschema.Schema, len(inSchema.Properties)+1)
+	maps.Copy(props, inSchema.Properties)
 	props["fields"] = &jsonschema.Schema{
 		Type:        "array",
 		Description: "Optional list of allowlisted output field names to return",

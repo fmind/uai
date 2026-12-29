@@ -3,9 +3,12 @@ package main
 import (
 	"encoding/json/v2"
 	"fmt"
+	"go/format"
+	"go/token"
 	"net/http"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/fmind/uai"
@@ -69,6 +72,7 @@ func parseOpenAPIFile(specPath string) (string, []openAPIOp, error) {
 	slices.Sort(pathKeys)
 
 	var ops []openAPIOp
+	seenIDs := make(map[string]int)
 	for _, p := range pathKeys {
 		methods := doc.Paths[p]
 		methodKeys := make([]string, 0, len(methods))
@@ -82,13 +86,10 @@ func parseOpenAPIFile(specPath string) (string, []openAPIOp, error) {
 				continue
 			}
 			opDoc := methods[m]
-			opID := sanitizeOpID(opDoc.OperationID, upper, p)
-			summary := strings.TrimSpace(opDoc.Summary)
+			opID := deduplicateOpID(sanitizeOpID(opDoc.OperationID, upper, p), seenIDs)
+			summary := sanitizeSingleLine(opDoc.Summary, 110)
 			if summary == "" {
-				summary = upper + " " + p
-			}
-			if len(summary) > 110 {
-				summary = summary[:110]
+				summary = sanitizeSingleLine(upper+" "+p, 110)
 			}
 			ops = append(ops, openAPIOp{
 				ID:      opID,
@@ -105,12 +106,26 @@ func parseOpenAPIFile(specPath string) (string, []openAPIOp, error) {
 	return baseURL, ops, nil
 }
 
+func deduplicateOpID(base string, seen map[string]int) string {
+	n := seen[base]
+	seen[base] = n + 1
+	if n == 0 {
+		return base
+	}
+	return base + strconv.Itoa(n+1)
+}
+
 func sanitizeOpID(rawID, method, httpPath string) string {
 	candidate := strings.ToLower(strings.TrimSpace(rawID))
 	if candidate == "" {
 		segs := []string{}
+		hasParam := false
 		for s := range strings.SplitSeq(strings.Trim(httpPath, "/"), "/") {
-			if s == "" || strings.HasPrefix(s, "{") {
+			if s == "" {
+				continue
+			}
+			if strings.HasPrefix(s, "{") && strings.HasSuffix(s, "}") {
+				hasParam = true
 				continue
 			}
 			segs = append(segs, strings.ToLower(s))
@@ -118,7 +133,11 @@ func sanitizeOpID(rawID, method, httpPath string) string {
 		if len(segs) == 0 {
 			segs = []string{"root"}
 		}
-		candidate = strings.Join(segs, ".") + "." + strings.ToLower(method)
+		verb := strings.ToLower(method)
+		if verb == "get" && hasParam {
+			verb = "get_by_id"
+		}
+		candidate = strings.Join(segs, ".") + "." + verb
 	}
 	candidate = strings.NewReplacer("_", ".", "/", ".", " ", ".").Replace(candidate)
 	first, _, _ := strings.Cut(candidate, ".")
@@ -128,13 +147,14 @@ func sanitizeOpID(rawID, method, httpPath string) string {
 	return candidate
 }
 
-func renderOpenAPIMain(name, baseURL string, ops []openAPIOp) string {
+func renderOpenAPIMain(name, baseURL string, ops []openAPIOp) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, `package main
 
 import (
 	"context"
 	"embed"
+	"encoding/json/jsontext"
 	"net/http"
 	"os"
 
@@ -146,53 +166,106 @@ import (
 var skillFS embed.FS
 
 //go:embed prompts
-var promptsFS embed.FS
+var promptFS embed.FS
 
 type genericOut struct {
 	Operation string         `+"`json:\"operation\"`"+`
-	Params    map[string]any `+"`json:\"params,omitempty\"`"+`
+	Params    jsontext.Value `+"`json:\"params,omitempty\"`"+`
 }
 
 func buildApp() *uai.App {
-	app := uai.NewApp(%q, "0.1.0", "OpenAPI-scaffolded UAI adapter for %s")
+	app := uai.NewApp(%q, "0.1.0", %q)
 	app.SkillFS = skillFS
-	app.PromptsFS = promptsFS
+	app.PromptFS = promptFS
 	app.Origins = []uai.Origin{{Name: "upstream", BaseURL: %q}}
 
-`, name, name, baseURL)
+`, name, "OpenAPI-scaffolded UAI adapter for "+name, baseURL)
 
 	for i, op := range ops {
 		inName := fmt.Sprintf("op%dIn", i+1)
 		fmt.Fprintf(&b, "\ttype %s struct {\n", inName)
+		seenFields := make(map[string]int)
 		for _, p := range op.Params {
 			if p.In != "path" && p.In != "query" {
 				continue
 			}
-			fieldName := toExportedGoName(p.Name)
-			jsonTag := p.Name
+			cleanName := sanitizeTagValue(p.Name)
+			if cleanName == "" {
+				continue
+			}
+			fieldName := deduplicateFieldName(toExportedGoName(cleanName), seenFields)
+			jsonTag := cleanName
 			if !p.Required {
 				jsonTag += ",omitzero"
 			}
-			desc := strings.ReplaceAll(strings.TrimSpace(p.Description), `"`, `'`)
+			desc := sanitizeTagValue(p.Description)
 			if desc == "" {
-				desc = p.Name
+				desc = cleanName
 			}
-			fmt.Fprintf(&b, "\t\t%s string `json:%q jsonschema:%q`\n", fieldName, jsonTag, desc)
+			// Emit the struct tag as an escaped Go double-quoted literal so
+			// untrusted OpenAPI text can never break out of a raw backtick tag.
+			tagLiteral := fmt.Sprintf("json:%q jsonschema:%q", jsonTag, desc)
+			fmt.Fprintf(&b, "\t\t%s string %q\n", fieldName, tagLiteral)
 		}
 		b.WriteString("\t}\n")
 		if op.Method == http.MethodGet {
-			fmt.Fprintf(&b, "\t_ = uai.HandleRead(app, uai.OpSpec[%s, genericOut]{\n", inName)
+			fmt.Fprintf(&b, "\tuai.MustHandleRead(app, uai.OpSpec[%s, genericOut]{\n", inName)
+			fmt.Fprintf(&b, "\t\tID:         %q,\n\t\tSummary:    %q,\n\t\tHTTPMethod: %q,\n\t\tHTTPPath:   %q,\n", op.ID, op.Summary, op.Method, op.Path)
 		} else {
-			destructive := op.Method == http.MethodDelete
-			idempotent := op.Method == http.MethodPut || op.Method == http.MethodDelete
-			fmt.Fprintf(&b, "\t_ = uai.HandleWrite(app, %t, %t, uai.OpSpec[%s, genericOut]{\n", destructive, idempotent, inName)
+			annExpr := "uai.Mutating()"
+			switch op.Method {
+			case http.MethodDelete:
+				annExpr += ".AsDestructive().AsIdempotent()"
+			case http.MethodPut:
+				annExpr += ".AsIdempotent()"
+			}
+			fmt.Fprintf(&b, "\tuai.MustHandleWrite(app, uai.OpSpec[%s, genericOut]{\n", inName)
+			fmt.Fprintf(&b, "\t\tID:          %q,\n\t\tSummary:     %q,\n\t\tHTTPMethod:  %q,\n\t\tHTTPPath:    %q,\n\t\tAnnotations: %s,\n", op.ID, op.Summary, op.Method, op.Path, annExpr)
 		}
-		fmt.Fprintf(&b, "\t\tID:         %q,\n\t\tSummary:    %q,\n\t\tHTTPMethod: %q,\n\t\tHTTPPath:   %q,\n", op.ID, op.Summary, op.Method, op.Path)
 		fmt.Fprintf(&b, "\t}, func(_ context.Context, _ %s) (genericOut, error) {\n\t\treturn genericOut{Operation: %q}, nil\n\t})\n\n", inName, op.ID)
 	}
 
 	b.WriteString("\treturn app\n}\n\nfunc main() {\n\tos.Exit(surfaces.Main(buildApp()))\n}\n")
-	return b.String()
+	formatted, err := format.Source([]byte(b.String()))
+	if err != nil {
+		return "", uai.RuntimeError("format generated OpenAPI Go source", err)
+	}
+	return string(formatted), nil
+}
+
+func deduplicateFieldName(base string, seen map[string]int) string {
+	n := seen[base]
+	seen[base] = n + 1
+	if n == 0 {
+		return base
+	}
+	return base + strconv.Itoa(n+1)
+}
+
+func sanitizeSingleLine(s string, maxRunes int) string {
+	clean := sanitizeTagValue(s)
+	runes := []rune(clean)
+	if len(runes) > maxRunes {
+		return strings.TrimSpace(string(runes[:maxRunes]))
+	}
+	return clean
+}
+
+func sanitizeTagValue(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.TrimSpace(s) {
+		if r < 0x20 || r == 0x7F || r == '`' || uai.IsUnsafeUnicodeRune(r) {
+			b.WriteByte(' ')
+			continue
+		}
+		if r == '"' {
+			b.WriteByte('\'')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func toExportedGoName(s string) string {
@@ -209,8 +282,12 @@ func toExportedGoName(s string) string {
 			b.WriteString(p[1:])
 		}
 	}
-	if b.Len() == 0 {
-		return "Param"
+	name := b.String()
+	if name == "" || (name[0] >= '0' && name[0] <= '9') {
+		name = "Param" + name
 	}
-	return b.String()
+	if token.Lookup(name).IsKeyword() {
+		name += "Field"
+	}
+	return name
 }

@@ -75,8 +75,8 @@ func SanitizeJSONValue(v any) any {
 			out[i] = SanitizeJSONValue(elem)
 		}
 		return out
-	case map[string]any:
-		out := make(map[string]any, len(x))
+	case map[string]any: //allow:dynamic-map schema-less JSON AST sanitization
+		out := make(map[string]any, len(x)) //allow:dynamic-map schema-less JSON AST sanitization
 		for k, val := range x {
 			out[SanitizeUntrustedText(k)] = SanitizeJSONValue(val)
 		}

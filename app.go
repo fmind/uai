@@ -30,7 +30,7 @@ type App struct {
 	Groups      map[string]string
 	Origins     []Origin
 	SkillFS     fs.FS
-	PromptsFS   fs.FS
+	PromptFS    fs.FS
 
 	ops         []*Operation
 	byID        map[string]*Operation
@@ -95,17 +95,31 @@ func Handle[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out
 		}
 	}
 
+	httpPath := strings.TrimSpace(spec.HTTPPath)
 	method := strings.ToUpper(strings.TrimSpace(spec.HTTPMethod))
-	if method == "" {
-		method = http.MethodGet
+	if method == "" && httpPath != "" {
+		if spec.Annotations.Explicit && !spec.Annotations.ReadOnly {
+			method = http.MethodPost
+		} else {
+			method = http.MethodGet
+		}
 	}
-	auth := spec.Auth
+	auth := AuthSpec{
+		Mode:    spec.Auth.Mode,
+		Secrets: slices.Clone(spec.Auth.Secrets),
+		Scopes:  slices.Clone(spec.Auth.Scopes),
+	}
 	if auth.Mode == "" {
 		auth.Mode = AuthNone
 	}
 	timeout := spec.Timeout
 	if timeout <= 0 {
 		timeout = DefaultOpTimeout
+	}
+	if spec.MaxResponseBytes < 0 {
+		err := fmt.Errorf("operation %q: MaxResponseBytes must not be negative", spec.ID)
+		app.regErrs = append(app.regErrs, err)
+		return err
 	}
 	maxBytes := spec.MaxResponseBytes
 	if maxBytes == 0 {
@@ -119,29 +133,29 @@ func Handle[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out
 	}
 
 	op := &Operation{
-		ID:               id,
-		Summary:          strings.TrimSpace(spec.Summary),
-		Description:      strings.TrimSpace(spec.Description),
-		CLIPath:          cliPath,
-		HTTPMethod:       method,
-		HTTPPath:         strings.TrimSpace(spec.HTTPPath),
-		PathParams:       extractPathParams(spec.HTTPPath),
-		Annotations:      spec.Annotations,
-		Auth:             auth,
-		Timeout:          timeout,
-		HasDryRun:        spec.DryRun != nil,
-		SupportsFields:   spec.SupportsFields,
-		KeepRequired:     slices.Clone(spec.KeepRequired),
-		CursorParam:      strings.TrimSpace(spec.CursorParam),
-		AllowedFields:    AllowedFieldSet(outSchema),
-		MaxResponseBytes: maxBytes,
-		Examples:         slices.Clone(spec.Examples),
-		TenantPrivate:    spec.TenantPrivate,
-		InputSchema:      inSchema,
-		InputResolved:    inRes,
-		OutputSchema:     outSchema,
-		OutputResolved:   outRes,
-		DryRunSchema:     dryRunSchema,
+		id:               id,
+		summary:          strings.TrimSpace(spec.Summary),
+		description:      strings.TrimSpace(spec.Description),
+		cliPath:          cliPath,
+		httpMethod:       method,
+		httpPath:         httpPath,
+		pathParams:       extractPathParams(httpPath),
+		annotations:      spec.Annotations,
+		auth:             auth,
+		timeout:          timeout,
+		hasDryRun:        spec.DryRun != nil,
+		supportsFields:   spec.SupportsFields,
+		keepRequired:     slices.Clone(spec.KeepRequired),
+		cursorParam:      strings.TrimSpace(spec.CursorParam),
+		allowedFields:    AllowedFieldSet(outSchema),
+		maxResponseBytes: maxBytes,
+		examples:         slices.Clone(spec.Examples),
+		tenantPrivate:    spec.TenantPrivate,
+		inputSchema:      inSchema,
+		inputResolved:    inRes,
+		outputSchema:     outSchema,
+		outputResolved:   outRes,
+		dryRunSchema:     dryRunSchema,
 		app:              app,
 		inputType:        inType,
 		invokeFn: func(ctx context.Context, raw any, dryRun bool) (any, error) {
@@ -163,28 +177,107 @@ func Handle[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out
 	return nil
 }
 
-// HandleRead registers a read-only operation with explicit ReadOnlyAnnotations
-// (and auto-derived CLIPath from ID when omitted).
+// HandleRead registers a read-only open-world operation with ReadOnly()
+// annotations (and GET default when HTTPPath is set and HTTPMethod is omitted).
 func HandleRead[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out]) error {
 	if !spec.Annotations.Explicit {
-		spec.Annotations = ReadOnlyAnnotations()
+		spec.Annotations = ReadOnly()
 	}
-	if spec.HTTPMethod == "" {
+	if spec.HTTPMethod == "" && strings.TrimSpace(spec.HTTPPath) != "" {
 		spec.HTTPMethod = http.MethodGet
 	}
 	return Handle(app, spec, handler)
 }
 
-// HandleWrite registers a mutating operation with explicit destructive and
-// idempotent flags (and POST default when HTTPMethod is omitted).
-func HandleWrite[In, Out any](app *App, destructive, idempotent bool, spec OpSpec[In, Out], handler Handler[In, Out]) error {
+// HandleWrite registers a mutating open-world operation with Mutating()
+// annotations when unspecified (set spec.Annotations with AsDestructive() or
+// AsIdempotent() to customize) and POST default when HTTPPath is set.
+func HandleWrite[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out]) error {
 	if !spec.Annotations.Explicit {
-		spec.Annotations = MutatingAnnotations(destructive, idempotent)
+		spec.Annotations = Mutating()
 	}
-	if spec.HTTPMethod == "" {
+	if spec.HTTPMethod == "" && strings.TrimSpace(spec.HTTPPath) != "" {
 		spec.HTTPMethod = http.MethodPost
 	}
 	return Handle(app, spec, handler)
+}
+
+// HandleLocalRead registers a closed-world local read-only operation with
+// LocalReadOnly() annotations (and GET default when HTTPPath is set).
+func HandleLocalRead[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out]) error {
+	if !spec.Annotations.Explicit {
+		spec.Annotations = LocalReadOnly()
+	}
+	if spec.HTTPMethod == "" && strings.TrimSpace(spec.HTTPPath) != "" {
+		spec.HTTPMethod = http.MethodGet
+	}
+	return Handle(app, spec, handler)
+}
+
+// HandleLocalWrite registers a closed-world local mutating operation with
+// LocalMutating() annotations when unspecified (and POST default when HTTPPath is set).
+func HandleLocalWrite[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out]) error {
+	if !spec.Annotations.Explicit {
+		spec.Annotations = LocalMutating()
+	}
+	if spec.HTTPMethod == "" && strings.TrimSpace(spec.HTTPPath) != "" {
+		spec.HTTPMethod = http.MethodPost
+	}
+	return Handle(app, spec, handler)
+}
+
+// MustHandle calls Handle and panics if registration fails.
+func MustHandle[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out]) {
+	if err := Handle(app, spec, handler); err != nil {
+		panic(err)
+	}
+}
+
+// MustHandleRead calls HandleRead and panics if registration fails.
+func MustHandleRead[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out]) {
+	if err := HandleRead(app, spec, handler); err != nil {
+		panic(err)
+	}
+}
+
+// MustHandleWrite calls HandleWrite and panics if registration fails.
+func MustHandleWrite[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out]) {
+	if err := HandleWrite(app, spec, handler); err != nil {
+		panic(err)
+	}
+}
+
+// MustHandleLocalRead calls HandleLocalRead and panics if registration fails.
+func MustHandleLocalRead[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out]) {
+	if err := HandleLocalRead(app, spec, handler); err != nil {
+		panic(err)
+	}
+}
+
+// MustHandleLocalWrite calls HandleLocalWrite and panics if registration fails.
+func MustHandleLocalWrite[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out]) {
+	if err := HandleLocalWrite(app, spec, handler); err != nil {
+		panic(err)
+	}
+}
+
+// HasDeclaredSecrets reports whether app declares any upstream origin secret or
+// operation auth credential requirement.
+func (a *App) HasDeclaredSecrets() bool {
+	if a == nil {
+		return false
+	}
+	for _, orig := range a.Origins {
+		if orig.SecretName != "" {
+			return true
+		}
+	}
+	for _, op := range a.ops {
+		if op.auth.Mode == AuthRequired || len(op.auth.Secrets) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // Use appends operation middlewares invoked in registration order across CLI,
@@ -249,61 +342,72 @@ func (a *App) addOperation(op *Operation) error {
 	if a.byRoute == nil {
 		a.byRoute = make(map[string]*Operation)
 	}
-	if op.ID == "" {
+	if op.id == "" {
 		return errors.New("operation ID must not be empty")
 	}
-	if _, exists := a.byID[op.ID]; exists {
-		return fmt.Errorf("duplicate operation ID %q", op.ID)
+	if _, exists := a.byID[op.id]; exists {
+		return fmt.Errorf("duplicate operation ID %q", op.id)
 	}
-	if len(op.CLIPath) > 0 {
-		if IsReservedRootCommand(op.CLIPath[0]) {
-			return fmt.Errorf("operation %q: CLI root %q shadows a reserved UAI command", op.ID, op.CLIPath[0])
+	var cliKey string
+	if len(op.cliPath) > 0 {
+		if IsReservedRootCommand(op.cliPath[0]) {
+			return fmt.Errorf("operation %q: CLI root %q shadows a reserved UAI command", op.id, op.cliPath[0])
 		}
-		cliKey := strings.Join(op.CLIPath, " ")
+		cliKey = strings.Join(op.cliPath, " ")
 		if _, exists := a.byCLI[cliKey]; exists {
-			return fmt.Errorf("operation %q: duplicate CLI path %q", op.ID, cliKey)
+			return fmt.Errorf("operation %q: duplicate CLI path %q", op.id, cliKey)
 		}
+	}
+	var routeKey string
+	if op.httpPath != "" {
+		routeKey = op.httpMethod + " " + op.httpPath
+		if _, exists := a.byRoute[routeKey]; exists {
+			return fmt.Errorf("operation %q: duplicate HTTP route %q", op.id, routeKey)
+		}
+	}
+	if cliKey != "" {
 		a.byCLI[cliKey] = op
 	}
-	if op.HTTPPath != "" {
-		routeKey := op.HTTPMethod + " " + op.HTTPPath
-		if _, exists := a.byRoute[routeKey]; exists {
-			return fmt.Errorf("operation %q: duplicate HTTP route %q", op.ID, routeKey)
-		}
+	if routeKey != "" {
 		a.byRoute[routeKey] = op
 	}
-	a.byID[op.ID] = op
+	a.byID[op.id] = op
 	a.ops = append(a.ops, op)
 	return nil
 }
 
 func validateOperation(op *Operation) []error {
 	var errs []error
-	if op.Summary == "" {
-		errs = append(errs, fmt.Errorf("operation %q: summary must not be empty", op.ID))
-	} else if len(op.Summary) > 120 {
-		errs = append(errs, fmt.Errorf("operation %q: summary exceeds 120 characters", op.ID))
+	if op.summary == "" {
+		errs = append(errs, fmt.Errorf("operation %q: summary must not be empty", op.id))
+	} else if len(op.summary) > 120 {
+		errs = append(errs, fmt.Errorf("operation %q: summary exceeds 120 characters", op.id))
 	}
-	if !op.Annotations.Explicit {
-		errs = append(errs, fmt.Errorf("operation %q: explicit safety Annotations are required", op.ID))
+	if !op.annotations.Explicit {
+		errs = append(errs, fmt.Errorf("operation %q: explicit safety Annotations are required", op.id))
 	}
-	if op.Annotations.ReadOnly && op.Annotations.Destructive {
-		errs = append(errs, fmt.Errorf("operation %q: Annotations cannot be both ReadOnly and Destructive", op.ID))
+	if op.annotations.ReadOnly && op.annotations.Destructive {
+		errs = append(errs, fmt.Errorf("operation %q: Annotations cannot be both ReadOnly and Destructive", op.id))
 	}
-	if isMutatingHTTPMethod(op.HTTPMethod) && op.Annotations.ReadOnly && op.HTTPMethod != http.MethodPost {
-		errs = append(errs, fmt.Errorf("operation %q: HTTP %s cannot be marked ReadOnly", op.ID, op.HTTPMethod))
-	}
-	if len(op.CLIPath) > 0 && IsReservedRootCommand(op.CLIPath[0]) {
-		errs = append(errs, fmt.Errorf("operation %q: CLI root %q shadows a reserved UAI command", op.ID, op.CLIPath[0]))
-	}
-	if op.SupportsFields && op.InputSchema != nil {
-		if _, collides := op.InputSchema.Properties["fields"]; collides {
-			errs = append(errs, fmt.Errorf("operation %q: input property %q collides with reserved projection parameter when SupportsFields is true", op.ID, "fields"))
+	if op.httpPath != "" {
+		if isMutatingHTTPMethod(op.httpMethod) && op.annotations.ReadOnly && op.httpMethod != http.MethodPost {
+			errs = append(errs, fmt.Errorf("operation %q: HTTP %s cannot be marked ReadOnly", op.id, op.httpMethod))
+		}
+		if !op.annotations.ReadOnly && (op.httpMethod == http.MethodGet || op.httpMethod == http.MethodHead) {
+			errs = append(errs, fmt.Errorf("operation %q: mutating operation cannot use HTTP %s", op.id, op.httpMethod))
 		}
 	}
-	for _, param := range op.PathParams {
-		if _, ok := op.InputSchema.Properties[param]; !ok {
-			errs = append(errs, fmt.Errorf("operation %q: HTTP path param {%s} missing from input struct", op.ID, param))
+	if len(op.cliPath) > 0 && IsReservedRootCommand(op.cliPath[0]) {
+		errs = append(errs, fmt.Errorf("operation %q: CLI root %q shadows a reserved UAI command", op.id, op.cliPath[0]))
+	}
+	if op.supportsFields && op.inputSchema != nil {
+		if _, collides := op.inputSchema.Properties["fields"]; collides {
+			errs = append(errs, fmt.Errorf("operation %q: input property %q collides with reserved projection parameter when SupportsFields is true", op.id, "fields"))
+		}
+	}
+	for _, param := range op.pathParams {
+		if _, ok := op.inputSchema.Properties[param]; !ok {
+			errs = append(errs, fmt.Errorf("operation %q: HTTP path param {%s} missing from input struct", op.id, param))
 		}
 	}
 	return errs

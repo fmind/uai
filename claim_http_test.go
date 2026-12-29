@@ -16,10 +16,10 @@ import (
 	"github.com/fmind/go-claims"
 
 	"github.com/fmind/uai"
+	"github.com/fmind/uai/httpapi"
+	"github.com/fmind/uai/httpsec"
+	uaimcp "github.com/fmind/uai/mcp"
 	"github.com/fmind/uai/secrets"
-	"github.com/fmind/uai/transport/httpapi"
-	uaimcp "github.com/fmind/uai/transport/mcp"
-	"github.com/fmind/uai/transport/proxy"
 )
 
 var modHTTP = claims.Module{
@@ -62,7 +62,7 @@ func TestHTTPAgentDiscoveryAndHardening(t *testing.T) {
 			"skills/data-gouv-fr/SKILL.md":          {Data: []byte("---\nname: data-gouv-fr\ndescription: Query datasets.\n---\nSee [API](references/api.md).\n")},
 			"skills/data-gouv-fr/references/api.md": {Data: []byte("# API\n")},
 		}
-		app.PromptsFS = fstest.MapFS{
+		app.PromptFS = fstest.MapFS{
 			"prompts/audit.md": {Data: []byte("---\nname: audit\ntitle: Audit\ndescription: Audit\narguments:\n  - name: id\n    description: ID\n    required: true\n---\nAudit {{.id}}\n")},
 		}
 		if err := uai.Handle(app, uai.OpSpec[searchIn, itemOut]{
@@ -71,7 +71,7 @@ func TestHTTPAgentDiscoveryAndHardening(t *testing.T) {
 			CLIPath:        []string{"datasets", "search"},
 			HTTPMethod:     http.MethodGet,
 			HTTPPath:       "/v1/datasets",
-			Annotations:    uai.ReadOnlyAnnotations(),
+			Annotations:    uai.ReadOnly(),
 			Auth:           uai.AuthSpec{Mode: uai.AuthRequired, Scopes: []string{"datasets:read"}},
 			SupportsFields: true,
 			KeepRequired:   []string{"id"},
@@ -87,7 +87,7 @@ func TestHTTPAgentDiscoveryAndHardening(t *testing.T) {
 			CLIPath:     []string{"datasets", "create"},
 			HTTPMethod:  http.MethodPost,
 			HTTPPath:    "/v1/datasets",
-			Annotations: uai.MutatingAnnotations(false, false),
+			Annotations: uai.Mutating(),
 			Auth:        uai.AuthSpec{Mode: uai.AuthRequired, Scopes: []string{"datasets:write"}},
 		}, func(_ context.Context, in createIn) (createOut, error) {
 			return createOut{Created: in.Name, Calls: createCalls.Add(1)}, nil
@@ -105,14 +105,14 @@ func TestHTTPAgentDiscoveryAndHardening(t *testing.T) {
 			c.Fatal(err)
 		}
 
-		authFn := func(_ context.Context, r *http.Request) (httpapi.Principal, error) {
+		authFn := func(_ context.Context, r *http.Request) (httpsec.Principal, error) {
 			switch r.Header.Get("Authorization") {
 			case "Bearer tok-a":
-				return httpapi.Principal{ID: "user-a", Scopes: []string{"datasets:read", "datasets:write"}}, nil
+				return httpsec.Principal{ID: "user-a", Scopes: []string{"datasets:read", "datasets:write"}}, nil
 			case "Bearer tok-b":
-				return httpapi.Principal{ID: "user-b", Scopes: []string{"datasets:read", "datasets:write"}}, nil
+				return httpsec.Principal{ID: "user-b", Scopes: []string{"datasets:read", "datasets:write"}}, nil
 			default:
-				return httpapi.Principal{}, httpapi.ErrInvalidPrincipal
+				return httpsec.Principal{}, httpsec.ErrInvalidToken
 			}
 		}
 
@@ -341,24 +341,24 @@ func TestHTTPNativeProxyHardening(t *testing.T) {
 		}
 
 		c.Step("Refuse non-loopback bind without inbound AuthVerifier when secrets are injected", func() {
-			if _, err := proxy.NewHandler(proxy.Config{
-				Origins:                 origins,
-				ListenAddr:              "0.0.0.0:8081",
-				AllowLoopbackForTesting: true,
-				AllowHTTPForTesting:     true,
-				Secrets:                 resolver,
+			if _, err := httpapi.NewProxyHandler(httpapi.ProxyConfig{
+				ListenAddr:        "0.0.0.0:8081",
+				Origins:           origins,
+				AllowLoopback:     true,
+				AllowInsecureHTTP: true,
+				Secrets:           resolver,
 			}); err == nil {
 				c.Fatal("expected non-loopback credential-injecting proxy without AuthVerifier to fail closed")
 			}
 		})
 
 		c.Step("Enforce per-origin secret isolation, header scrubbing, HTML sandboxing, redirect stripping, and pre-mux traversal rejection", func() {
-			h, err := proxy.NewHandler(proxy.Config{
-				Origins:                 origins,
-				ListenAddr:              "127.0.0.1:8081",
-				AllowLoopbackForTesting: true,
-				AllowHTTPForTesting:     true,
-				Secrets:                 resolver,
+			h, err := httpapi.NewProxyHandler(httpapi.ProxyConfig{
+				ListenAddr:        "127.0.0.1:8081",
+				Origins:           origins,
+				AllowLoopback:     true,
+				AllowInsecureHTTP: true,
+				Secrets:           resolver,
 			})
 			if err != nil {
 				c.Fatal(err)

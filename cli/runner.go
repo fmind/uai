@@ -1,7 +1,8 @@
-// Package runner owns the unified urfave/cli/v3 binary entrypoint, signal and
+// Package cli owns the unified urfave/cli/v3 binary entrypoint, signal and
 // semantic exit-code mapping, safe XDG configuration loading (never implicit
-// CWD), and the pluggable Surface registry with parent-group command merging.
-package runner
+// CWD), the pluggable Surface registry with parent-group command merging, and
+// the built-in agent-first CLI domain, schema, manifest, skill, and prompt groups.
+package cli
 
 import (
 	"context"
@@ -21,7 +22,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/urfave/cli/v3"
+	ufcli "github.com/urfave/cli/v3"
 
 	"github.com/fmind/uai"
 	"github.com/fmind/uai/httpsec"
@@ -40,7 +41,7 @@ var (
 type Surface interface {
 	Name() string
 	Summary() string
-	Commands(rt *Runtime) ([]*cli.Command, error)
+	Commands(rt *Runtime) ([]*ufcli.Command, error)
 }
 
 // IO configures standard streams and environment lookup for testable execution.
@@ -62,7 +63,7 @@ type Runtime struct {
 	Stderr         io.Writer
 	Redactor       *logx.Redactor
 	Logger         *slog.Logger
-	Config         map[string]any
+	Config         map[string]any //allow:dynamic-map open-ended user YAML configuration values
 	ConfigDir      string
 	LookupEnv      func(string) (string, bool)
 	Secrets        *secrets.Resolver
@@ -77,7 +78,7 @@ type Runtime struct {
 // EnableServerLogging switches rt.Logger to JSON structured logs at LevelInfo
 // (unless the user explicitly configured --log-level) for long-running HTTP
 // and MCP server modes.
-func (rt *Runtime) EnableServerLogging(c *cli.Command) {
+func (rt *Runtime) EnableServerLogging(c *ufcli.Command) {
 	if rt == nil {
 		return
 	}
@@ -98,7 +99,7 @@ func ServeHTTP(ctx context.Context, addr string, handler http.Handler) error {
 
 // WriteOutput writes val to rt.Stdout honoring --format, --pretty, and ANSI
 // color settings (never emitting ANSI escapes in JSON mode).
-func WriteOutput(rt *Runtime, c *cli.Command, val any) error {
+func WriteOutput(rt *Runtime, c *ufcli.Command, val any) error {
 	if rt.FormatText || (c != nil && c.Root().String("format") == "text") {
 		return writeTextOutput(rt.Stdout, val, rt.ColorEnabled)
 	}
@@ -168,15 +169,19 @@ func Execute(ctx context.Context, app *uai.App, args []string, ioCfg IO, surface
 	}
 
 	redactor := logx.NewRedactor()
+	appName := ""
+	if app != nil {
+		appName = app.Name
+	}
 	rt := &Runtime{
 		App:       app,
-		EnvPrefix: toEnvPrefix(app.Name),
+		EnvPrefix: toEnvPrefix(appName),
 		Stdin:     ioCfg.Stdin,
 		Stdout:    ioCfg.Stdout,
 		Stderr:    ioCfg.Stderr,
 		Redactor:  redactor,
 		Logger:    logx.NewLogger(ioCfg.Stderr, logx.Options{Level: slog.LevelWarn, Redactor: redactor}),
-		Config:    map[string]any{},
+		Config:    map[string]any{}, //allow:dynamic-map open-ended user YAML configuration values
 		ConfigDir: ioCfg.ConfigDir,
 		LookupEnv: ioCfg.LookupEnv,
 	}
@@ -199,33 +204,33 @@ func Execute(ctx context.Context, app *uai.App, args []string, ioCfg IO, surface
 }
 
 // Build assembles the root urfave/cli/v3 Command with merged surface groups.
-func Build(rt *Runtime, surfaces ...Surface) (*cli.Command, error) {
+func Build(rt *Runtime, surfaces ...Surface) (*ufcli.Command, error) {
 	prefix := rt.EnvPrefix
-	root := &cli.Command{
+	root := &ufcli.Command{
 		Name:                  rt.App.Name,
 		Usage:                 rt.App.Description,
 		Version:               rt.App.Version,
 		Writer:                rt.Stdout,
 		ErrWriter:             rt.Stderr,
 		EnableShellCompletion: true,
-		ExitErrHandler:        func(_ context.Context, _ *cli.Command, _ error) {},
-		OnUsageError: func(_ context.Context, _ *cli.Command, err error, _ bool) error {
+		ExitErrHandler:        func(_ context.Context, _ *ufcli.Command, _ error) {},
+		OnUsageError: func(_ context.Context, _ *ufcli.Command, err error, _ bool) error {
 			return uai.UsageError(err.Error())
 		},
-		CommandNotFound: func(_ context.Context, _ *cli.Command, cmdName string) {
+		CommandNotFound: func(_ context.Context, _ *ufcli.Command, cmdName string) {
 			rt.unknownCmdErr = uai.UsageError(fmt.Sprintf("unknown command %q", cmdName))
 		},
-		Flags: []cli.Flag{
-			&cli.StringFlag{
+		Flags: []ufcli.Flag{
+			&ufcli.StringFlag{
 				Name:    "config",
 				Usage:   "Explicit YAML config file path (CWD configs are never auto-loaded)",
-				Sources: cli.EnvVars(prefix + "_CONFIG"),
+				Sources: ufcli.EnvVars(prefix + "_CONFIG"),
 			},
-			&cli.StringFlag{
+			&ufcli.StringFlag{
 				Name:    "format",
 				Value:   "json",
 				Usage:   "Output format: json (default) or text",
-				Sources: cli.EnvVars(prefix + "_FORMAT"),
+				Sources: ufcli.EnvVars(prefix + "_FORMAT"),
 				Validator: func(v string) error {
 					if v != "json" && v != "text" {
 						return uai.UsageError(fmt.Sprintf("invalid --format %q (expected json or text)", v))
@@ -233,15 +238,15 @@ func Build(rt *Runtime, surfaces ...Surface) (*cli.Command, error) {
 					return nil
 				},
 			},
-			&cli.BoolFlag{
+			&ufcli.BoolFlag{
 				Name:  "pretty",
 				Usage: "Indent JSON output for interactive reading",
 			},
-			&cli.BoolFlag{
+			&ufcli.BoolFlag{
 				Name:  "jsonl",
 				Usage: "Emit one compact JSON object per line for paged list items",
 			},
-			&cli.StringFlag{
+			&ufcli.StringFlag{
 				Name:  "color",
 				Value: "auto",
 				Usage: "Color mode for --format text: auto, always, or never",
@@ -252,32 +257,32 @@ func Build(rt *Runtime, surfaces ...Surface) (*cli.Command, error) {
 					return nil
 				},
 			},
-			&cli.BoolFlag{
+			&ufcli.BoolFlag{
 				Name:  "no-color",
 				Usage: "Disable ANSI color in --format text (alias for --color=never)",
 			},
-			&cli.BoolFlag{
+			&ufcli.BoolFlag{
 				Name:  "no-input",
 				Usage: "Fail fast instead of prompting interactively",
 			},
-			&cli.StringFlag{
+			&ufcli.StringFlag{
 				Name:    "log-level",
 				Value:   "warn",
 				Usage:   "Diagnostic slog level on stderr: debug, info, warn, error",
-				Sources: cli.EnvVars(prefix + "_LOG_LEVEL"),
+				Sources: ufcli.EnvVars(prefix + "_LOG_LEVEL"),
 			},
-			&cli.DurationFlag{
+			&ufcli.DurationFlag{
 				Name:    "timeout",
 				Value:   uai.DefaultOpTimeout,
 				Usage:   "Bounded execution timeout",
-				Sources: cli.EnvVars(prefix + "_TIMEOUT"),
+				Sources: ufcli.EnvVars(prefix + "_TIMEOUT"),
 			},
-			&cli.StringFlag{
+			&ufcli.StringFlag{
 				Name:  "secret-stdin",
 				Usage: "Explicitly read the named secret from stdin (mutually exclusive with --input -)",
 			},
 		},
-		Before: func(ctx context.Context, c *cli.Command) (context.Context, error) {
+		Before: func(ctx context.Context, c *ufcli.Command) (context.Context, error) {
 			return initRuntime(ctx, rt, c)
 		},
 	}
@@ -288,7 +293,7 @@ func Build(rt *Runtime, surfaces ...Surface) (*cli.Command, error) {
 	return root, nil
 }
 
-func initRuntime(ctx context.Context, rt *Runtime, c *cli.Command) (context.Context, error) {
+func initRuntime(ctx context.Context, rt *Runtime, c *ufcli.Command) (context.Context, error) {
 	rt.FormatText = c.String("format") == "text"
 	rt.NoInput = c.Bool("no-input")
 	rt.ColorEnabled = resolveColorEnabled(rt, c)
@@ -325,7 +330,7 @@ func initRuntime(ctx context.Context, rt *Runtime, c *cli.Command) (context.Cont
 	return ctx, nil
 }
 
-func applyConfigDefaults(rt *Runtime, c *cli.Command) {
+func applyConfigDefaults(rt *Runtime, c *ufcli.Command) {
 	if len(rt.Config) == 0 {
 		return
 	}
@@ -353,7 +358,7 @@ func applyConfigDefaults(rt *Runtime, c *cli.Command) {
 	}
 }
 
-func resolveColorEnabled(rt *Runtime, c *cli.Command) bool {
+func resolveColorEnabled(rt *Runtime, c *ufcli.Command) bool {
 	if !rt.FormatText || c.Bool("no-color") {
 		return false
 	}
@@ -375,11 +380,26 @@ func resolveColorEnabled(rt *Runtime, c *cli.Command) bool {
 	if v, ok := rt.LookupEnv("FORCE_COLOR"); ok && v != "" && v != "0" {
 		return true
 	}
-	return false
+	if v, ok := rt.LookupEnv("CLICOLOR_FORCE"); ok && v != "" && v != "0" {
+		return true
+	}
+	return isTerminalWriter(rt.Stdout)
 }
 
-func mountSurfaces(root *cli.Command, rt *Runtime, surfaces []Surface) error {
-	merged := make(map[string]*cli.Command)
+func isTerminalWriter(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
+}
+
+func mountSurfaces(root *ufcli.Command, rt *Runtime, surfaces []Surface) error {
+	merged := make(map[string]*ufcli.Command)
 	var order []string
 	for _, s := range surfaces {
 		if s == nil {
@@ -427,7 +447,7 @@ func MapExitError(ctx context.Context, rt *Runtime, err error) int {
 		writeError(rt, uerr)
 		return uerr.Code.ExitCode()
 	}
-	if exitErr, ok := errors.AsType[cli.ExitCoder](err); ok {
+	if exitErr, ok := errors.AsType[ufcli.ExitCoder](err); ok {
 		if exitErr.ExitCode() != 0 {
 			uerr := uai.UsageError(err.Error())
 			if exitErr.ExitCode() != uai.ExitUsage {
@@ -442,15 +462,14 @@ func MapExitError(ctx context.Context, rt *Runtime, err error) int {
 	return uerr.Code.ExitCode()
 }
 
-// WriteError emits one redacted error envelope (JSON default, single line in text mode) on stderr.
 func writeError(rt *Runtime, uerr *uai.Error) {
-	env := uerr.Envelope(rt.Redactor.RedactString)
+	var redactFn func(string) string
+	if rt.Redactor != nil {
+		redactFn = rt.Redactor.RedactString
+	}
+	env := uerr.Envelope(redactFn)
 	if rt.FormatText {
-		if env.Hint != "" {
-			_, _ = fmt.Fprintf(rt.Stderr, "%s: %s (%s)\n", rt.App.Name, env.Message, env.Hint)
-			return
-		}
-		_, _ = fmt.Fprintf(rt.Stderr, "%s: %s\n", rt.App.Name, env.Message)
+		writeTextError(rt, env)
 		return
 	}
 	raw, err := json.Marshal(env, json.Deterministic(true))
@@ -461,8 +480,26 @@ func writeError(rt *Runtime, uerr *uai.Error) {
 	_, _ = rt.Stderr.Write(append(raw, '\n'))
 }
 
-// loadSafeConfig loads ONLY an explicit --config file or the user's XDG config
-// file (<XDG_CONFIG_HOME>/<app>/config.yaml), never auto-loading from CWD.
+func writeTextError(rt *Runtime, env uai.ErrorEnvelope) {
+	appName := "uai"
+	if rt.App != nil && rt.App.Name != "" {
+		appName = uai.EscapeTTYText(rt.App.Name)
+	}
+	msg := uai.EscapeTTYText(env.Message)
+	if env.Hint != "" {
+		_, _ = fmt.Fprintf(rt.Stderr, "%s: %s (%s)\n", appName, msg, uai.EscapeTTYText(env.Hint))
+	} else {
+		_, _ = fmt.Fprintf(rt.Stderr, "%s: %s\n", appName, msg)
+	}
+	for _, fe := range env.FieldErrors {
+		if fe.Pointer != "" {
+			_, _ = fmt.Fprintf(rt.Stderr, "  %s: %s\n", uai.EscapeTTYText(fe.Pointer), uai.EscapeTTYText(fe.Message))
+			continue
+		}
+		_, _ = fmt.Fprintf(rt.Stderr, "  %s\n", uai.EscapeTTYText(fe.Message))
+	}
+}
+
 func loadSafeConfig(rt *Runtime, explicitPath, xdgDir string) error {
 	var data []byte
 	var err error
@@ -491,7 +528,7 @@ func loadSafeConfig(rt *Runtime, explicitPath, xdgDir string) error {
 	if len(data) == 0 {
 		return nil
 	}
-	var cfg map[string]any
+	var cfg map[string]any //allow:dynamic-map open-ended user YAML configuration values
 	if err := safeyaml.UnmarshalStrict(data, &cfg); err != nil {
 		return uai.UsageError(fmt.Sprintf("invalid config YAML: %v", err))
 	}
@@ -570,10 +607,10 @@ func writeTextOutput(w io.Writer, val any, color bool) error {
 		return esc
 	}
 	switch x := val.(type) {
-	case map[string]any:
+	case map[string]any: //allow:dynamic-map generic JSON AST text table rendering
 		if items, ok := x["items"].([]any); ok {
 			for i, item := range items {
-				if m, ok := item.(map[string]any); ok {
+				if m, ok := item.(map[string]any); ok { //allow:dynamic-map generic JSON AST item row
 					writeMapRow(tw, i, m, formatKey)
 				} else {
 					_, _ = fmt.Fprintf(tw, "%d\t%s\n", i+1, uai.EscapeTTYText(fmt.Sprint(item)))
@@ -594,7 +631,7 @@ func writeTextOutput(w io.Writer, val any, color bool) error {
 	}
 }
 
-func writeMapRow(tw *tabwriter.Writer, idx int, m map[string]any, formatKey func(string) string) {
+func writeMapRow(tw *tabwriter.Writer, idx int, m map[string]any, formatKey func(string) string) { //allow:dynamic-map generic JSON AST item row
 	keys := sortedMapKeys(m)
 	parts := make([]string, 0, len(keys))
 	for _, k := range keys {
@@ -603,7 +640,7 @@ func writeMapRow(tw *tabwriter.Writer, idx int, m map[string]any, formatKey func
 	_, _ = fmt.Fprintf(tw, "%d\t%s\n", idx+1, strings.Join(parts, "\t"))
 }
 
-func sortedMapKeys(m map[string]any) []string {
+func sortedMapKeys(m map[string]any) []string { //allow:dynamic-map generic JSON AST key sorting
 	keys := make([]string, 0, len(m))
 	for k := range m {
 		keys = append(keys, k)

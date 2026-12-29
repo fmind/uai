@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json/v2"
 	"fmt"
+	"maps"
 	"net/http"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -47,15 +49,36 @@ type Annotations struct {
 	OpenWorld   bool `json:"open_world"`
 }
 
+// InvokeResult holds the validated, sanitized operation output alongside
+// its canonical deterministic JSON encoding and out-of-band response metadata.
+type InvokeResult struct {
+	Value any
+	JSON  []byte
+	Meta  ResponseMeta
+}
+
+// MarshalJSONBytes returns compact deterministic JSON for r, reusing pre-encoded
+// r.JSON when populated.
+func (r InvokeResult) MarshalJSONBytes() ([]byte, error) {
+	if len(r.JSON) > 0 {
+		return slices.Clone(r.JSON), nil
+	}
+	raw, err := json.Marshal(r.Value, json.Deterministic(true))
+	if err != nil {
+		return nil, RuntimeError("marshal operation result", err)
+	}
+	return raw, nil
+}
+
 // OpInvoker executes an operation after validation, allowing OpMiddleware to
 // wrap telemetry, caching, auditing, or billing uniformly across all surfaces.
-type OpInvoker func(ctx context.Context, op *Operation, rawInput any, opts InvokeOptions) (any, ResponseMeta, error)
+type OpInvoker func(ctx context.Context, op *Operation, rawInput any, opts InvokeOptions) (InvokeResult, error)
 
 // OpMiddleware intercepts operation invocations across CLI, MCP, and HTTP.
 type OpMiddleware func(next OpInvoker) OpInvoker
 
-// ReadOnlyAnnotations returns explicit annotations for a side-effect-free open-world operation.
-func ReadOnlyAnnotations() Annotations {
+// ReadOnly returns explicit annotations for a side-effect-free open-world operation.
+func ReadOnly() Annotations {
 	return Annotations{
 		Explicit:    true,
 		ReadOnly:    true,
@@ -65,9 +88,9 @@ func ReadOnlyAnnotations() Annotations {
 	}
 }
 
-// LocalReadOnlyAnnotations returns explicit annotations for a side-effect-free
+// LocalReadOnly returns explicit annotations for a side-effect-free
 // closed-world local operation (for example SQLite, Git, or local files).
-func LocalReadOnlyAnnotations() Annotations {
+func LocalReadOnly() Annotations {
 	return Annotations{
 		Explicit:    true,
 		ReadOnly:    true,
@@ -77,27 +100,41 @@ func LocalReadOnlyAnnotations() Annotations {
 	}
 }
 
-// MutatingAnnotations returns explicit annotations for a state-changing open-world operation.
-func MutatingAnnotations(destructive, idempotent bool) Annotations {
+// Mutating returns explicit annotations for a state-changing open-world operation.
+// Chain AsDestructive() or AsIdempotent() to declare destructive or idempotent writes.
+func Mutating() Annotations {
 	return Annotations{
 		Explicit:    true,
 		ReadOnly:    false,
-		Destructive: destructive,
-		Idempotent:  idempotent,
+		Destructive: false,
+		Idempotent:  false,
 		OpenWorld:   true,
 	}
 }
 
-// LocalMutatingAnnotations returns explicit annotations for a state-changing
-// closed-world local operation (for example SQLite, Git, or local daemons).
-func LocalMutatingAnnotations(destructive, idempotent bool) Annotations {
+// LocalMutating returns explicit annotations for a state-changing closed-world
+// local operation (for example SQLite, Git, or local files).
+// Chain AsDestructive() or AsIdempotent() as needed.
+func LocalMutating() Annotations {
 	return Annotations{
 		Explicit:    true,
 		ReadOnly:    false,
-		Destructive: destructive,
-		Idempotent:  idempotent,
+		Destructive: false,
+		Idempotent:  false,
 		OpenWorld:   false,
 	}
+}
+
+// AsDestructive returns a copy of a marked destructive.
+func (a Annotations) AsDestructive() Annotations {
+	a.Destructive = true
+	return a
+}
+
+// AsIdempotent returns a copy of a marked idempotent.
+func (a Annotations) AsIdempotent() Annotations {
+	a.Idempotent = true
+	return a
 }
 
 // ClosedWorld returns a copy of a with OpenWorld set to false.
@@ -152,41 +189,71 @@ type ResponseMeta struct {
 
 type responseMetaKey struct{}
 
-// WithResponseMeta returns a child context holding a mutable ResponseMeta slot.
+type responseMetaSlot struct {
+	mu   sync.Mutex
+	meta ResponseMeta
+}
+
+func (s *responseMetaSlot) set(meta ResponseMeta) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	wasAuth := s.meta.Authenticated
+	s.meta = meta
+	if wasAuth {
+		s.meta.Authenticated = true
+	}
+}
+
+func (s *responseMetaSlot) markAuthenticated() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.meta.Authenticated = true
+}
+
+func (s *responseMetaSlot) snapshot() ResponseMeta {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := s.meta
+	cp.Warnings = slices.Clone(s.meta.Warnings)
+	return cp
+}
+
+// WithResponseMeta returns a child context holding a synchronized ResponseMeta slot.
 func WithResponseMeta(ctx context.Context) (context.Context, *ResponseMeta) {
-	meta := &ResponseMeta{}
-	return context.WithValue(ctx, responseMetaKey{}, meta), meta
+	slot := &responseMetaSlot{}
+	return context.WithValue(ctx, responseMetaKey{}, slot), &slot.meta
+}
+
+func withResponseMetaSlot(ctx context.Context) (context.Context, *responseMetaSlot) {
+	slot := &responseMetaSlot{}
+	return context.WithValue(ctx, responseMetaKey{}, slot), slot
 }
 
 // SetResponseMeta writes meta into the context slot if present, preserving any
 // Authenticated signal already recorded by secret resolution.
 func SetResponseMeta(ctx context.Context, meta ResponseMeta) {
-	if slot, ok := ctx.Value(responseMetaKey{}).(*ResponseMeta); ok && slot != nil {
-		wasAuth := slot.Authenticated
-		*slot = meta
-		if wasAuth {
-			slot.Authenticated = true
-		}
+	if slot, ok := ctx.Value(responseMetaKey{}).(*responseMetaSlot); ok && slot != nil {
+		slot.set(meta)
 	}
 }
 
 type trackingSecretLookup struct {
 	inner SecretLookup
-	meta  *ResponseMeta
+	slot  *responseMetaSlot
 }
 
 func (t *trackingSecretLookup) Get(ctx context.Context, name string) (string, bool, error) {
 	val, ok, err := t.inner.Get(ctx, name)
-	if ok && err == nil && t.meta != nil {
-		t.meta.Authenticated = true
+	if ok && err == nil && t.slot != nil {
+		t.slot.markAuthenticated()
 	}
 	return val, ok, err
 }
 
 func (t *trackingSecretLookup) Require(ctx context.Context, name string) (string, error) {
 	val, err := t.inner.Require(ctx, name)
-	if err == nil && t.meta != nil {
-		t.meta.Authenticated = true
+	if err == nil && t.slot != nil {
+		t.slot.markAuthenticated()
 	}
 	return val, err
 }
@@ -224,41 +291,118 @@ type InvokeOptions struct {
 
 // Operation is the compiled, immutable runtime descriptor for one registered UAI op.
 type Operation struct {
-	ID               string
-	Summary          string
-	Description      string
-	CLIPath          []string
-	HTTPMethod       string
-	HTTPPath         string
-	PathParams       []string
-	Annotations      Annotations
-	Auth             AuthSpec
-	Timeout          time.Duration
-	HasDryRun        bool
-	SupportsFields   bool
-	KeepRequired     []string
-	CursorParam      string
-	AllowedFields    map[string]struct{}
-	MaxResponseBytes int
-	Examples         []Example
-	TenantPrivate    bool
+	id               string
+	summary          string
+	description      string
+	cliPath          []string
+	httpMethod       string
+	httpPath         string
+	pathParams       []string
+	annotations      Annotations
+	auth             AuthSpec
+	timeout          time.Duration
+	hasDryRun        bool
+	supportsFields   bool
+	keepRequired     []string
+	cursorParam      string
+	allowedFields    map[string]struct{}
+	maxResponseBytes int
+	examples         []Example
+	tenantPrivate    bool
 
-	InputSchema    *jsonschema.Schema
-	InputResolved  *jsonschema.Resolved
-	OutputSchema   *jsonschema.Schema
-	OutputResolved *jsonschema.Resolved
-	DryRunSchema   *jsonschema.Schema
+	inputSchema    *jsonschema.Schema
+	inputResolved  *jsonschema.Resolved
+	outputSchema   *jsonschema.Schema
+	outputResolved *jsonschema.Resolved
+	dryRunSchema   *jsonschema.Schema
 
 	app       *App
 	inputType reflect.Type
 	invokeFn  func(ctx context.Context, raw any, dryRun bool) (any, error)
 }
 
+// ID returns the canonical dot-separated operation identifier.
+func (op *Operation) ID() string { return op.id }
+
+// Summary returns the short imperative operation summary.
+func (op *Operation) Summary() string { return op.summary }
+
+// Description returns the optional extended operation description.
+func (op *Operation) Description() string { return op.description }
+
+// CLIPath returns a defensive copy of the operation's CLI command path.
+func (op *Operation) CLIPath() []string { return slices.Clone(op.cliPath) }
+
+// HTTPMethod returns the normalized HTTP verb for this operation, or empty for non-HTTP ops.
+func (op *Operation) HTTPMethod() string { return op.httpMethod }
+
+// HTTPPath returns the HTTP path template for this operation, or empty for non-HTTP ops.
+func (op *Operation) HTTPPath() string { return op.httpPath }
+
+// PathParams returns a defensive copy of path parameter names declared in HTTPPath.
+func (op *Operation) PathParams() []string { return slices.Clone(op.pathParams) }
+
+// Annotations returns the operation's explicit safety annotations.
+func (op *Operation) Annotations() Annotations { return op.annotations }
+
+// Auth returns a defensive copy of the operation's credential and scope spec.
+func (op *Operation) Auth() AuthSpec {
+	return AuthSpec{
+		Mode:    op.auth.Mode,
+		Secrets: slices.Clone(op.auth.Secrets),
+		Scopes:  slices.Clone(op.auth.Scopes),
+	}
+}
+
+// Timeout returns the operation's execution timeout.
+func (op *Operation) Timeout() time.Duration { return op.timeout }
+
+// HasDryRun reports whether this operation defines a DryRun preview handler.
+func (op *Operation) HasDryRun() bool { return op.hasDryRun }
+
+// SupportsFields reports whether this operation supports allowlisted field projection.
+func (op *Operation) SupportsFields() bool { return op.supportsFields }
+
+// KeepRequired returns a defensive copy of field names preserved during field projection.
+func (op *Operation) KeepRequired() []string { return slices.Clone(op.keepRequired) }
+
+// CursorParam returns the optional pagination cursor parameter name.
+func (op *Operation) CursorParam() string { return op.cursorParam }
+
+// AllowedFields returns a defensive copy of allowlisted field names for projection.
+func (op *Operation) AllowedFields() map[string]struct{} { return maps.Clone(op.allowedFields) }
+
+// MaxResponseBytes returns the operation's default serialized response byte cap.
+func (op *Operation) MaxResponseBytes() int { return op.maxResponseBytes }
+
+// Examples returns a defensive copy of the operation's typed examples.
+func (op *Operation) Examples() []Example { return slices.Clone(op.examples) }
+
+// TenantPrivate reports whether lookup misses should normalize 403/404 uniformly.
+func (op *Operation) TenantPrivate() bool { return op.tenantPrivate }
+
+// InputSchema returns the compiled JSON Schema 2020-12 input schema.
+func (op *Operation) InputSchema() *jsonschema.Schema { return op.inputSchema }
+
+// OutputSchema returns the compiled JSON Schema 2020-12 output schema.
+func (op *Operation) OutputSchema() *jsonschema.Schema { return op.outputSchema }
+
+// DryRunSchema returns the compiled DryRunResult schema, or nil when HasDryRun is false.
+func (op *Operation) DryRunSchema() *jsonschema.Schema { return op.dryRunSchema }
+
+// ValidateOutput validates val against the compiled output schema.
+func (op *Operation) ValidateOutput(val any) error {
+	if op.outputResolved == nil {
+		return nil
+	}
+	return op.outputResolved.Validate(val)
+}
+
 // Invoke applies schema defaults, validates rawInput against InputSchema,
 // runs registered App middlewares, enforces operation timeout, executes either
 // DryRun or Handler, validates output, sanitizes untrusted display strings,
 // applies optional field masks, and enforces MaxResponseBytes.
-func (op *Operation) Invoke(ctx context.Context, rawInput any, opts InvokeOptions) (any, ResponseMeta, error) {
+func (op *Operation) Invoke(ctx context.Context, rawInput any, opts InvokeOptions) (InvokeResult, error) {
 	var chain OpInvoker = op.invokeCore
 	if op.app != nil && len(op.app.middlewares) > 0 {
 		for _, mw := range slices.Backward(op.app.middlewares) {
@@ -270,77 +414,85 @@ func (op *Operation) Invoke(ctx context.Context, rawInput any, opts InvokeOption
 	return chain(ctx, op, rawInput, opts)
 }
 
-func (op *Operation) invokeCore(ctx context.Context, _ *Operation, rawInput any, opts InvokeOptions) (any, ResponseMeta, error) {
-	input := prepareOperationInput(rawInput, op.InputResolved)
-	if err := ValidateValue(op.InputSchema, op.InputResolved, input); err != nil {
-		return nil, ResponseMeta{}, err
+func (op *Operation) invokeCore(ctx context.Context, _ *Operation, rawInput any, opts InvokeOptions) (InvokeResult, error) {
+	input := prepareOperationInput(rawInput, op.inputResolved)
+	if err := ValidateValue(op.inputSchema, op.inputResolved, input); err != nil {
+		return InvokeResult{}, err
 	}
-	if opts.DryRun && !op.HasDryRun {
-		return nil, ResponseMeta{}, UsageError("operation does not support --dry-run")
+	if opts.DryRun && !op.hasDryRun {
+		return InvokeResult{}, UsageError("operation does not support --dry-run")
 	}
 
 	timeout := opts.Timeout
 	if timeout <= 0 {
-		timeout = op.Timeout
+		timeout = op.timeout
 	}
 	if timeout <= 0 {
 		timeout = DefaultOpTimeout
 	}
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	runCtx, metaSlot := WithResponseMeta(runCtx)
+	runCtx, metaSlot := withResponseMetaSlot(runCtx)
 	if sec := SecretsFromContext(runCtx); sec != nil {
-		runCtx = WithSecrets(runCtx, &trackingSecretLookup{inner: sec, meta: metaSlot})
+		runCtx = WithSecrets(runCtx, &trackingSecretLookup{inner: sec, slot: metaSlot})
 	}
 
 	res, err := op.invokeFn(runCtx, input, opts.DryRun)
+	meta := metaSlot.snapshot()
 	if err != nil {
-		return nil, *metaSlot, NormalizePrivateLookup(err, op.TenantPrivate)
+		return InvokeResult{Meta: meta}, NormalizePrivateLookup(err, op.tenantPrivate)
 	}
+	return op.finalizeOutput(res, meta, opts)
+}
 
+func (op *Operation) finalizeOutput(res any, meta ResponseMeta, opts InvokeOptions) (InvokeResult, error) {
 	rawOut, err := json.Marshal(res, json.Deterministic(true))
 	if err != nil {
-		return nil, *metaSlot, RuntimeError("marshal operation result", err)
+		return InvokeResult{Meta: meta}, RuntimeError("marshal operation result", err)
 	}
 	generic, err := DecodeExactJSON(rawOut)
 	if err != nil {
-		return nil, *metaSlot, RuntimeError("normalize operation result", err)
+		return InvokeResult{Meta: meta}, RuntimeError("normalize operation result", err)
 	}
 	if !opts.SkipSanitize {
 		generic = SanitizeJSONValue(generic)
 	}
 	if !opts.DryRun && len(opts.Fields) > 0 {
-		if !op.SupportsFields {
-			return nil, *metaSlot, UsageError("operation does not support field projection")
+		if !op.supportsFields {
+			return InvokeResult{Meta: meta}, UsageError("operation does not support field projection")
 		}
-		generic, err = ProjectFields(generic, opts.Fields, op.AllowedFields, op.KeepRequired)
+		generic, err = ProjectFields(generic, opts.Fields, op.allowedFields, op.keepRequired)
 		if err != nil {
-			return nil, *metaSlot, err
+			return InvokeResult{Meta: meta}, err
 		}
 	}
-	if !opts.DryRun && op.OutputResolved != nil {
-		if err := op.OutputResolved.Validate(generic); err != nil {
-			return nil, *metaSlot, RuntimeError("operation output violated declared outputSchema", err)
+	if !opts.DryRun && op.outputResolved != nil {
+		if err := op.outputResolved.Validate(generic); err != nil {
+			return InvokeResult{Meta: meta}, RuntimeError("operation output violated declared outputSchema", err)
 		}
 	}
-	maxBytes, err := resolveMaxBytes(opts.MaxResponseBytes, op.MaxResponseBytes)
+	maxBytes, err := resolveMaxBytes(opts.MaxResponseBytes, op.maxResponseBytes)
 	if err != nil {
-		return nil, *metaSlot, err
+		return InvokeResult{Meta: meta}, err
 	}
 	if !opts.DryRun && maxBytes > 0 {
 		generic, err = EnforceMapPageByteBudget(generic, maxBytes)
 		if err != nil {
-			return nil, *metaSlot, err
+			return InvokeResult{Meta: meta}, err
 		}
 	}
-	return generic, *metaSlot, nil
+	finalJSON, err := json.Marshal(generic, json.Deterministic(true))
+	if err != nil {
+		return InvokeResult{Meta: meta}, RuntimeError("marshal final operation result", err)
+	}
+	return InvokeResult{Value: generic, JSON: finalJSON, Meta: meta}, nil
 }
 
 func prepareOperationInput(rawInput any, res *jsonschema.Resolved) any {
 	if rawInput == nil {
-		rawInput = map[string]any{}
+		rawInput = map[string]any{} //allow:dynamic-map schema-less JSON AST input object
 	}
-	m, ok := rawInput.(map[string]any)
+	m, ok := rawInput.(map[string]any) //allow:dynamic-map schema-less JSON AST input object
 	if !ok {
 		return rawInput
 	}
@@ -397,7 +549,7 @@ func decodeTypedInput[In any](raw any) (In, error) {
 	}
 	var in In
 	if err := json.Unmarshal(b, &in); err != nil {
-		return zero, UsageError(fmt.Sprintf("decode input: %v", err))
+		return zero, UsageError("input JSON failed typed decoding").WithCause(err)
 	}
 	return in, nil
 }

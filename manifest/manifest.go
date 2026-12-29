@@ -8,6 +8,7 @@ import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
+	"net/url"
 	"path"
 	"regexp"
 	"slices"
@@ -30,22 +31,21 @@ var (
 	pluginNameStartRe = regexp.MustCompile(`^[a-z0-9]`)
 	pluginNameBadRe   = regexp.MustCompile(`[^a-z0-9.-]|[.-]$|--|\.\.`)
 	registryNameRe    = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]*/[a-z0-9][a-z0-9._-]*$`)
+	envPlaceholderRe  = regexp.MustCompile(`^\$\{[A-Z0-9_]+\}$`)
 )
 
-var allowedPluginKeys = []string{
-	"$schema",
-	"name",
-	"displayName",
-	"version",
-	"description",
-	"author",
-	"homepage",
-	"repository",
-	"license",
-	"privacyPolicyUrl",
-	"termsOfServiceUrl",
-	"keywords",
-	"extensions",
+// DefaultServerName derives a lowercase reverse-DNS MCP Registry / Server Card
+// name from app.Repository (stripping any .git suffix) or falls back to
+// io.github.local/<app.Name>.
+func DefaultServerName(app *uai.App) string {
+	repo := strings.TrimRight(strings.TrimSpace(app.Repository), "/")
+	repo = strings.TrimSuffix(repo, ".git")
+	if after, ok := strings.CutPrefix(repo, "https://github.com/"); ok {
+		if owner, name, found := strings.Cut(after, "/"); found && owner != "" && name != "" {
+			return "io.github." + strings.ToLower(owner) + "/" + strings.ToLower(name)
+		}
+	}
+	return "io.github.local/" + strings.ToLower(app.Name)
 }
 
 // Author identifies the plugin maintainer in plugin.json.
@@ -58,16 +58,19 @@ type Author struct {
 // PluginManifest models Agent Plugins 1.1.0 plugin.json (closed metadata
 // schema, zero lifecycle hooks; skills/ is auto-discovered by root convention).
 type PluginManifest struct {
-	Schema      string   `json:"$schema"`
-	Name        string   `json:"name"`
-	DisplayName string   `json:"displayName,omitzero"`
-	Version     string   `json:"version,omitzero"`
-	Description string   `json:"description,omitzero"`
-	Author      *Author  `json:"author,omitempty"`
-	Homepage    string   `json:"homepage,omitzero"`
-	Repository  string   `json:"repository,omitzero"`
-	License     string   `json:"license,omitzero"`
-	Keywords    []string `json:"keywords,omitempty"`
+	Schema            string         `json:"$schema"`
+	Name              string         `json:"name"`
+	DisplayName       string         `json:"displayName,omitzero"`
+	Version           string         `json:"version,omitzero"`
+	Description       string         `json:"description,omitzero"`
+	Author            *Author        `json:"author,omitempty"`
+	Homepage          string         `json:"homepage,omitzero"`
+	Repository        string         `json:"repository,omitzero"`
+	License           string         `json:"license,omitzero"`
+	PrivacyPolicyURL  string         `json:"privacyPolicyUrl,omitzero"`
+	TermsOfServiceURL string         `json:"termsOfServiceUrl,omitzero"`
+	Keywords          []string       `json:"keywords,omitempty"`
+	Extensions        jsontext.Value `json:"extensions,omitempty"`
 }
 
 // MCPServerEntry configures one MCP server entry in mcp.json.
@@ -250,56 +253,64 @@ func GenerateServerJSON(app *uai.App, registryName, publicMCPURL string) ([]byte
 }
 
 // VerifyPluginJSON enforces Agent Plugins 1.1.0 closed metadata and security
-// rules (matching $schema, closed top-level keys, valid plugin name regex, and
-// zero auto-executing lifecycle hooks).
+// rules (matching $schema, closed top-level keys, typed fields, valid plugin
+// name regex, and zero auto-executing lifecycle hooks).
 func VerifyPluginJSON(raw []byte) error {
-	var generic map[string]any
-	if err := json.Unmarshal(raw, &generic); err != nil {
-		return uai.UsageError("invalid plugin.json syntax")
-	}
-	if _, hasHooks := generic["hooks"]; hasHooks {
-		return uai.UsageError("plugin.json must not declare auto-executing lifecycle hooks")
-	}
-	for k := range generic {
-		if !slices.Contains(allowedPluginKeys, k) {
-			return uai.UsageError(fmt.Sprintf("plugin.json contains unsupported property %q", k))
+	var doc PluginManifest
+	if err := json.Unmarshal(raw, &doc, json.RejectUnknownMembers(true)); err != nil {
+		if strings.Contains(err.Error(), `"hooks"`) {
+			return uai.UsageError("plugin.json must not declare auto-executing lifecycle hooks")
 		}
+		return uai.UsageError("invalid or unsupported plugin.json schema")
 	}
-	if schema, _ := generic["$schema"].(string); schema != AgentPluginSchema {
+	if doc.Schema != AgentPluginSchema {
 		return uai.UsageError("plugin.json $schema must match " + AgentPluginSchema)
 	}
-	name, _ := generic["name"].(string)
-	trimmedName := strings.TrimSpace(name)
+	trimmedName := strings.TrimSpace(doc.Name)
 	if len(trimmedName) < 1 || len(trimmedName) > 64 || !pluginNameStartRe.MatchString(trimmedName) || pluginNameBadRe.MatchString(trimmedName) {
 		return uai.UsageError("plugin.json name must match Agent Plugins 1.1.0 portable name rules")
 	}
 	return nil
 }
 
-var forbiddenCommands = []string{"sh", "bash", "zsh", "fish", "cmd", "cmd.exe", "powershell", "pwsh", "npx", "uvx", "env"}
+var forbiddenCommands = []string{
+	"sh", "bash", "dash", "ash", "ksh", "zsh", "fish",
+	"cmd", "powershell", "pwsh",
+	"npx", "pnpx", "bunx", "uvx", "env",
+	"python", "python3", "node", "deno", "bun", "go",
+	"curl", "wget",
+}
 
-var unsafeDefaultFlags = []string{"--allow-mutations", "0.0.0.0"}
+var unsafeDefaultFlags = []string{
+	"--allow-mutations",
+	"--allow-unauthenticated",
+	"0.0.0.0",
+	"[::]",
+}
+
+var forbiddenEnvKeys = []string{
+	"plugin_root",
+	"plugin_data",
+	"ld_preload",
+	"ld_library_path",
+	"dyld_insert_libraries",
+	"path",
+	"http_proxy",
+	"https_proxy",
+	"all_proxy",
+}
 
 // VerifyMCPJSON enforces Agent Plugins 1.1.0 mcp.json invariants: matching
 // $schema, closed top-level keys, direct static binary invocation, zero shell
 // wrappers or unpinned remote runners, zero ${PLUGIN_ROOT} traversal, zero
-// unsafe default flags, and zero hardcoded secret values.
+// unsafe default flags, HTTPS-only remote URLs, and zero hardcoded secret values.
 func VerifyMCPJSON(raw []byte) error {
-	var generic map[string]any
-	if err := json.Unmarshal(raw, &generic); err != nil {
-		return uai.UsageError("invalid mcp.json syntax")
-	}
-	for k := range generic {
-		if k != "$schema" && k != "mcpServers" {
-			return uai.UsageError(fmt.Sprintf("mcp.json contains unsupported top-level property %q", k))
-		}
-	}
-	if schema, _ := generic["$schema"].(string); schema != AgentPluginMCPSchema {
-		return uai.UsageError("mcp.json $schema must match " + AgentPluginMCPSchema)
-	}
 	var doc MCPManifest
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return uai.UsageError("invalid mcp.json syntax")
+	if err := json.Unmarshal(raw, &doc, json.RejectUnknownMembers(true)); err != nil {
+		return uai.UsageError("invalid or unsupported mcp.json schema")
+	}
+	if doc.Schema != AgentPluginMCPSchema {
+		return uai.UsageError("mcp.json $schema must match " + AgentPluginMCPSchema)
 	}
 	if len(doc.MCPServers) == 0 {
 		return uai.UsageError("mcp.json must declare at least one server")
@@ -347,19 +358,55 @@ func VerifyNoDrift(generated, committed []byte, name string) error {
 }
 
 func verifyMCPEntry(name string, srv MCPServerEntry) error {
-	cmdLower := strings.ToLower(strings.TrimSpace(srv.Command))
-	isStdio := srv.Type == "" || srv.Type == "stdio" || cmdLower != ""
-	if isStdio {
-		if srv.Type == "stdio" && cmdLower == "" {
-			return uai.UsageError(fmt.Sprintf("mcp.json server %q stdio entry requires command", name))
-		}
-		base := strings.ToLower(path.Base(strings.ReplaceAll(cmdLower, `\`, "/")))
-		if slices.Contains(forbiddenCommands, base) {
-			return uai.UsageError(fmt.Sprintf("mcp.json server %q forbids shell/runner command %q", name, srv.Command))
+	isRemote := srv.Type == "http" || srv.Type == "streamable-http" || strings.TrimSpace(srv.URL) != ""
+	if isRemote {
+		if err := verifyMCPRemoteURL(name, srv.URL); err != nil {
+			return err
 		}
 	}
-	for _, arg := range srv.Args {
-		lower := strings.ToLower(arg)
+	if err := verifyMCPCommand(name, srv, isRemote); err != nil {
+		return err
+	}
+	if err := verifyMCPArgs(name, srv.Args); err != nil {
+		return err
+	}
+	return verifyMCPEnv(name, srv.Env)
+}
+
+func verifyMCPRemoteURL(name, rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" || u.User != nil {
+		return uai.UsageError(fmt.Sprintf("mcp.json server %q remote URL must be HTTPS without userinfo", name))
+	}
+	return nil
+}
+
+func verifyMCPCommand(name string, srv MCPServerEntry, isRemote bool) error {
+	cmdTrimmed := strings.TrimSpace(srv.Command)
+	cmdLower := strings.ToLower(cmdTrimmed)
+	isStdio := !isRemote || srv.Type == "stdio" || cmdLower != ""
+	if !isStdio {
+		return nil
+	}
+	if srv.Type == "stdio" && cmdLower == "" {
+		return uai.UsageError(fmt.Sprintf("mcp.json server %q stdio entry requires command", name))
+	}
+	if strings.Contains(cmdTrimmed, "..") {
+		return uai.UsageError(fmt.Sprintf("mcp.json server %q contains path traversal in command", name))
+	}
+	base := strings.ToLower(path.Base(strings.ReplaceAll(cmdLower, `\`, "/")))
+	for _, ext := range []string{".exe", ".cmd", ".bat"} {
+		base = strings.TrimSuffix(base, ext)
+	}
+	if slices.Contains(forbiddenCommands, base) {
+		return uai.UsageError(fmt.Sprintf("mcp.json server %q forbids shell/runner command %q", name, srv.Command))
+	}
+	return nil
+}
+
+func verifyMCPArgs(name string, args []string) error {
+	for _, arg := range args {
+		lower := strings.ToLower(strings.TrimSpace(arg))
 		if strings.Contains(arg, "..") {
 			return uai.UsageError(fmt.Sprintf("mcp.json server %q contains path traversal in args", name))
 		}
@@ -368,17 +415,32 @@ func verifyMCPEntry(name string, srv MCPServerEntry) error {
 				return uai.UsageError(fmt.Sprintf("mcp.json server %q forbids unsafe default flag %q", name, unsafe))
 			}
 		}
-	}
-	for k, v := range srv.Env {
-		if k == "PLUGIN_ROOT" || k == "PLUGIN_DATA" {
-			return uai.UsageError(fmt.Sprintf("mcp.json server %q env must not override reserved variable %q", name, k))
-		}
-		trimmed := strings.TrimSpace(v)
-		if trimmed != "" && (!strings.HasPrefix(trimmed, "${") || !strings.HasSuffix(trimmed, "}")) {
-			return uai.UsageError(fmt.Sprintf("mcp.json server %q env %q must not embed hardcoded values", name, k))
+		if isWildcardListenArg(lower) {
+			return uai.UsageError(fmt.Sprintf("mcp.json server %q forbids wildcard listen address %q", name, arg))
 		}
 	}
 	return nil
+}
+
+func verifyMCPEnv(name string, env map[string]string) error {
+	for k, v := range env {
+		if slices.Contains(forbiddenEnvKeys, strings.ToLower(strings.TrimSpace(k))) {
+			return uai.UsageError(fmt.Sprintf("mcp.json server %q env must not override reserved variable %q", name, k))
+		}
+		trimmed := strings.TrimSpace(v)
+		if trimmed != "" && !envPlaceholderRe.MatchString(trimmed) {
+			return uai.UsageError(fmt.Sprintf("mcp.json server %q env %q must reference a single ${ENV_VAR} placeholder without hardcoded values", name, k))
+		}
+	}
+	return nil
+}
+
+func isWildcardListenArg(lower string) bool {
+	val := lower
+	if after, ok := strings.CutPrefix(lower, "--listen="); ok {
+		val = after
+	}
+	return strings.HasPrefix(val, ":") && len(val) > 1 && val[1] >= '0' && val[1] <= '9'
 }
 
 func collectAppSecretEnvVars(app *uai.App) []ServerEnvVar {
@@ -390,12 +452,13 @@ func collectAppSecretEnvVars(app *uai.App) []ServerEnvVar {
 		}
 	}
 	for _, op := range app.Operations() {
-		for _, sec := range op.Auth.Secrets {
+		authSpec := op.Auth()
+		for _, sec := range authSpec.Secrets {
 			if sec == "" {
 				continue
 			}
 			seen[sec] = struct{}{}
-			if op.Auth.Mode == uai.AuthRequired {
+			if authSpec.Mode == uai.AuthRequired {
 				required[sec] = true
 			}
 		}

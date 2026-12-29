@@ -39,7 +39,7 @@ func TestUAITestConformanceHelpers(t *testing.T) {
 	app.SkillFS = fstest.MapFS{
 		"skills/harness-demo/SKILL.md": {Data: []byte("---\nname: harness-demo\ndescription: Harness skill.\n---\n# Harness\n")},
 	}
-	app.PromptsFS = fstest.MapFS{
+	app.PromptFS = fstest.MapFS{
 		"prompts/check.md": {Data: []byte("---\nname: check\ntitle: Check\ndescription: Check item\narguments:\n  - name: id\n    description: ID\n    required: true\n---\nCheck {{.id}}\n")},
 	}
 	app.Origins = []uai.Origin{{Name: "api", BaseURL: upstream.URL, MountPrefix: "/api"}}
@@ -49,7 +49,7 @@ func TestUAITestConformanceHelpers(t *testing.T) {
 		CLIPath:     []string{"items", "ping"},
 		HTTPMethod:  http.MethodGet,
 		HTTPPath:    "/v1/ping",
-		Annotations: uai.ReadOnlyAnnotations(),
+		Annotations: uai.ReadOnly(),
 	}, func(_ context.Context, in pingIn) (pingOut, error) {
 		return pingOut{ID: "1", Echo: "hi:" + in.Q}, nil
 	}); err != nil {

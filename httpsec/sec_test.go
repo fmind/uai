@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -141,10 +142,11 @@ func TestTrustedOriginsAutoPublicHostAndServeGraceful(t *testing.T) {
 		t.Fatalf("expected AutoAllowPublicHost to include public host and loopback, got %v", hosts)
 	}
 
-	h := httpsec.BaselineHeadersMiddleware(httpsec.GuardHostAndOriginWithOptions(httpsec.GuardOptions{
+	h := httpsec.Harden(httpsec.GuardOptions{
 		AllowedHosts:   hosts,
-		AllowedOrigins: []string{"http://localhost:6274"},
-	}, okHandler))
+		AllowedOrigins: []string{"http://localhost:6274", "https://app.example.com:443", "http://[::1]:6274"},
+		PublicURL:      "https://mcp.example.com",
+	}, okHandler)
 
 	// Trusted origin (MCP Inspector) succeeds on cross-site preflight and POST.
 	pre := httptest.NewRequestWithContext(t.Context(), http.MethodOptions, "http://127.0.0.1:8080/mcp", http.NoBody)
@@ -157,14 +159,51 @@ func TestTrustedOriginsAutoPublicHostAndServeGraceful(t *testing.T) {
 		t.Fatalf("expected trusted preflight 204 with ACAO, got %d hdr=%v", rec.Code, rec.Header())
 	}
 
-	post := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://mcp.example.com/mcp", http.NoBody)
-	post.Host = "mcp.example.com"
-	post.Header.Set("Origin", "http://localhost:6274")
-	post.Header.Set("Sec-Fetch-Site", "cross-site")
+	// Browser omits default :443 on Origin when --allowed-origin configured with :443, and IPv6 trusted origin works on POST.
+	for _, orig := range []string{"http://localhost:6274", "https://app.example.com", "http://[::1]:6274"} {
+		post := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://mcp.example.com/mcp", http.NoBody)
+		post.Host = "mcp.example.com"
+		post.Header.Set("Origin", orig)
+		post.Header.Set("Sec-Fetch-Site", "cross-site")
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, post)
+		if rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != orig {
+			t.Fatalf("expected trusted POST 200 for origin %s, got %d", orig, rec.Code)
+		}
+	}
+
+	// Same-origin HTTPS Origin behind TLS termination (r.TLS == nil with https PublicURL) succeeds.
+	tlsProxied := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://mcp.example.com/mcp", http.NoBody)
+	tlsProxied.Host = "mcp.example.com"
+	tlsProxied.Header.Set("Origin", "https://mcp.example.com")
+	tlsProxied.Header.Set("Sec-Fetch-Site", "same-origin")
 	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, post)
-	if rec.Code != http.StatusOK || rec.Header().Get("Access-Control-Allow-Origin") != "http://localhost:6274" {
-		t.Fatalf("expected trusted POST 200, got %d", rec.Code)
+	h.ServeHTTP(rec, tlsProxied)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected same-origin HTTPS behind TLS proxy to succeed, got %d", rec.Code)
+	}
+
+	// Cross-scheme HTTP Origin (without Sec-Fetch-Site) is rejected behind HTTPS PublicURL.
+	for _, downgrade := range []string{"http://mcp.example.com", "http://mcp.example.com:80"} {
+		badScheme := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://mcp.example.com/mcp", http.NoBody)
+		badScheme.Host = "mcp.example.com"
+		badScheme.Header.Set("Origin", downgrade)
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, badScheme)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 on cross-scheme Origin %s behind HTTPS PublicURL, got %d", downgrade, rec.Code)
+		}
+	}
+
+	// Cross-scheme HTTPS Origin is rejected against plain HTTP loopback handler.
+	plainLoopback := httpsec.Harden(httpsec.GuardOptions{}, okHandler)
+	badHTTPS := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:80/mcp", http.NoBody)
+	badHTTPS.Host = "127.0.0.1:80"
+	badHTTPS.Header.Set("Origin", "https://127.0.0.1:443")
+	rec = httptest.NewRecorder()
+	plainLoopback.ServeHTTP(rec, badHTTPS)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 on https Origin against plain http host, got %d", rec.Code)
 	}
 
 	// Untrusted origin is still rejected with 403.
@@ -186,5 +225,79 @@ func TestTrustedOriginsAutoPublicHostAndServeGraceful(t *testing.T) {
 	defer cancel()
 	if err := httpsec.ServeGraceful(ctx, "127.0.0.1:0", okHandler); err != nil {
 		t.Fatalf("ServeGraceful error = %v", err)
+	}
+}
+
+func TestLifecycleHeadersAndPublicCacheMiddleware(t *testing.T) {
+	t.Parallel()
+
+	// Zero values return a clean pass-through middleware without setting headers.
+	noopMW, err := httpsec.LifecycleHeaders(time.Time{}, time.Time{}, "")
+	if err != nil {
+		t.Fatalf("expected zero LifecycleHeaders to succeed, got %v", err)
+	}
+	noopRec := httptest.NewRecorder()
+	noopMW(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })).
+		ServeHTTP(noopRec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1/", http.NoBody))
+	if noopRec.Header().Get("Deprecation") != "" || noopRec.Header().Get("Sunset") != "" || noopRec.Header().Get("Link") != "" {
+		t.Fatalf("expected zero LifecycleHeaders to emit no headers, got %v", noopRec.Header())
+	}
+	// Header injection or non-http(s) URLs in sunsetLink fail closed.
+	for _, bad := range []string{"javascript:alert(1)", "https://example.com/a\r\nX-Inject: 1", "https://example.com/a>;rel=evil", "https://user:pass@example.com/doc"} {
+		if _, err := httpsec.LifecycleHeaders(time.Time{}, time.Time{}, bad); err == nil {
+			t.Fatalf("expected invalid sunsetLink %q to fail", bad)
+		}
+	}
+
+	depAt := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	sunsetAt := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	lifeMW, err := httpsec.LifecycleHeaders(depAt, sunsetAt, "https://docs.example.com/migration")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cacheMW := httpsec.PublicCacheMiddleware(2 * time.Minute)
+	h := lifeMW(cacheMW(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/private" {
+			httpsec.SetPrivateNoStore(w)
+		}
+		w.WriteHeader(http.StatusOK)
+	})))
+
+	// Unauthenticated GET gets RFC 9745 Deprecation, RFC 8594 Sunset, rel="sunset" Link, and public max-age=120.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1/public", http.NoBody))
+	if rec.Header().Get("Deprecation") != "@1780272000" || rec.Header().Get("Sunset") != "Fri, 01 Jan 2027 00:00:00 GMT" ||
+		!strings.Contains(rec.Header().Get("Link"), `<https://docs.example.com/migration>; rel="sunset"`) ||
+		rec.Header().Get("Cache-Control") != "public, max-age=120" {
+		t.Fatalf("unexpected lifecycle/public-cache headers: %v", rec.Header())
+	}
+
+	// Handler-set private, no-store is NEVER overwritten by PublicCacheMiddleware.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1/private", http.NoBody))
+	if rec.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("expected private, no-store preserved, got %q", rec.Header().Get("Cache-Control"))
+	}
+
+	// Authenticated requests (Authorization header or Principal in context) and POST requests never receive public Cache-Control.
+	authReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1/public", http.NoBody)
+	authReq.Header.Set("Authorization", "Bearer tok")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, authReq)
+	if rec.Header().Get("Cache-Control") != "" {
+		t.Fatalf("expected no public Cache-Control on Authorization request, got %q", rec.Header().Get("Cache-Control"))
+	}
+
+	ctxReq := httptest.NewRequestWithContext(httpsec.WithPrincipal(t.Context(), httpsec.Principal{ID: "u1"}), http.MethodGet, "http://127.0.0.1/public", http.NoBody)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, ctxReq)
+	if rec.Header().Get("Cache-Control") != "" {
+		t.Fatalf("expected no public Cache-Control with context principal, got %q", rec.Header().Get("Cache-Control"))
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1/public", http.NoBody))
+	if rec.Header().Get("Cache-Control") != "" {
+		t.Fatalf("expected no public Cache-Control on POST, got %q", rec.Header().Get("Cache-Control"))
 	}
 }

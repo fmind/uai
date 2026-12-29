@@ -309,7 +309,7 @@ func applyUAIDirective(prop *jsonschema.Schema, k, v string) error {
 		parts := strings.Split(v, "|")
 		vals := make([]any, 0, len(parts))
 		for _, p := range parts {
-			vals = append(vals, p)
+			vals = append(vals, coerceTagExample(prop, p))
 		}
 		prop.Enum = vals
 	case "min":
@@ -350,8 +350,23 @@ func applyUAIDirective(prop *jsonschema.Schema, k, v string) error {
 	return nil
 }
 
+func effectiveSchemaType(prop *jsonschema.Schema) string {
+	if prop == nil {
+		return "string"
+	}
+	if prop.Type != "" {
+		return prop.Type
+	}
+	for _, t := range prop.Types {
+		if t != "null" {
+			return t
+		}
+	}
+	return "string"
+}
+
 func coerceTagExample(prop *jsonschema.Schema, v string) any {
-	switch prop.Type {
+	switch effectiveSchemaType(prop) {
 	case "integer":
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 			return n
@@ -377,7 +392,7 @@ func checkJSONDepth(v any, depth int) error {
 		return fmt.Errorf("JSON nesting depth exceeds maximum of %d", MaxJSONDepth)
 	}
 	switch x := v.(type) {
-	case map[string]any:
+	case map[string]any: //allow:dynamic-map schema-less JSON AST traversal
 		for _, child := range x {
 			if err := checkJSONDepth(child, depth+1); err != nil {
 				return err
@@ -403,10 +418,15 @@ func validateFormats(s *jsonschema.Schema, v any, pointer string) []FieldError {
 			errs = append(errs, FieldError{Pointer: pointer, Message: err.Error()})
 		}
 	}
-	if obj, ok := v.(map[string]any); ok && len(s.Properties) > 0 {
-		for k, prop := range s.Properties {
+	if obj, ok := v.(map[string]any); ok && len(s.Properties) > 0 { //allow:dynamic-map schema-less JSON AST validation
+		keys := make([]string, 0, len(s.Properties))
+		for k := range s.Properties {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
 			if child, exists := obj[k]; exists {
-				errs = append(errs, validateFormats(prop, child, pointer+"/"+escapeJSONPointer(k))...)
+				errs = append(errs, validateFormats(s.Properties[k], child, pointer+"/"+escapeJSONPointer(k))...)
 			}
 		}
 	}
@@ -467,14 +487,14 @@ func DecodeExactJSON(raw []byte) (any, error) {
 	return val, nil
 }
 
-// DecodeExactJSONObject decodes a JSON object into map[string]any while
+// DecodeExactJSONObject decodes a JSON object into a dynamic map while
 // preserving 64-bit integers and rejecting non-object values (including null).
-func DecodeExactJSONObject(raw []byte) (map[string]any, error) {
+func DecodeExactJSONObject(raw []byte) (map[string]any, error) { //allow:dynamic-map schema-less JSON AST object boundary
 	val, err := DecodeExactJSON(raw)
 	if err != nil {
 		return nil, err
 	}
-	obj, ok := val.(map[string]any)
+	obj, ok := val.(map[string]any) //allow:dynamic-map schema-less JSON AST object boundary
 	if !ok || obj == nil {
 		return nil, errors.New("expected a JSON object")
 	}
@@ -510,8 +530,8 @@ func decodeExactValue(dec *jsontext.Decoder, depth int) (any, error) {
 	}
 }
 
-func decodeExactObject(dec *jsontext.Decoder, depth int) (map[string]any, error) {
-	out := make(map[string]any)
+func decodeExactObject(dec *jsontext.Decoder, depth int) (map[string]any, error) { //allow:dynamic-map schema-less JSON AST decoder
+	out := make(map[string]any) //allow:dynamic-map schema-less JSON AST decoder
 	for dec.PeekKind() != '}' {
 		kTok, err := dec.ReadToken()
 		if err != nil {
@@ -557,11 +577,11 @@ func parseExactJSONNumber(s string) (any, error) {
 	return strconv.ParseFloat(s, 64)
 }
 
-func cloneJSONMap(src map[string]any) map[string]any {
+func cloneJSONMap(src map[string]any) map[string]any { //allow:dynamic-map schema-less JSON AST clone
 	if src == nil {
-		return map[string]any{}
+		return map[string]any{} //allow:dynamic-map schema-less JSON AST clone
 	}
-	out := make(map[string]any, len(src))
+	out := make(map[string]any, len(src)) //allow:dynamic-map schema-less JSON AST clone
 	for k, v := range src {
 		out[k] = cloneJSONValue(v)
 	}
@@ -570,7 +590,7 @@ func cloneJSONMap(src map[string]any) map[string]any {
 
 func cloneJSONValue(v any) any {
 	switch x := v.(type) {
-	case map[string]any:
+	case map[string]any: //allow:dynamic-map schema-less JSON AST clone
 		return cloneJSONMap(x)
 	case []any:
 		cp := make([]any, len(x))

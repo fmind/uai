@@ -5,8 +5,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -30,7 +32,7 @@ type Page[T any] struct {
 	Truncated  bool           `json:"truncated"`
 	Total      *int           `json:"total,omitzero"`
 	NextCursor string         `json:"next_cursor,omitzero"`
-	Meta       map[string]any `json:"meta,omitempty"`
+	Meta       map[string]any `json:"meta,omitempty"` //allow:dynamic-map open-ended caller pagination metadata
 	Warnings   []string       `json:"warnings,omitempty"`
 }
 
@@ -105,7 +107,7 @@ func EnforceMapPageByteBudget(val any, maxBytes int) (any, error) {
 	if len(raw) <= maxBytes {
 		return val, nil
 	}
-	obj, ok := val.(map[string]any)
+	obj, ok := val.(map[string]any) //allow:dynamic-map schema-less JSON AST page envelope
 	if !ok {
 		return nil, outputBudgetError("response exceeds max_bytes ceiling; pass --fields or raise --max-bytes")
 	}
@@ -115,14 +117,18 @@ func EnforceMapPageByteBudget(val any, maxBytes int) (any, error) {
 	}
 
 	const warnMsg = "response truncated to byte budget; pass --fields or lower --limit"
-	base := make(map[string]any, len(obj)+2)
+	base := make(map[string]any, len(obj)+2) //allow:dynamic-map schema-less JSON AST page envelope
 	maps.Copy(base, obj)
 	base["truncated"] = true
 	warnings := toStringSlice(base["warnings"])
 	if !slices.Contains(warnings, warnMsg) {
 		warnings = append(warnings, warnMsg)
 	}
-	base["warnings"] = warnings
+	warnAny := make([]any, len(warnings))
+	for i, w := range warnings {
+		warnAny[i] = w
+	}
+	base["warnings"] = warnAny
 
 	lo, hi := 0, len(items)
 	best := -1
@@ -178,16 +184,16 @@ func ProjectFields(val any, fields []string, allowed map[string]struct{}, always
 	if len(selected) == 0 {
 		return val, nil
 	}
-	obj, ok := val.(map[string]any)
+	obj, ok := val.(map[string]any) //allow:dynamic-map schema-less JSON AST object for field projection
 	if !ok {
 		return val, nil
 	}
 	if items, isPage := obj["items"].([]any); isPage {
-		out := make(map[string]any, len(obj))
+		out := make(map[string]any, len(obj)) //allow:dynamic-map schema-less JSON AST page envelope
 		maps.Copy(out, obj)
 		proj := make([]any, len(items))
 		for i, elem := range items {
-			if m, ok := elem.(map[string]any); ok {
+			if m, ok := elem.(map[string]any); ok { //allow:dynamic-map schema-less JSON AST page item
 				proj[i] = pickKeys(m, selected)
 			} else {
 				proj[i] = elem
@@ -199,8 +205,8 @@ func ProjectFields(val any, fields []string, allowed map[string]struct{}, always
 	return pickKeys(obj, selected), nil
 }
 
-func pickKeys(src map[string]any, keep map[string]struct{}) map[string]any {
-	out := make(map[string]any, len(keep))
+func pickKeys(src map[string]any, keep map[string]struct{}) map[string]any { //allow:dynamic-map schema-less JSON AST field projection
+	out := make(map[string]any, len(keep)) //allow:dynamic-map schema-less JSON AST field projection
 	for k, v := range src {
 		if _, ok := keep[k]; ok {
 			out[k] = v
@@ -240,8 +246,9 @@ type DownloadReceipt struct {
 // true), and payloads exceeding maxBytes. Files are created with 0600 mode, and
 // overwrites use atomic temp-file rename so prior files survive failed writes.
 func WriteFileConfined(baseDir, relPath, contentType string, r io.Reader, maxBytes int64, overwrite bool) (DownloadReceipt, error) {
-	if relPath == "" || filepath.IsAbs(relPath) {
-		return DownloadReceipt{}, UsageError("download path must be relative to the target directory")
+	slash := filepath.ToSlash(relPath)
+	if relPath == "" || filepath.IsAbs(relPath) || !fs.ValidPath(slash) || slash == "." {
+		return DownloadReceipt{}, UsageError("download path must be a clean relative path inside the target directory")
 	}
 	if maxBytes <= 0 {
 		return DownloadReceipt{}, UsageError("maxBytes must be positive")
@@ -252,32 +259,32 @@ func WriteFileConfined(baseDir, relPath, contentType string, r io.Reader, maxByt
 	}
 	defer func() { _ = root.Close() }()
 
-	if err := rejectIntraRootSymlinks(root, relPath); err != nil {
+	if err := rejectIntraRootSymlinks(root, slash); err != nil {
 		return DownloadReceipt{}, err
 	}
-	if parent := filepath.Dir(relPath); parent != "." && parent != "" {
+	osRel := filepath.FromSlash(slash)
+	if parent := filepath.Dir(osRel); parent != "." && parent != "" {
 		if err := root.MkdirAll(parent, 0o700); err != nil {
 			return DownloadReceipt{}, IOError("create destination subdirectories", err)
 		}
-		if err := rejectIntraRootSymlinks(root, parent); err != nil {
+		if err := rejectIntraRootSymlinks(root, filepath.ToSlash(parent)); err != nil {
 			return DownloadReceipt{}, err
 		}
 	}
 
 	if !overwrite {
-		return writeExclusiveFile(root, relPath, contentType, r, maxBytes)
+		return writeExclusiveFile(root, osRel, contentType, r, maxBytes)
 	}
-	return writeAtomicOverwriteFile(root, relPath, contentType, r, maxBytes)
+	return writeAtomicOverwriteFile(root, osRel, contentType, r, maxBytes)
 }
 
 func rejectIntraRootSymlinks(root *os.Root, relPath string) error {
-	clean := filepath.Clean(relPath)
-	parts := strings.Split(filepath.ToSlash(clean), "/")
+	slash := filepath.ToSlash(relPath)
+	if !fs.ValidPath(slash) || slash == "." {
+		return UsageError("destination path must be a clean relative path")
+	}
 	cur := ""
-	for _, seg := range parts {
-		if seg == "" || seg == "." {
-			continue
-		}
+	for seg := range strings.SplitSeq(slash, "/") {
 		if cur == "" {
 			cur = seg
 		} else {
@@ -354,6 +361,10 @@ func copyBoundedWithHash(f *os.File, r io.Reader, maxBytes int64) (int64, string
 	hasher := sha256.New()
 	limited := &io.LimitedReader{R: r, N: maxBytes + 1}
 	written, copyErr := io.Copy(io.MultiWriter(f, hasher), limited)
+	var syncErr error
+	if copyErr == nil && limited.N > 0 {
+		syncErr = f.Sync()
+	}
 	closeErr := f.Close()
 	if copyErr != nil {
 		return 0, "", IOError("write downloaded content", copyErr)
@@ -361,8 +372,8 @@ func copyBoundedWithHash(f *os.File, r io.Reader, maxBytes int64) (int64, string
 	if limited.N == 0 {
 		return 0, "", UpstreamError("downloaded payload exceeded maximum byte limit", nil)
 	}
-	if closeErr != nil {
-		return 0, "", IOError("close destination file", closeErr)
+	if err := errors.Join(syncErr, closeErr); err != nil {
+		return 0, "", IOError("flush and close destination file", err)
 	}
 	return written, "sha256:" + hex.EncodeToString(hasher.Sum(nil)), nil
 }

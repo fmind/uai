@@ -75,7 +75,7 @@ func TestErrorsSanitizeAndPageHelpers(t *testing.T) {
 		CLIPath:        []string{"fmt", "check"},
 		HTTPMethod:     "GET",
 		HTTPPath:       "/v1/fmt",
-		Annotations:    uai.ReadOnlyAnnotations(),
+		Annotations:    uai.ReadOnly(),
 		SupportsFields: true,
 		KeepRequired:   []string{"id"},
 	}, func(ctx context.Context, _ fmtIn) (fmtOut, error) {
@@ -88,21 +88,27 @@ func TestErrorsSanitizeAndPageHelpers(t *testing.T) {
 		t.Fatalf("Validate() error = %v", err)
 	}
 	op, _ := app.Operation("fmt.check")
-	res, meta, invErr := op.Invoke(t.Context(), map[string]any{
+	res, invErr := op.Invoke(t.Context(), map[string]any{
 		"dt":    "2026-12-28T10:00:00Z",
 		"date":  "2026-12-28",
 		"uri":   "https://example.com/a",
 		"email": "a@example.com",
 	}, uai.InvokeOptions{Fields: []string{"name"}})
-	if invErr != nil || meta.ETag != `"v1"` {
-		t.Fatalf("Invoke valid formats failed: res=%v meta=%+v err=%v", res, meta, invErr)
+	if invErr != nil || res.Meta.ETag != `"v1"` || len(res.JSON) == 0 {
+		t.Fatalf("Invoke valid formats failed: res=%+v err=%v", res, invErr)
 	}
-	if _, _, err := op.Invoke(t.Context(), map[string]any{
+	// Mutating returned defensive copies does not alter immutable Operation state.
+	cliCopy := op.CLIPath()
+	cliCopy[0] = "tampered"
+	if got := op.CLIPath()[0]; got != "fmt" {
+		t.Fatalf("Operation.CLIPath() was mutated: got %q, want fmt", got)
+	}
+	if _, err := op.Invoke(t.Context(), map[string]any{
 		"dt": "bad", "date": "bad", "uri": "not-a-uri", "email": "bad",
 	}, uai.InvokeOptions{}); err == nil {
 		t.Fatal("expected invalid format errors")
 	}
-	if _, _, err := op.Invoke(t.Context(), map[string]any{
+	if _, err := op.Invoke(t.Context(), map[string]any{
 		"dt": "2026-12-28T10:00:00Z", "date": "2026-12-28", "uri": "https://example.com/a", "email": "a@example.com",
 	}, uai.InvokeOptions{Fields: []string{"unknown_field"}}); err == nil {
 		t.Fatal("expected unknown field error")
