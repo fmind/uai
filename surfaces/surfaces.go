@@ -176,7 +176,9 @@ func Execute(ctx context.Context, app *uai.App, args []string, ioCfg cli.IO, opt
 // ignores SIGPIPE, installs graceful SIGINT/SIGTERM cancellation, mounts all
 // default surfaces, and returns the semantic exit code.
 func Main(app *uai.App, opts ...Option) int {
-	signal.Ignore(syscall.SIGPIPE)
+	sigPipe := make(chan os.Signal, 1)
+	signal.Notify(sigPipe, syscall.SIGPIPE)
+	defer signal.Stop(sigPipe)
 	ctx, stop := cli.SignalContext()
 	defer stop()
 	return Execute(ctx, app, os.Args, cli.IO{

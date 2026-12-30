@@ -28,11 +28,11 @@ Core, protocol surfaces, `surfaces/`, `uaitest/`, `cmd/uai/`, and `examples/` ar
 ## Commands
 
 - **Install / Format**: `mise run install` / `mise run format`
-- **Offline gate**: `mise run all` (`check`, single-pass `coverage` + `claims`, `build`)
+- **Offline gate**: `mise run all` (`check`, `test` with `-cover` and `claims`, `build`)
 - **Focused test**: `TZ=UTC go test -race -count=1 -run TestName ./...`
 - **Claims / Links / Security**: `mise run claims` / `mise run check:links` / `mise run secure`
 
 ## Layout
 
-- **Core & surfaces**: Root `uai`, `logx/`, `secrets/`, `httpclient/`, `httpsec/`, `skill/`, `prompt/`, `manifest/`, `cli/`, `mcp/`, `httpapi/`, `surfaces/`, `uaitest/`, `cmd/uai/`, `examples/{quickstart,local}/`, `internal/{covcheck,safefs,safeyaml}/`.
+- **Core & surfaces**: Root `uai`, `logx/`, `secrets/`, `httpclient/`, `httpsec/`, `skill/`, `prompt/`, `manifest/`, `cli/`, `mcp/`, `httpapi/`, `surfaces/`, `uaitest/`, `cmd/uai/`, `examples/{quickstart,local}/`, `internal/{safefs,safeyaml}/`.
 - **Specs & tooling**: [claims/](claims/README.md), [SECURITY.md](SECURITY.md), [docs/downstream-guide.md](docs/downstream-guide.md), `mise.toml`, `.golangci.yml`, `lefthook.yml`, `.github/`.

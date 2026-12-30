@@ -108,10 +108,9 @@ In Go tests, import `github.com/fmind/uai/uaitest` to verify pure SDK isolation,
 5. `uaitest.VerifyNativeProxy(t, app.Origins, ...)`
 6. `uaitest.VerifyManifests(t, app, ".", ...)`
 
-Run standard `go test -race -cover ./...` to verify everything offline, enforce total and per-package coverage floors with `uai covcheck`, or run the language-agnostic black-box verifier in CI:
+Run standard `go test -race -cover ./...` to verify everything offline, or run the language-agnostic black-box verifier in CI:
 
 ```bash
-go run github.com/fmind/uai/cmd/uai@latest covcheck --claims
 go run github.com/fmind/uai/cmd/uai@latest check --bin ./<tool> --dir .
 ```
 

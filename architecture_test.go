@@ -36,7 +36,7 @@ var (
 
 func classifyUAILayer(rel string) (int, bool) {
 	switch rel {
-	case ".", "logx", "internal/safeyaml", "internal/covcheck":
+	case ".", "logx", "internal/safeyaml":
 		return 0, true
 	case "httpclient", "internal/safefs", "manifest", "prompt", "secrets":
 		return 1, true
@@ -109,10 +109,6 @@ func TestPackageImportDAG(t *testing.T) {
 			case strings.HasPrefix(raw, archModulePath+"/"):
 				dstRel = strings.TrimPrefix(raw, archModulePath+"/")
 			default:
-				continue
-			}
-			if dstRel == "internal/covcheck" && relDir != "cmd/uai" {
-				violations = append(violations, relPath+": only cmd/uai may import internal/covcheck")
 				continue
 			}
 			dstLayer, ok := classifyUAILayer(dstRel)

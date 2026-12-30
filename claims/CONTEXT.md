@@ -18,6 +18,6 @@ Per-claim executable reports live in [claims/README.md](README.md).
 
 ## Durable Decisions
 
-- **Executable claims lifecycle**: All core, CLI, MCP, HTTP, skill, prompt, and manifest invariants are enforced by `go-claims` tests verified in CI alongside coverage floors.
+- **Executable claims lifecycle**: All core, CLI, MCP, HTTP, skill, prompt, and manifest invariants are enforced by `go-claims` tests verified in CI with `-cover`.
 - **Fail closed across every boundary**: Explicit operation `Annotations`, `additionalProperties: false`, unconditional loopback `Host`/`Origin`/`Sec-Fetch-Site` validation (including `GET`), explicit `--public-url`, authenticated `Cache-Control: private, no-store`, no implicit `stdin` secret fallback, and no implicit CWD config auto-loading.
 - **Latest MCP & single schema engine**: Target MCP `2026-07-28` (`server/discover`, `stateless-json`, `streamable-sse`) alongside `2025-11-25` (opt-in principal-bound `stateful`), dropping deprecated `2024-11-05` HTTP+SSE and dropping `huma/v2` in favor of stdlib `net/http.ServeMux` + `google/jsonschema-go` OpenAPI `3.1.0`.

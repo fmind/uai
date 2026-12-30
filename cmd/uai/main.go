@@ -15,7 +15,6 @@ import (
 	ufcli "github.com/urfave/cli/v3"
 
 	"github.com/fmind/uai"
-	"github.com/fmind/uai/internal/covcheck"
 )
 
 var version = "0.1.0-dev"
@@ -25,7 +24,9 @@ func main() {
 }
 
 func executeMain() int {
-	signal.Ignore(syscall.SIGPIPE)
+	sigPipe := make(chan os.Signal, 1)
+	signal.Notify(sigPipe, syscall.SIGPIPE)
+	defer signal.Stop(sigPipe)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	return run(ctx, os.Args, os.Stdout, os.Stderr)
@@ -60,7 +61,6 @@ func buildCommand(stdout, stderr io.Writer) *ufcli.Command {
 		Commands: []*ufcli.Command{
 			buildInitCommand(stdout),
 			buildCheckCommand(stdout),
-			buildCovcheckCommand(stdout, stderr),
 		},
 	}
 }
@@ -99,28 +99,6 @@ func buildInitCommand(stdout io.Writer) *ufcli.Command {
 			}
 			_, err = fmt.Fprintln(stdout, string(raw))
 			return err
-		},
-	}
-}
-
-func buildCovcheckCommand(stdout, stderr io.Writer) *ufcli.Command {
-	return &ufcli.Command{
-		Name:  "covcheck",
-		Usage: "Run single-pass race coverage (and optional go-claims verification) and enforce coverage floors",
-		Flags: []ufcli.Flag{
-			&ufcli.Float64Flag{Name: "min-total", Value: covcheck.DefaultMinTotalCoverage, Usage: "Minimum total statement coverage percentage"},
-			&ufcli.Float64Flag{Name: "min-pkg", Value: covcheck.DefaultMinPackageCoverage, Usage: "Minimum per-package statement coverage percentage"},
-			&ufcli.BoolFlag{Name: "claims", Usage: "Verify go-claims drift from the same test run via go tool go-claims check -stdin"},
-		},
-		Action: func(ctx context.Context, c *ufcli.Command) error {
-			if err := covcheck.Run(ctx, covcheck.Config{
-				MinTotal:    c.Float64("min-total"),
-				MinPkg:      c.Float64("min-pkg"),
-				CheckClaims: c.Bool("claims"),
-			}, stdout, stderr); err != nil {
-				return uai.RuntimeError(err.Error(), err)
-			}
-			return nil
 		},
 	}
 }

@@ -91,7 +91,7 @@ Every non-zero failure emits one compact redacted JSON error object on `stderr` 
 - **Non-interactive by default**: Never block waiting for prompts on non-TTY `stdin`, and expose `--no-input` explicitly.
 - **Mutating action safety**: Every mutating command exposes `-n`/`--dry-run` (calling the op's dedicated `DryRun` handler and emitting typed `DryRunResult` JSON) and requires `--yes` for destructive operations.
 - **Bounded timeouts**: Expose `--timeout` (default `30s`) propagated via `context.WithTimeout`, exiting `124` with `error_code: "timeout"`.
-- **Signals & `SIGPIPE`**: Ignore `SIGPIPE` (`signal.Ignore(syscall.SIGPIPE)`) and map `syscall.EPIPE` to exit `0`. Call `signal.Stop` immediately on the first `SIGINT` (`130`) or `SIGTERM` (`143`).
+- **Signals & `SIGPIPE`**: Handle `SIGPIPE` in Go via `signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)` (never `signal.Ignore`, which leaks `SIG_IGN` to children) and map `syscall.EPIPE` to exit `0`. Call `signal.Stop` immediately on the first `SIGINT` (`130`) or `SIGTERM` (`143`).
 
 ## 6. Configuration, Secrets, Help & Completions
 

@@ -111,11 +111,4 @@ func TestInitMinimalSDKLocalAndOpenAPI(t *testing.T) {
 			t.Fatalf("expected exit 2 for %v, got %d (%s)", bad, code, errBuf.String())
 		}
 	}
-
-	// Verify covcheck subcommand is mounted and exposes --claims flag.
-	out.Reset()
-	errBuf.Reset()
-	if code := run(t.Context(), []string{"uai", "covcheck", "--help"}, &out, &errBuf); code != uai.ExitOK || !strings.Contains(out.String(), "--claims") {
-		t.Fatalf("expected covcheck --help to expose --claims, code=%d out=%s err=%s", code, out.String(), errBuf.String())
-	}
 }
