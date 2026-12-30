@@ -5,20 +5,21 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"net/netip"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	ufcli "github.com/urfave/cli/v3"
 
 	"github.com/fmind/uai"
-	"github.com/fmind/uai/cli"
-	"github.com/fmind/uai/httpapi"
-	"github.com/fmind/uai/httpsec"
+	"github.com/fmind/uai/auth"
+	"github.com/fmind/uai/surfaces/cli"
+	"github.com/fmind/uai/surfaces/httpapi"
+	"github.com/fmind/uai/surfaces/httpsec"
 )
 
-func TestDefaultSurfacesMountMergeAndFeatureFlags(t *testing.T) {
+func TestDefaultSurfacesLocalOnlyAndAuthSurface(t *testing.T) {
 	t.Parallel()
 
 	type pingIn struct {
@@ -27,7 +28,7 @@ func TestDefaultSurfacesMountMergeAndFeatureFlags(t *testing.T) {
 	type pingOut struct {
 		Reply string `json:"reply"`
 	}
-	app := uai.NewApp("proto", "0.1.0", "Protocol surface test")
+	app := uai.NewApp("proto", "0.2.0", "Protocol surface test")
 	app.Origins = []uai.Origin{{Name: "api", BaseURL: "https://api.example.com/v1"}}
 	uai.MustHandleRead(app, uai.OpSpec[pingIn, pingOut]{
 		ID:       "items.ping",
@@ -44,27 +45,19 @@ func TestDefaultSurfacesMountMergeAndFeatureFlags(t *testing.T) {
 			Expiration: time.Now().Add(time.Hour),
 		}, nil
 	}
-	// Verify multiple functional Options compose cleanly (none silently dropped).
 	opts := []Option{
 		WithAuthVerifier(verifier),
 		WithAuthServers("https://auth.example.com"),
 		WithRequiredScopes("items:read"),
 		WithMCPServerName("io.github.example/proto"),
-		WithFeatures(Features{
-			PreAuthRateLimit: 10,
-			RateLimit:        5,
-			RateLimitWindow:  time.Minute,
-			Idempotency:      true,
-			TrustedProxies:   []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")},
-		}),
 	}
 
 	resolvedOpts := resolveOptions(opts)
 	if resolvedOpts.AuthVerifier == nil || len(resolvedOpts.AuthServers) != 1 || len(resolvedOpts.RequiredScopes) != 1 ||
-		resolvedOpts.MCPServerName != "io.github.example/proto" || resolvedOpts.Features.PreAuthRateLimit != 10 || !resolvedOpts.Features.Idempotency {
+		resolvedOpts.MCPServerName != "io.github.example/proto" {
 		t.Fatalf("functional options did not compose cleanly: %+v", resolvedOpts)
 	}
-	if viaStruct := resolveOptions([]Option{WithOptions(resolvedOpts)}); viaStruct.MCPServerName != "io.github.example/proto" || !viaStruct.Features.Idempotency {
+	if viaStruct := resolveOptions([]Option{WithOptions(resolvedOpts)}); viaStruct.MCPServerName != "io.github.example/proto" {
 		t.Fatalf("WithOptions did not copy fields: %+v", viaStruct)
 	}
 
@@ -74,23 +67,25 @@ func TestDefaultSurfacesMountMergeAndFeatureFlags(t *testing.T) {
 		}
 	}
 
+	// Default surfaces expose api agent (not api native or utcp) and support trailing shared flags.
 	var out, errBuf bytes.Buffer
 	code := Execute(t.Context(), app, []string{"proto", "api", "--help"}, cli.IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf}, opts...)
-	if code != 0 || !strings.Contains(out.String(), "agent") || !strings.Contains(out.String(), "native") {
-		t.Fatalf("expected merged api subcommands, code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	if code != 0 || !strings.Contains(out.String(), "agent") || strings.Contains(out.String(), "native") {
+		t.Fatalf("expected lean api agent subcommand, code=%d out=%s err=%s", code, out.String(), errBuf.String())
 	}
 
 	out.Reset()
 	errBuf.Reset()
-	code = Execute(t.Context(), app, []string{"proto", "utcp", "--base-url", "https://api.example.com"}, cli.IO{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf}, opts...)
-	if code != 0 || !strings.Contains(out.String(), `"manual_version"`) || !strings.Contains(out.String(), `"items.ping"`) {
-		t.Fatalf("expected UTCP manual JSON, code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	code = Execute(t.Context(), app, []string{"proto", "items", "ping", "--msg", "hi", "--pretty", "--no-input"}, cli.IO{
+		Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, ConfigDir: t.TempDir(),
+	}, opts...)
+	if code != 0 || !strings.Contains(out.String(), "\n  \"reply\": \"pong:hi\"") {
+		t.Fatalf("expected trailing --pretty --no-input to work after subcommand, code=%d out=%s err=%s", code, out.String(), errBuf.String())
 	}
 
 	for _, argv := range [][]string{
 		{"proto", "mcp", "http", "--listen", "127.0.0.1:0", "--public-url", "https://api.example.com"},
-		{"proto", "api", "agent", "--listen", "127.0.0.1:0", "--public-url", "https://api.example.com", "--mount-mcp", "--pre-auth-rate-limit", "30", "--rate-limit", "20", "--idempotency", "--trusted-proxy", "10.0.0.0/8", "--public-cache-max-age", "2m", "--deprecation-at", "2026-06-01T00:00:00Z", "--sunset-at", "2027-01-01T00:00:00Z", "--sunset-link", "https://docs.example.com/v2"},
-		{"proto", "api", "native", "--listen", "127.0.0.1:0", "--pre-auth-rate-limit", "30", "--trusted-proxy", "10.0.0.0/8", "--deprecation-at", "2026-06-01T00:00:00Z", "--sunset-at", "2027-01-01T00:00:00Z", "--sunset-link", "https://docs.example.com/v2"},
+		{"proto", "api", "agent", "--listen", "127.0.0.1:0", "--public-url", "https://api.example.com", "--mount-mcp"},
 	} {
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		var bOut, bErr bytes.Buffer
@@ -101,17 +96,9 @@ func TestDefaultSurfacesMountMergeAndFeatureFlags(t *testing.T) {
 		}
 	}
 
-	// Fail-closed CLI validation on feature flags and auth flags.
 	for _, badArgs := range [][]string{
 		{"proto", "mcp", "http", "--jwks-url", "https://idp.example.com/.well-known/jwks.json"},
 		{"proto", "api", "agent", "--listen", ""},
-		{"proto", "api", "agent", "--pre-auth-rate-limit", "-1"},
-		{"proto", "api", "agent", "--rate-limit", "-5"},
-		{"proto", "api", "agent", "--trusted-proxy", "not-a-cidr"},
-		{"proto", "api", "agent", "--public-cache-max-age", "-5s"},
-		{"proto", "api", "agent", "--deprecation-at", "not-a-date"},
-		{"proto", "api", "agent", "--sunset-at", "not-a-date"},
-		{"proto", "api", "agent", "--sunset-link", "javascript:alert(1)"},
 	} {
 		out.Reset()
 		errBuf.Reset()
@@ -119,9 +106,53 @@ func TestDefaultSurfacesMountMergeAndFeatureFlags(t *testing.T) {
 			t.Fatalf("expected exit 2 for %v, got %d (%s)", badArgs, code, errBuf.String())
 		}
 	}
+
+	// LocalOnly app omits api/mcp-http and mounts auth login|status|logout cleanly.
+	store := &auth.SessionStore{Dir: t.TempDir()}
+	localApp := uai.NewApp("portal", "0.2.0", "Local portal")
+	localApp.LocalOnly = true
+	uai.MustHandleLocalRead(localApp, uai.OpSpec[pingIn, pingOut]{
+		ID:      "items.ping",
+		Summary: "Ping local portal",
+	}, func(_ context.Context, in pingIn) (pingOut, error) {
+		return pingOut{Reply: in.Msg}, nil
+	})
+	authOpt := WithAuthSurface(AuthSurfaceOptions{Store: store, AllowWebSession: true, ProviderName: "urssaf-demo"})
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Execute(t.Context(), localApp, []string{"portal", "api", "agent"}, cli.IO{
+		Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, ConfigDir: t.TempDir(),
+	}, authOpt); code != uai.ExitUsage {
+		t.Fatalf("expected LocalOnly app to omit api surface (exit 2), got %d (%s)", code, errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Execute(t.Context(), localApp, []string{"portal", "auth", "login", "--cookie-stdin", "--ttl", "1h"}, cli.IO{
+		Stdin: strings.NewReader("SESSION=abc-secret; XSRF=tok1"), Stdout: &out, Stderr: &errBuf, ConfigDir: t.TempDir(),
+	}, authOpt); code != 0 || !strings.Contains(out.String(), `"authenticated":true`) || strings.Contains(out.String(), "abc-secret") {
+		t.Fatalf("auth login failed or leaked secret: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Execute(t.Context(), localApp, []string{"portal", "auth", "status"}, cli.IO{
+		Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, ConfigDir: t.TempDir(),
+	}, authOpt); code != 0 || !strings.Contains(out.String(), `"cookie_count":2`) {
+		t.Fatalf("auth status failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	if code := Execute(t.Context(), localApp, []string{"portal", "auth", "logout"}, cli.IO{
+		Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, ConfigDir: t.TempDir(),
+	}, authOpt); code != 0 || !strings.Contains(out.String(), `"ok":true`) {
+		t.Fatalf("auth logout failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
+	}
 }
 
-func TestCoMountedMCPEnforcesScopesRateLimitAndNoStore(t *testing.T) {
+func TestCoMountedMCPAuthenticatesBeforePerPrincipalRateLimit(t *testing.T) {
 	t.Parallel()
 
 	type writeIn struct {
@@ -130,7 +161,7 @@ func TestCoMountedMCPEnforcesScopesRateLimitAndNoStore(t *testing.T) {
 	type writeOut struct {
 		OK bool `json:"ok"`
 	}
-	app := uai.NewApp("comount", "0.1.0", "Co-mount scope test")
+	app := uai.NewApp("comount", "0.2.0", "Co-mount scope and rate-limit test")
 	uai.MustHandleWrite(app, uai.OpSpec[writeIn, writeOut]{
 		ID:       "items.write",
 		Summary:  "Write item",
@@ -141,10 +172,14 @@ func TestCoMountedMCPEnforcesScopesRateLimitAndNoStore(t *testing.T) {
 	})
 
 	authFn := func(_ context.Context, r *http.Request) (httpsec.Principal, error) {
-		if r.Header.Get("Authorization") == "Bearer read-only" {
-			return httpsec.Principal{ID: "reader", Scopes: []string{"items:read"}}, nil
+		switch r.Header.Get("Authorization") {
+		case "Bearer alice":
+			return httpsec.Principal{ID: "alice", Scopes: []string{"items:read"}}, nil
+		case "Bearer bob":
+			return httpsec.Principal{ID: "bob", Scopes: []string{"items:write"}}, nil
+		default:
+			return httpsec.Principal{}, httpsec.ErrInvalidToken
 		}
-		return httpsec.Principal{}, httpsec.ErrInvalidToken
 	}
 	rt := &cli.Runtime{App: app}
 	apiSurf := &httpAPISurface{opts: HTTPAPISurfaceOptions{AuthVerifier: authFn}}
@@ -155,7 +190,7 @@ func TestCoMountedMCPEnforcesScopesRateLimitAndNoStore(t *testing.T) {
 	agentCmd := cmds[0].Commands[0]
 	var h http.Handler
 	agentCmd.Action = func(_ context.Context, c *ufcli.Command) error {
-		mounts, mErr := buildMCPMounts(rt, c, resolvedAuth{verifier: authFn})
+		mounts, mErr := buildMCPMounts(rt, c, resolvedAuth{verifier: authFn}, "")
 		if mErr != nil {
 			return mErr
 		}
@@ -173,10 +208,12 @@ func TestCoMountedMCPEnforcesScopesRateLimitAndNoStore(t *testing.T) {
 	}
 
 	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"comount_items_write","arguments":{"name":"x"}}}`
-	send := func() *httptest.ResponseRecorder {
+	send := func(token string) *httptest.ResponseRecorder {
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:8080/mcp", strings.NewReader(body))
 		req.Host = "127.0.0.1:8080"
-		req.Header.Set("Authorization", "Bearer read-only")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "application/json, text/event-stream")
 		rec := httptest.NewRecorder()
@@ -184,24 +221,34 @@ func TestCoMountedMCPEnforcesScopesRateLimitAndNoStore(t *testing.T) {
 		return rec
 	}
 
-	rec1 := send()
-	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), "forbidden") || !strings.Contains(rec1.Header().Get("Cache-Control"), "no-store") {
-		t.Fatalf("expected co-mounted /mcp to block missing scope and keep no-store: code=%d hdr=%v body=%s", rec1.Code, rec1.Header(), rec1.Body.String())
+	// Unauthenticated request fails 401 BEFORE post-auth rate limiting.
+	if rec := send(""); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated /mcp, got %d", rec.Code)
 	}
-	rec2 := send()
-	if rec2.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected co-mounted /mcp to enforce RateLimiter with 429, got %d (%s)", rec2.Code, rec2.Body.String())
+
+	// Alice consumes her 1-req quota (and gets scope forbidden on items:write with no-store).
+	recA1 := send("alice")
+	if recA1.Code != http.StatusOK || !strings.Contains(recA1.Body.String(), "forbidden") || !strings.Contains(recA1.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("expected alice forbidden + no-store: code=%d hdr=%v body=%s", recA1.Code, recA1.Header(), recA1.Body.String())
+	}
+	// Alice's second request hits 429.
+	if recA2 := send("alice"); recA2.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected alice second call to hit 429, got %d", recA2.Code)
+	}
+	// Bob (different principal, same IP) MUST still succeed — proving rate limit ran post-auth per principal!
+	if recB := send("bob"); recB.Code != http.StatusOK || !strings.Contains(recB.Body.String(), `"ok":true`) {
+		t.Fatalf("expected bob to have an independent per-principal rate-limit bucket, got %d body=%s", recB.Code, recB.Body.String())
 	}
 }
 
-func TestMCPSurfaceRoutesAndAICatalog(t *testing.T) {
+func TestMCPSurfaceServerCardAndMiddlewareHook(t *testing.T) {
 	t.Parallel()
 
 	type in struct{}
 	type out struct {
 		OK bool `json:"ok"`
 	}
-	app := uai.NewApp("proto-h", "0.1.0", "Handler check")
+	app := uai.NewApp("proto-h", "0.2.0", "Handler check")
 	uai.MustHandleRead(app, uai.OpSpec[in, out]{
 		ID:       "status.get",
 		Summary:  "Status",
@@ -229,7 +276,7 @@ func TestMCPSurfaceRoutesAndAICatalog(t *testing.T) {
 	if err := httpCmd.Run(t.Context(), []string{"http", "--public-url", "https://api.example.com"}); err != nil {
 		t.Fatalf("buildMCPHTTPMux: %v", err)
 	}
-	for _, path := range []string{"/mcp/server-card", "/.well-known/mcp/server-card.json", "/.well-known/ai-catalog.json", "/.well-known/oauth-protected-resource"} {
+	for _, path := range []string{"/mcp/server-card", "/.well-known/mcp/server-card.json", "/.well-known/oauth-protected-resource"} {
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.example.com"+path, http.NoBody)
 		req.Host = "api.example.com"
 		rec := httptest.NewRecorder()
@@ -238,109 +285,119 @@ func TestMCPSurfaceRoutesAndAICatalog(t *testing.T) {
 			t.Fatalf("GET %s expected 200, got %d (%s)", path, rec.Code, rec.Body.String())
 		}
 	}
-}
 
-func TestCLIAuthJWKSOverrideAndPublicNonLoopback(t *testing.T) {
-	t.Parallel()
-
-	fallbackCalled := false
-	fallback := func(_ context.Context, _ *http.Request) (httpsec.Principal, error) {
-		fallbackCalled = true
-		return httpsec.Principal{ID: "fallback"}, nil
-	}
-	cmd := &ufcli.Command{
-		Name:  "srv",
-		Flags: serverAuthFlags(),
-		Action: func(ctx context.Context, c *ufcli.Command) error {
-			res, err := resolveCLIAuth(c, fallback, nil, nil)
-			if err != nil {
-				return err
-			}
-			if res.verifier == nil || len(res.authServers) != 1 || len(res.requiredScopes) != 1 {
-				t.Fatalf("unexpected resolved JWKS auth: %+v", res)
-			}
-			_, _ = res.verifier(ctx, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://127.0.0.1/", http.NoBody))
-			if fallbackCalled {
-				t.Fatal("expected explicit --jwks-url to override fallback verifier")
-			}
-			return nil
-		},
-	}
-	if err := cmd.Run(t.Context(), []string{
-		"srv",
-		"--jwks-url", "https://idp.example.com/.well-known/jwks.json",
-		"--jwt-issuer", "https://idp.example.com",
-		"--jwt-audience", "https://api.example.com",
-		"--required-scope", "items:read",
-	}); err != nil {
-		t.Fatalf("resolveCLIAuth JWKS flags failed: %v", err)
-	}
-
-	type emptyIn struct{}
-	type emptyOut struct {
-		OK bool `json:"ok"`
-	}
-	pubApp := uai.NewApp("pub-demo", "0.1.0", "Public read-only app")
-	pubApp.Origins = []uai.Origin{{Name: "pub", BaseURL: "https://api.example.com"}}
-	uai.MustHandleRead(pubApp, uai.OpSpec[emptyIn, emptyOut]{
-		ID:       "items.list",
-		Summary:  "List items",
-		HTTPPath: "/v1/items",
-	}, func(_ context.Context, _ emptyIn) (emptyOut, error) {
-		return emptyOut{OK: true}, nil
-	})
-	var outBuf, errBuf bytes.Buffer
-	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
-	defer cancel()
-	if code := Execute(ctx, pubApp, []string{"pub-demo", "api", "agent", "--listen", "0.0.0.0:0", "--mount-mcp"}, cli.IO{Stdin: strings.NewReader(""), Stdout: &outBuf, Stderr: &errBuf}); code != uai.ExitOK {
-		t.Fatalf("expected public read-only api agent --listen 0.0.0.0:0 --mount-mcp to start, code=%d err=%s", code, errBuf.String())
-	}
-
-	// Verify api agent feature middleware wires Deprecation, Sunset, PublicCacheMaxAge, and custom HTTPMiddleware cleanly.
 	var customMWRan bool
-	featSurf := &httpAPISurface{opts: HTTPAPISurfaceOptions{
-		Features: Features{
-			PublicCacheMaxAge: 90 * time.Second,
-			DeprecationAt:     time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
-			SunsetAt:          time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC),
-			SunsetLink:        "https://docs.example.com/v2",
-			HTTPMiddleware: func(next http.Handler) http.Handler {
-				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					customMWRan = true
-					w.Header().Set("X-Feature-Hook", "active")
-					next.ServeHTTP(w, r)
-				})
-			},
+	apiSurf := &httpAPISurface{opts: HTTPAPISurfaceOptions{
+		HTTPMiddleware: func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				customMWRan = true
+				w.Header().Set("X-Custom-Hook", "active")
+				next.ServeHTTP(w, r)
+			})
 		},
 	}}
-	featRT := &cli.Runtime{App: pubApp}
-	featCmds, err := featSurf.Commands(featRT)
+	apiCmds, err := apiSurf.Commands(rt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var featHandler http.Handler
-	featAgent := featCmds[0].Commands[0]
-	featAgent.Action = func(_ context.Context, c *ufcli.Command) error {
+	var apiHandler http.Handler
+	agentCmd := apiCmds[0].Commands[0]
+	agentCmd.Action = func(_ context.Context, c *ufcli.Command) error {
 		var hErr error
-		featHandler, hErr = featSurf.buildHTTPAPIHandler(featRT, c)
+		apiHandler, hErr = apiSurf.buildHTTPAPIHandler(rt, c)
 		return hErr
 	}
-	if err := featAgent.Run(t.Context(), []string{"agent"}); err != nil {
+	if err := agentCmd.Run(t.Context(), []string{"agent"}); err != nil {
 		t.Fatal(err)
 	}
-	fReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:8080/v1/items", http.NoBody)
-	fReq.Host = "127.0.0.1:8080"
-	fRec := httptest.NewRecorder()
-	featHandler.ServeHTTP(fRec, fReq)
-	if fRec.Code != http.StatusOK || !customMWRan || fRec.Header().Get("X-Feature-Hook") != "active" ||
-		fRec.Header().Get("Deprecation") == "" || fRec.Header().Get("Sunset") == "" ||
-		fRec.Header().Get("Cache-Control") != "public, max-age=90" {
-		t.Fatalf("expected opt-in Features middleware active on api agent: code=%d custom=%v hdr=%v", fRec.Code, customMWRan, fRec.Header())
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:8080/v1/status", http.NoBody)
+	req.Host = "127.0.0.1:8080"
+	rec := httptest.NewRecorder()
+	apiHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !customMWRan || rec.Header().Get("X-Custom-Hook") != "active" {
+		t.Fatalf("expected custom HTTPMiddleware active: code=%d ran=%v hdr=%v", rec.Code, customMWRan, rec.Header())
+	}
+}
+
+func TestNonLoopbackMountedMCPAuthRequiredAndPromptOverflow(t *testing.T) {
+	t.Parallel()
+
+	type in struct{}
+	type out struct {
+		OK bool `json:"ok"`
+	}
+	app := uai.NewApp("auth-req", "0.2.0", "AuthRequired and mount test")
+	app.PromptFS = fstest.MapFS{
+		"prompts/one.md": {Data: []byte("---\nname: one\ntitle: One\ndescription: One\n---\nHello\n")},
+	}
+	uai.MustHandleRead(app, uai.OpSpec[in, out]{
+		ID:       "secret.read",
+		Summary:  "Read protected data",
+		HTTPPath: "/v1/secret",
+		Auth:     uai.AuthSpec{Mode: uai.AuthRequired, Scopes: []string{"data:read"}},
+	}, func(_ context.Context, _ in) (out, error) {
+		return out{OK: true}, nil
+	})
+
+	// 1. AuthRequired op without AuthVerifier fails closed on non-loopback AND returns 401 on loopback.
+	if _, err := httpapi.NewHandler(app, httpapi.Config{ListenAddr: "0.0.0.0:8080"}); err == nil {
+		t.Fatal("expected non-loopback httpapi with AuthRequired op and nil AuthVerifier to fail closed")
+	}
+	loopH, err := httpapi.NewHandler(app, httpapi.Config{ListenAddr: "127.0.0.1:8080"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqUnauth := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:8080/v1/secret", http.NoBody)
+	reqUnauth.Host = "127.0.0.1:8080"
+	recUnauth := httptest.NewRecorder()
+	loopH.ServeHTTP(recUnauth, reqUnauth)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when AuthRequired op has nil AuthVerifier, got %d", recUnauth.Code)
 	}
 
-	outBuf.Reset()
-	errBuf.Reset()
-	if code := Execute(t.Context(), pubApp, []string{"pub-demo", "api", "native", "--required-scope", "items:read"}, cli.IO{Stdin: strings.NewReader(""), Stdout: &outBuf, Stderr: &errBuf}); code != uai.ExitUsage {
-		t.Fatalf("expected api native --required-scope without verifier to fail with exit 2, got %d (%s)", code, errBuf.String())
+	// 2. GET /v1/prompts with huge limit + cursor >= 1 must not integer-overflow panic.
+	reqPrompt := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:8080/v1/prompts?cursor=1&limit=9223372036854775807", http.NoBody)
+	reqPrompt.Host = "127.0.0.1:8080"
+	recPrompt := httptest.NewRecorder()
+	loopH.ServeHTTP(recPrompt, reqPrompt)
+	if recPrompt.Code != http.StatusOK {
+		t.Fatalf("expected 200 on huge prompt limit without overflow, got %d (%s)", recPrompt.Code, recPrompt.Body.String())
+	}
+
+	// 3. Non-loopback api agent --mount-mcp WITH AuthVerifier succeeds and threads MCPServerName.
+	authFn := func(_ context.Context, _ *http.Request) (httpsec.Principal, error) {
+		return httpsec.Principal{ID: "u1", Scopes: []string{"data:read"}}, nil
+	}
+	rt := &cli.Runtime{App: app}
+	apiSurf := &httpAPISurface{opts: HTTPAPISurfaceOptions{AuthVerifier: authFn, MCPServerName: "custom-mcp-name"}}
+	cmds, err := apiSurf.Commands(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var built http.Handler
+	agentCmd := cmds[0].Commands[0]
+	agentCmd.Action = func(_ context.Context, c *ufcli.Command) error {
+		var hErr error
+		built, hErr = apiSurf.buildHTTPAPIHandler(rt, c)
+		return hErr
+	}
+	if err := agentCmd.Run(t.Context(), []string{"agent", "--listen", "0.0.0.0:8080", "--public-url", "https://api.example.com", "--mount-mcp"}); err != nil {
+		t.Fatalf("expected non-loopback api agent --mount-mcp with AuthVerifier to succeed, got %v", err)
+	}
+	cardReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.example.com/mcp/server-card", http.NoBody)
+	cardReq.Host = "api.example.com"
+	cardRec := httptest.NewRecorder()
+	built.ServeHTTP(cardRec, cardReq)
+	if cardRec.Code != http.StatusOK || !strings.Contains(cardRec.Body.String(), `"custom-mcp-name"`) {
+		t.Fatalf("expected server-card with custom MCPServerName, got %d body=%s", cardRec.Code, cardRec.Body.String())
+	}
+
+	// 4. Empty --session-stdin payload is rejected with exit 2.
+	var outBuf, errBuf bytes.Buffer
+	code := Execute(t.Context(), app, []string{"auth-req", "auth", "login", "--session-stdin"}, cli.IO{
+		Stdin: strings.NewReader(`{}`), Stdout: &outBuf, Stderr: &errBuf, ConfigDir: t.TempDir(),
+	}, WithAuthSurface(AuthSurfaceOptions{Store: &auth.SessionStore{Dir: t.TempDir()}, AllowWebSession: true}))
+	if code != uai.ExitUsage {
+		t.Fatalf("expected empty --session-stdin to fail exit 2, got %d (%s)", code, errBuf.String())
 	}
 }

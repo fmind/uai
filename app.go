@@ -29,6 +29,7 @@ type App struct {
 	Keywords    []string
 	Groups      map[string]string
 	Origins     []Origin
+	LocalOnly   bool
 	SkillFS     fs.FS
 	PromptFS    fs.FS
 
@@ -79,6 +80,7 @@ func Handle[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out
 		app.regErrs = append(app.regErrs, err)
 		return err
 	}
+	isPaged := isPageType(outType)
 	outSchema, outRes, err := CompileOutputSchema(outType, spec.SupportsFields, spec.KeepRequired, spec.OutputCustomizers...)
 	if err != nil {
 		err = fmt.Errorf("operation %q: %w", spec.ID, err)
@@ -144,10 +146,11 @@ func Handle[In, Out any](app *App, spec OpSpec[In, Out], handler Handler[In, Out
 		auth:             auth,
 		timeout:          timeout,
 		hasDryRun:        spec.DryRun != nil,
+		isPaged:          isPaged,
 		supportsFields:   spec.SupportsFields,
 		keepRequired:     slices.Clone(spec.KeepRequired),
 		cursorParam:      strings.TrimSpace(spec.CursorParam),
-		allowedFields:    AllowedFieldSet(outSchema),
+		allowedFields:    extractAllowedFields(outSchema, isPaged),
 		maxResponseBytes: maxBytes,
 		examples:         slices.Clone(spec.Examples),
 		tenantPrivate:    spec.TenantPrivate,
@@ -261,11 +264,14 @@ func MustHandleLocalWrite[In, Out any](app *App, spec OpSpec[In, Out], handler H
 	}
 }
 
-// HasDeclaredSecrets reports whether app declares any upstream origin secret or
-// operation auth credential requirement.
+// HasDeclaredSecrets reports whether app declares any upstream origin secret,
+// outbound operation credential requirement, or LocalOnly user session state.
 func (a *App) HasDeclaredSecrets() bool {
 	if a == nil {
 		return false
+	}
+	if a.LocalOnly {
+		return true
 	}
 	for _, orig := range a.Origins {
 		if orig.SecretName != "" {
@@ -273,7 +279,21 @@ func (a *App) HasDeclaredSecrets() bool {
 		}
 	}
 	for _, op := range a.ops {
-		if op.auth.Mode == AuthRequired || len(op.auth.Secrets) > 0 {
+		if len(op.auth.Secrets) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// HasAuthRequiredOps reports whether any registered operation declares inbound
+// authentication (AuthRequired) or required OAuth scopes.
+func (a *App) HasAuthRequiredOps() bool {
+	if a == nil {
+		return false
+	}
+	for _, op := range a.ops {
+		if op.auth.Mode == AuthRequired || len(op.auth.Scopes) > 0 {
 			return true
 		}
 	}
@@ -357,6 +377,11 @@ func (a *App) addOperation(op *Operation) error {
 		if _, exists := a.byCLI[cliKey]; exists {
 			return fmt.Errorf("operation %q: duplicate CLI path %q", op.id, cliKey)
 		}
+		for _, prev := range a.ops {
+			if cliPathPrefixCollision(op.cliPath, prev.cliPath) {
+				return fmt.Errorf("operation %q: CLI path %q collides with prefix of %q (%q)", op.id, cliKey, prev.id, strings.Join(prev.cliPath, " "))
+			}
+		}
 	}
 	var routeKey string
 	if op.httpPath != "" {
@@ -411,4 +436,15 @@ func validateOperation(op *Operation) []error {
 		}
 	}
 	return errs
+}
+
+func cliPathPrefixCollision(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 || len(a) == len(b) {
+		return false
+	}
+	short, long := a, b
+	if len(short) > len(long) {
+		short, long = b, a
+	}
+	return slices.Equal(short, long[:len(short)])
 }

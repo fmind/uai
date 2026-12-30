@@ -67,11 +67,11 @@ jobs:
             ${{ runner.temp }}/go-build
             ${{ runner.temp }}/go-mod
             ${{ runner.temp }}/golangci-lint
-          key: ${{ runner.os }}-go-${{ hashFiles('go.sum', '.golangci.yml') }}
+          key: ${{ runner.os }}-go-${{ hashFiles('go.sum', 'surfaces/go.sum', 'cmd/uai/go.sum', 'go.work.sum', '.golangci.yml') }}
           restore-keys: |
             ${{ runner.os }}-go-
       - name: Download Go modules
-        run: go mod download
+        run: go list -deps ./... ./surfaces/... ./cmd/uai/... >/dev/null
       - name: Run canonical gate
         if: ${{ matrix.full }}
         run: mise run all

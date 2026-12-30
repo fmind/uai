@@ -27,7 +27,7 @@ func TestUpstreamManifestSchemas(t *testing.T) {
 		ID string `json:"id"`
 	}
 
-	app := uai.NewApp("weather", "0.1.0", "Official weather UAI adapter projecting CLI, MCP, HTTP, and UTCP.")
+	app := uai.NewApp("weather", "0.2.0", "Official weather UAI adapter projecting CLI, MCP, and HTTP.")
 	app.Title = "Weather UAI"
 	app.Homepage = "https://github.com/fmind/weather-uai"
 	app.Repository = "https://github.com/fmind/weather-uai"
@@ -55,13 +55,24 @@ func TestUpstreamManifestSchemas(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GenerateMCPJSON: %v", err)
 	}
-	serverLocalJSON, err := manifest.GenerateServerJSON(app, "io.github.fmind/weather-uai", "")
+	serverLocalJSON, err := manifest.GenerateServerJSON(app, manifest.ServerJSONOptions{
+		RegistryName: "io.github.fmind/weather-uai",
+		OCIImage:     "ghcr.io/fmind/weather-uai",
+	})
 	if err != nil {
 		t.Fatalf("GenerateServerJSON(local): %v", err)
 	}
-	serverRemoteJSON, err := manifest.GenerateServerJSON(app, "io.github.fmind/weather-uai", "https://weather.example.com/mcp")
+	serverRemoteJSON, err := manifest.GenerateServerJSON(app, manifest.ServerJSONOptions{
+		RegistryName: "io.github.fmind/weather-uai",
+		PublicMCPURL: "https://weather.example.com/mcp",
+	})
 	if err != nil {
 		t.Fatalf("GenerateServerJSON(remote): %v", err)
+	}
+	if _, err := manifest.GenerateServerJSON(app, manifest.ServerJSONOptions{
+		RegistryName: "io.github.fmind/weather-uai",
+	}); err == nil {
+		t.Fatal("expected GenerateServerJSON without OCIImage or PublicMCPURL to fail closed")
 	}
 
 	cases := []struct {

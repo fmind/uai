@@ -80,7 +80,7 @@ func CompileOutputSchema(t reflect.Type, projectable bool, keepRequired []string
 		return nil, nil, err
 	}
 	if projectable {
-		target := projectionTargetSchema(s)
+		target := projectionTargetSchema(s, isPageType(t))
 		if target != nil {
 			keep := make([]string, 0, len(keepRequired))
 			for _, req := range target.Required {
@@ -146,7 +146,11 @@ func ValidateValue(s *jsonschema.Schema, res *jsonschema.Resolved, value any) er
 // AllowedFieldSet returns the set of projectable JSON property names for an
 // output schema (Page.items properties for paged responses, or root properties).
 func AllowedFieldSet(s *jsonschema.Schema) map[string]struct{} {
-	target := projectionTargetSchema(s)
+	return extractAllowedFields(s, looksLikePageSchema(s))
+}
+
+func extractAllowedFields(s *jsonschema.Schema, isPaged bool) map[string]struct{} {
+	target := projectionTargetSchema(s, isPaged)
 	if target == nil || len(target.Properties) == 0 {
 		return nil
 	}
@@ -157,12 +161,24 @@ func AllowedFieldSet(s *jsonschema.Schema) map[string]struct{} {
 	return out
 }
 
-func projectionTargetSchema(s *jsonschema.Schema) *jsonschema.Schema {
+func looksLikePageSchema(s *jsonschema.Schema) bool {
+	if s == nil || s.Properties == nil {
+		return false
+	}
+	itemsProp, hasItems := s.Properties["items"]
+	_, hasLimit := s.Properties["limit"]
+	_, hasTrunc := s.Properties["truncated"]
+	return hasItems && hasLimit && hasTrunc && itemsProp != nil && itemsProp.Items != nil && len(itemsProp.Items.Properties) > 0
+}
+
+func projectionTargetSchema(s *jsonschema.Schema, isPaged bool) *jsonschema.Schema {
 	if s == nil {
 		return nil
 	}
-	if itemsProp, ok := s.Properties["items"]; ok && itemsProp != nil && itemsProp.Items != nil && len(itemsProp.Items.Properties) > 0 {
-		return itemsProp.Items
+	if isPaged {
+		if itemsProp, ok := s.Properties["items"]; ok && itemsProp != nil && itemsProp.Items != nil && len(itemsProp.Items.Properties) > 0 {
+			return itemsProp.Items
+		}
 	}
 	return s
 }
@@ -277,6 +293,9 @@ func applyUAITag(prop *jsonschema.Schema, tag string) error {
 		}
 		if part == "nonnull" {
 			normalizeNonNullArray(prop)
+			continue
+		}
+		if part == "nonsecret" {
 			continue
 		}
 		k, v, ok := strings.Cut(part, "=")
@@ -714,18 +733,82 @@ func schemaPathSegments(p string) []string {
 	return out
 }
 
-var forbiddenSecretFieldTokens = []string{
+var strictSecretFieldTokens = []string{
 	"password",
 	"passwd",
-	"secret",
 	"api_key",
 	"apikey",
+	"api_token",
+	"auth_token",
 	"access_token",
 	"refresh_token",
+	"session_token",
+	"id_token",
+	"csrf_token",
+	"oauth_token",
+	"cookie",
+	"passphrase",
 	"bearer",
 	"private_key",
+}
+
+var contextualSecretFieldTokens = []string{
+	"secret",
 	"credential",
 	"authorization",
+}
+
+var nonSecretIdentifierSuffixes = []string{
+	"_id",
+	"_ids",
+	"_name",
+	"_names",
+	"_ref",
+	"_arn",
+	"_count",
+	"_type",
+	"_url",
+	"_uri",
+	"_path",
+	"_env",
+	"_hint",
+	"_status",
+	"_state",
+	"_at",
+	"_date",
+}
+
+func hasUAITagFlag(tag, flag string) bool {
+	for raw := range strings.SplitSeq(tag, ";") {
+		if strings.TrimSpace(raw) == flag {
+			return true
+		}
+	}
+	return false
+}
+
+func isSecretFieldName(lower string) bool {
+	for _, tok := range strictSecretFieldTokens {
+		if strings.Contains(lower, tok) {
+			return true
+		}
+	}
+	for _, tok := range contextualSecretFieldTokens {
+		if !strings.Contains(lower, tok) {
+			continue
+		}
+		isIdentifier := false
+		for _, sfx := range nonSecretIdentifierSuffixes {
+			if strings.HasSuffix(lower, sfx) {
+				isIdentifier = true
+				break
+			}
+		}
+		if !isIdentifier {
+			return true
+		}
+	}
+	return false
 }
 
 // hasSecretInputField reports the first JSON property name in t that looks like
@@ -768,9 +851,9 @@ func checkFieldSecret(f reflect.StructField, visited map[reflect.Type]bool) stri
 	if name == "" || name == "-" {
 		return ""
 	}
-	lower := strings.ToLower(name)
-	for _, tok := range forbiddenSecretFieldTokens {
-		if strings.Contains(lower, tok) {
+	if !hasUAITagFlag(f.Tag.Get("uai"), "nonsecret") {
+		lower := strings.ToLower(name)
+		if isSecretFieldName(lower) {
 			return name
 		}
 	}

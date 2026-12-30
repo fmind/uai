@@ -156,28 +156,34 @@ func checkBinarySurface(ctx context.Context, binPath string, report *checkReport
 	if err != nil {
 		return uai.UsageError("cannot find --bin executable: " + binPath)
 	}
-	checkCLIBasics(ctx, resolved, report)
+	hasAPISurface := checkCLIBasics(ctx, resolved, report)
 	checkMCPStdio(ctx, resolved, report)
+	if !hasAPISurface {
+		report.skip("http.agent_local", "binary omits api surface (LocalOnly)")
+		return nil
+	}
 	checkLocalHTTPServer(ctx, resolved, report)
 	return nil
 }
 
-func checkCLIBasics(ctx context.Context, bin string, report *checkReport) {
+func checkCLIBasics(ctx context.Context, bin string, report *checkReport) bool {
 	if code, out, errOut := execBin(ctx, bin, "--version"); code != 0 || strings.TrimSpace(out) == "" {
 		report.fail("cli.version", fmt.Sprintf("expected exit 0 with version output, got code=%d err=%s", code, compactLine(errOut)))
 	} else {
 		report.pass("cli.version", strings.TrimSpace(out))
 	}
 
+	hasAPI := true
 	if code, out, errOut := execBin(ctx, bin, "--help"); code != 0 {
 		report.fail("cli.help", fmt.Sprintf("expected exit 0, got code=%d err=%s", code, compactLine(errOut)))
 	} else {
-		missing := missingTokens(out, []string{"schema", "mcp", "api", "utcp", "manifest"})
+		missing := missingTokens(out, []string{"schema", "mcp", "manifest"})
 		if len(missing) > 0 {
 			report.fail("cli.help", "missing standard UAI commands in --help: "+strings.Join(missing, ", "))
 		} else {
-			report.pass("cli.help", "exposes schema, mcp, api, utcp, and manifest")
+			report.pass("cli.help", "exposes schema, mcp, and manifest")
 		}
+		hasAPI = hasHelpCommand(out, "api")
 	}
 
 	firstOpID := checkCLISchema(ctx, bin, report)
@@ -188,7 +194,17 @@ func checkCLIBasics(ctx context.Context, bin string, report *checkReport) {
 	}
 
 	checkCLIUnknownCommand(ctx, bin, report)
-	checkCLIUTCP(ctx, bin, report)
+	return hasAPI
+}
+
+func hasHelpCommand(helpOutput, cmdName string) bool {
+	for line := range strings.SplitSeq(helpOutput, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 0 && fields[0] == cmdName {
+			return true
+		}
+	}
+	return false
 }
 
 func checkCLISchema(ctx context.Context, bin string, report *checkReport) string {
@@ -264,28 +280,6 @@ func checkCLIUnknownCommand(ctx context.Context, bin string, report *checkReport
 		return
 	}
 	report.pass("cli.unknown_command", "exit 2 with redacted usage_error JSON on stderr")
-}
-
-func checkCLIUTCP(ctx context.Context, bin string, report *checkReport) {
-	code, out, errOut := execBin(ctx, bin, "utcp")
-	if code != 0 {
-		report.fail("cli.utcp", fmt.Sprintf("utcp exited %d: %s", code, compactLine(errOut)))
-		return
-	}
-	var doc struct {
-		ManualVersion string         `json:"manual_version"`
-		UTCPVersion   string         `json:"utcp_version"`
-		Tools         jsontext.Value `json:"tools"`
-	}
-	if err := json.Unmarshal([]byte(out), &doc); err != nil {
-		report.fail("cli.utcp", "invalid UTCP manual JSON")
-		return
-	}
-	if doc.ManualVersion == "" || doc.UTCPVersion == "" || len(doc.Tools) == 0 || string(doc.Tools) == "null" {
-		report.fail("cli.utcp", "UTCP manual missing manual_version, utcp_version, or tools")
-		return
-	}
-	report.pass("cli.utcp", "valid deterministic UTCP manual")
 }
 
 func checkMCPStdio(ctx context.Context, bin string, report *checkReport) {

@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -255,5 +256,340 @@ func TestOriginClientJSONVerbsTraceparentAndStreamingDownload(t *testing.T) {
 	rec, err := hc.Download(ctx, srv.URL+"/v1/file.bin", nil, dir, "sub/file.bin", 1024, false)
 	if err != nil || rec.Bytes != int64(len("streamed-binary-payload")) || rec.SHA256 == "" {
 		t.Fatalf("Download failed: rec=%+v err=%v", rec, err)
+	}
+}
+
+func TestStatusErrorAllowedHTTPSPortsCookieJarAndRequiredOriginSecret(t *testing.T) {
+	t.Parallel()
+
+	// AllowedHTTPSPorts decouples enterprise ports (e.g. 8443) from AllowInsecureHTTP.
+	portClient, err := httpclient.New(httpclient.Config{
+		AllowedHosts:      []string{"api.example.com"},
+		AllowedHTTPSPorts: []int{8443},
+	})
+	if err != nil {
+		t.Fatalf("httpclient.New: %v", err)
+	}
+	if _, err := portClient.ValidateURL("https://api.example.com:8443/v1"); err != nil {
+		t.Fatalf("expected :8443 to pass AllowedHTTPSPorts: %v", err)
+	}
+	if _, err := portClient.ValidateURL("http://api.example.com:8443/v1"); err == nil {
+		t.Fatal("expected plain HTTP to stay forbidden even with AllowedHTTPSPorts")
+	}
+
+	// StatusError exposes bounded error body to Go adapters while still unwrapping to *uai.Error.
+	var sawCookie string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/set-cookie":
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "jar-42", Path: "/"})
+			http.Redirect(w, r, "/step2", http.StatusFound)
+		case "/step2":
+			http.Redirect(w, r, "/step3", http.StatusFound)
+		case "/step3":
+			http.Redirect(w, r, "/step4", http.StatusFound)
+		case "/step4":
+			http.Redirect(w, r, "/done", http.StatusFound)
+		case "/done":
+			sawCookie = r.Header.Get("Cookie")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/bad":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			_, _ = w.Write([]byte(`{"vendor_code":"INVALID_SIRET"}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+
+	jarClient, err := httpclient.New(httpclient.Config{
+		AllowedHosts:      []string{u.Hostname()},
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		EnableCookieJar:   true,
+		MaxRedirects:      6,
+	})
+	if err != nil {
+		t.Fatalf("httpclient.New(jar): %v", err)
+	}
+	var out map[string]any
+	if _, err := jarClient.GetJSON(t.Context(), srv.URL+"/set-cookie", nil, &out); err != nil {
+		t.Fatalf("4-hop redirect with CookieJar failed: %v", err)
+	}
+	if sawCookie != "sid=jar-42" {
+		t.Fatalf("expected cookie jar to forward sid=jar-42, got %q", sawCookie)
+	}
+
+	_, err = jarClient.GetJSON(t.Context(), srv.URL+"/bad", nil, &out)
+	se, ok := errors.AsType[*httpclient.StatusError](err)
+	if !ok || se.StatusCode != http.StatusUnprocessableEntity || string(se.Body) != `{"vendor_code":"INVALID_SIRET"}` {
+		t.Fatalf("expected StatusError with vendor body, got %v", err)
+	}
+	uerr, ok := errors.AsType[*uai.Error](err)
+	if !ok || uerr.Code != uai.CodeUsage {
+		t.Fatalf("expected StatusError to unwrap to CodeUsage, got %v", err)
+	}
+
+	// Origin with SecretRequired must fail closed when secret is absent.
+	reqClient, err := httpclient.NewForOrigin(uai.Origin{
+		Name:           "private",
+		BaseURL:        srv.URL,
+		SecretName:     "MISSING_KEY",
+		SecretRequired: true,
+	}, func(cfg *httpclient.Config) {
+		cfg.AllowLoopback = true
+		cfg.AllowInsecureHTTP = true
+	})
+	if err != nil {
+		t.Fatalf("NewForOrigin: %v", err)
+	}
+	if _, err := reqClient.GetJSON(t.Context(), srv.URL+"/done", nil, &out); err == nil {
+		t.Fatal("expected SecretRequired origin to fail closed without secrets")
+	} else if ue, ok := errors.AsType[*uai.Error](err); !ok || ue.Code != uai.CodeAuthRequired {
+		t.Fatalf("expected CodeAuthRequired, got %v", err)
+	}
+}
+
+func TestStatusErrorAllowedPortsCookieJarAndRequiredOriginSecret(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/err":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"vendor_code":"E_BAD_DATE","detail":"use YYYY-MM-DD"}`))
+		case "/v1/hop1":
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "jar-123", Path: "/"})
+			http.Redirect(w, r, "/v1/hop2", http.StatusFound)
+		case "/v1/hop2":
+			http.Redirect(w, r, "/v1/hop3", http.StatusFound)
+		case "/v1/hop3":
+			http.Redirect(w, r, "/v1/hop4", http.StatusFound)
+		case "/v1/hop4":
+			http.Redirect(w, r, "/v1/final", http.StatusFound)
+		case "/v1/final":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"cookie":"` + r.Header.Get("Cookie") + `"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	hc, err := httpclient.New(httpclient.Config{
+		AllowedHosts:      []string{u.Hostname()},
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		EnableCookieJar:   true,
+		MaxRedirects:      6,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// DoJSON returns *httpclient.StatusError preserving bounded upstream body while unwrapping to *uai.Error.
+	var dst map[string]any
+	_, err = hc.GetJSON(t.Context(), srv.URL+"/v1/err", nil, &dst)
+	se, ok := errors.AsType[*httpclient.StatusError](err)
+	if !ok || se.StatusCode != http.StatusBadRequest || string(se.Body) != `{"vendor_code":"E_BAD_DATE","detail":"use YYYY-MM-DD"}` {
+		t.Fatalf("expected StatusError with vendor body, got %v", err)
+	}
+	uerr, ok := errors.AsType[*uai.Error](err)
+	if !ok || uerr.Code != uai.CodeUsage {
+		t.Fatalf("expected StatusError to unwrap to CodeUsage, got %v", err)
+	}
+
+	// 4-hop redirect chain succeeds with MaxRedirects: 6 and preserves CookieJar cookie.
+	if _, err := hc.GetJSON(t.Context(), srv.URL+"/v1/hop1", nil, &dst); err != nil {
+		t.Fatalf("multi-hop redirect with CookieJar failed: %v", err)
+	}
+	if dst["cookie"] != "sid=jar-123" {
+		t.Fatalf("expected CookieJar cookie sid=jar-123, got %v", dst)
+	}
+
+	// AllowedHTTPSPorts permits :8443 while still rejecting plain http://.
+	portClient, err := httpclient.New(httpclient.Config{
+		AllowedHosts:      []string{"api.example.com"},
+		AllowedHTTPSPorts: []int{8443},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := portClient.ValidateURL("https://api.example.com:8443/v1"); err != nil {
+		t.Fatalf("expected AllowedHTTPSPorts 8443 to pass: %v", err)
+	}
+	if _, err := portClient.ValidateURL("http://api.example.com:8443/v1"); err == nil {
+		t.Fatal("expected plain HTTP on 8443 to remain rejected")
+	}
+
+	// Origin.SecretRequired fails closed when secret is missing from context.
+	reqClient, err := httpclient.NewForOrigin(uai.Origin{
+		Name:           "secure",
+		BaseURL:        srv.URL + "/v1",
+		SecretName:     "REQUIRED_TOKEN",
+		SecretRequired: true,
+	}, func(cfg *httpclient.Config) {
+		cfg.AllowLoopback = true
+		cfg.AllowInsecureHTTP = true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reqClient.GetJSON(t.Context(), srv.URL+"/v1/final", nil, &dst); err == nil {
+		t.Fatal("expected auth_required when Origin.SecretRequired is missing")
+	} else if ue, ok := errors.AsType[*uai.Error](err); !ok || ue.Code != uai.CodeAuthRequired {
+		t.Fatalf("expected CodeAuthRequired, got %v", err)
+	}
+}
+
+func TestMultiHopCrossOriginRedirectStripsReinjectedHeaders(t *testing.T) {
+	t.Parallel()
+
+	var hop2Auth, hop2APIKey, hop2Cookie string
+	var backToAKey string
+	var serverBURL string
+
+	// Server B receives a cross-origin redirect from A, then redirects once
+	// internally on B (/b1 -> /b2) AND has an endpoint /bounce back to A.
+	var serverAURL string
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/b1":
+			http.Redirect(w, r, serverBURL+"/b2", http.StatusFound)
+		case "/b2":
+			hop2Auth = r.Header.Get("Authorization")
+			hop2APIKey = r.Header.Get("X-Api-Key")
+			hop2Cookie = r.Header.Get("Cookie")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/bounce":
+			http.Redirect(w, r, serverAURL+"/a-secret", http.StatusFound)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srvB.Close)
+	serverBURL = srvB.URL
+
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/start":
+			http.Redirect(w, r, serverBURL+"/b1", http.StatusFound)
+		case "/start-bounce":
+			http.Redirect(w, r, serverBURL+"/bounce", http.StatusFound)
+		case "/a-secret":
+			backToAKey = r.Header.Get("X-Api-Key")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srvA.Close)
+	serverAURL = srvA.URL
+
+	hc, err := httpclient.New(httpclient.Config{
+		AllowedHosts:      []string{"127.0.0.1"},
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		MaxRedirects:      5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	headers := map[string]string{
+		"Authorization": "Bearer super-secret",
+		"X-API-Key":     "key-secret",
+		"Cookie":        "SID=cookie-secret",
+	}
+	var out map[string]any
+	// 1. A -> B/1 -> B/2 must NOT leak A's headers onto B/2.
+	if _, err := hc.GetJSON(t.Context(), srvA.URL+"/start", headers, &out); err != nil {
+		t.Fatalf("A -> B/1 -> B/2 failed: %v", err)
+	}
+	if hop2Auth != "" || hop2APIKey != "" || hop2Cookie != "" {
+		t.Fatalf("cross-origin 2-hop redirect leaked headers to B/2: auth=%q key=%q cookie=%q", hop2Auth, hop2APIKey, hop2Cookie)
+	}
+	// 2. A -> B -> A must NOT let cross-origin B steer credentials back to A.
+	if _, err := hc.GetJSON(t.Context(), srvA.URL+"/start-bounce", headers, &out); err != nil {
+		t.Fatalf("A -> B -> A failed: %v", err)
+	}
+	if backToAKey != "" {
+		t.Fatalf("A -> B -> A redirect preserved sensitive X-API-Key=%q", backToAKey)
+	}
+}
+
+func TestCookieJarRotationRetryAndPublicSuffixConfinement(t *testing.T) {
+	t.Parallel()
+
+	var attempts int
+	var seenCookies []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenCookies = append(seenCookies, r.Header.Get("Cookie"))
+		switch r.URL.Path {
+		case "/retry":
+			attempts++
+			if attempts == 1 {
+				http.SetCookie(w, &http.Cookie{Name: "SID", Value: "rotated", Path: "/"})
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/redirect":
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "rotated-redir", Path: "/"})
+			http.Redirect(w, r, "/after", http.StatusFound)
+		case "/after":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		case "/download":
+			w.Header().Set("Content-Type", "application/pdf")
+			_, _ = w.Write([]byte("%PDF-1.7\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	hc, err := httpclient.New(httpclient.Config{
+		AllowedHosts:      []string{"127.0.0.1"},
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		EnableCookieJar:   true,
+		MaxRetries:        1,
+		MaxRedirects:      4,
+		Authenticator: httpclient.AuthenticatorFunc(func(_ context.Context, req *http.Request) error {
+			req.Header.Set("Cookie", "SID=stale; XSRF=keep")
+			return nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if _, err := hc.GetJSON(t.Context(), srv.URL+"/retry", nil, &out); err != nil {
+		t.Fatalf("retry with CookieJar failed: %v", err)
+	}
+	if len(seenCookies) != 2 || seenCookies[1] != "XSRF=keep; SID=rotated" {
+		t.Fatalf("expected retry to supersede stale SID without duplicating Cookie, got %v", seenCookies)
+	}
+
+	seenCookies = nil
+	if _, err := hc.GetJSON(t.Context(), srv.URL+"/redirect", nil, &out); err != nil {
+		t.Fatalf("redirect with CookieJar rotation failed: %v", err)
+	}
+	if len(seenCookies) != 2 || strings.Contains(seenCookies[1], "SID=stale") || !strings.Contains(seenCookies[1], "SID=rotated-redir") {
+		t.Fatalf("expected redirect hop to use rotated cookie without stale duplicate, got %v", seenCookies)
+	}
+
+	// Sibling Client.Download also deduplicates rotated jar cookies against static authenticator headers.
+	seenCookies = nil
+	if _, err := hc.Download(t.Context(), srv.URL+"/download", nil, t.TempDir(), "doc.pdf", 1024, false); err != nil {
+		t.Fatalf("Download with rotated CookieJar failed: %v", err)
+	}
+	if len(seenCookies) != 1 || strings.Contains(seenCookies[0], "SID=stale") || !strings.Contains(seenCookies[0], "SID=rotated-redir") {
+		t.Fatalf("expected Download to send rotated cookie without stale duplicate, got %v", seenCookies)
 	}
 }

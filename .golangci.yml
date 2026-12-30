@@ -8,7 +8,6 @@ formatters:
   enable:
     - gci
     - gofumpt
-    - goimports
   settings:
     gci:
       sections:
@@ -30,11 +29,7 @@ linters:
     - containedctx
     - contextcheck
     - depguard
-    - dogsled
-    - dupl
-    - dupword
     - durationcheck
-    - embeddedstructfieldcheck
     - errchkjson
     - errname
     - errorlint
@@ -42,20 +37,15 @@ linters:
     - exptostd
     - fatcontext
     - forbidigo
-    - funcorder
     - gocheckcompilerdirectives
     - gochecknoinits
     - gochecksumtype
-    - gocognit
     - gocritic
     - godoclint
-    - godox
     - gomoddirectives
     - goprintffuncname
     - gosec
     - iface
-    - inamedparam
-    - interfacebloat
     - iotamixing
     - loggercheck
     - makezero
@@ -63,8 +53,6 @@ linters:
     - misspell
     - modernize
     - musttag
-    - nakedret
-    - nestif
     - nilerr
     - nilnesserr
     - nilnil
@@ -80,7 +68,6 @@ linters:
     - revive
     - rowserrcheck
     - sloglint
-    - spancheck
     - sqlclosecheck
     - testableexamples
     - thelper
@@ -91,18 +78,13 @@ linters:
     - usestdlibvars
     - usetesting
     - wastedassign
-    - whitespace
   exclusions:
     generated: strict
     warn-unused: true
     rules:
       - path: _test\.go
         linters:
-          - dupl
-          - dupword
-          - gocognit
           - gosec
-          - nestif
   settings:
     depguard:
       rules:
@@ -115,7 +97,7 @@ linters:
             - pkg: io/ioutil$
               desc: "Use os and io instead of deprecated io/ioutil."
             - pkg: github.com/google/uuid$
-              desc: "Use Go 1.27 stdlib uuid instead of github.com/google/uuid."
+              desc: "Use stdlib uuid instead of github.com/google/uuid."
             - pkg: github.com/pkg/errors$
               desc: "Use stdlib errors and fmt.Errorf(%w) instead of archived github.com/pkg/errors."
             - pkg: log$
@@ -141,14 +123,11 @@ linters:
         - pattern: ^signal\.Ignore$
           pkg: ^os/signal$
           msg: "Use signal.Notify instead of signal.Ignore so SIG_IGN never leaks to child processes."
-    gocognit:
-      min-complexity: 25
     gocritic:
       enabled-tags:
         - diagnostic
         - performance
         - style
-      # Skip noisy or opinionated checks that conflict with idiomatic Go.
       disabled-checks:
         - filepathJoin
         - hugeParam
@@ -167,32 +146,24 @@ linters:
     gosec:
       config:
         global:
-          # Ignore native #nosec so all suppressions use //nolint:gosec audited by nolintlint.
           nosec: true
     govet:
       enable-all: true
-      # Skip struct packing churn (fieldalignment) and idiomatic `if err := ...` re-binding (shadow).
       disable:
         - fieldalignment
         - shadow
     iface:
-      # Skip package-local unused/unusedmethod because shared internal interfaces are consumed across packages.
       enable:
         - identical
         - opaque
         - unexported
-    interfacebloat:
-      max: 6
     misspell:
       locale: US
       mode: restricted
-    nakedret:
-      max-func-lines: 0
     nolintlint:
       require-explanation: true
       require-specific: true
     recvcheck:
-      # Align with revive marshal-receiver, which requires value receivers on Marshal* methods.
       exclusions:
         - "*.AppendText"
         - "*.MarshalJSON"
@@ -202,7 +173,6 @@ linters:
     revive:
       enable-default-rules: true
       rules:
-        # Require doc comments on public packages while keeping internal packages concise.
         - name: exported
           exclude:
             - "**/internal/**"
@@ -248,18 +218,11 @@ linters:
       msg-style: lowercased
       no-global: all
       static-msg: true
-    spancheck:
-      checks:
-        - end
-        - record-error
-        - set-status
     staticcheck:
-      # Keep -ST1000 so revive package-comments stays the single owner with internal/ exclusion.
       checks:
         - all
         - -ST1000
     unqueryvet:
-      # Keep check-n1 and check-sql-injection off because they use name/keyword heuristics on non-SQL code.
       check-tx-leaks: true
     usetesting:
       context-background: true

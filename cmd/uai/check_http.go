@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/fmind/uai/httpclient"
-	"github.com/fmind/uai/httpsec"
+	"github.com/fmind/uai/surfaces/httpsec"
 )
 
 type cappedBuffer struct {
@@ -61,9 +61,14 @@ func checkLocalHTTPServer(ctx context.Context, bin string, report *checkReport) 
 		report.fail("http.agent_local", "start api agent: "+err.Error())
 		return
 	}
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		_ = cmd.Wait()
+	}()
 	defer func() {
 		cancel()
-		_ = cmd.Wait()
+		<-doneCh
 	}()
 
 	hc, err := newCheckHTTPClient(baseURL, true)
@@ -71,9 +76,18 @@ func checkLocalHTTPServer(ctx context.Context, bin string, report *checkReport) 
 		report.fail("http.agent_local", err.Error())
 		return
 	}
-	if !waitForHealth(srvCtx, hc, baseURL) {
+	ready, exitedEarly := waitForHealth(srvCtx, hc, baseURL, doneCh)
+	if !ready {
+		msg := compactLine(stderrBuf.String())
+		if exitedEarly && strings.Contains(msg, `unknown command "api"`) {
+			report.skip("http.agent_local", "binary omits api surface (LocalOnly)")
+			return
+		}
 		detail := "api agent /health did not become ready within 5s"
-		if msg := compactLine(stderrBuf.String()); msg != "" {
+		if exitedEarly {
+			detail = "api agent exited before /health became ready"
+		}
+		if msg != "" {
 			detail += ": " + msg
 		}
 		report.fail("http.agent_local", detail)
@@ -93,22 +107,31 @@ func reserveLoopbackAddr(ctx context.Context) (string, error) {
 	return addr, nil
 }
 
-func waitForHealth(ctx context.Context, hc *httpclient.Client, baseURL string) bool {
+func waitForHealth(ctx context.Context, hc *httpclient.Client, baseURL string, doneCh <-chan struct{}) (ready, exitedEarly bool) {
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
+		select {
+		case <-doneCh:
+			return false, true
+		case <-ctx.Done():
+			return false, false
+		default:
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/health", http.NoBody)
 		if err == nil {
 			if resp, doErr := hc.Do(ctx, req); doErr == nil && resp.StatusCode == http.StatusOK {
-				return true
+				return true, false
 			}
 		}
 		select {
+		case <-doneCh:
+			return false, true
 		case <-ctx.Done():
-			return false
+			return false, false
 		case <-time.After(40 * time.Millisecond):
 		}
 	}
-	return false
+	return false, false
 }
 
 func newCheckHTTPClient(baseURL string, allowLoopback bool) (*httpclient.Client, error) {
@@ -191,8 +214,6 @@ func checkHTTPDiscoveryRoutes(probe probeFunc, report *checkReport) {
 		{"http.openapi", "/openapi.json", `"3.1.0"`},
 		{"http.llms_txt", "/llms.txt", "# "},
 		{"http.api_catalog", "/.well-known/api-catalog", `"linkset"`},
-		{"http.ai_catalog", "/.well-known/ai-catalog.json", `"resources"`},
-		{"http.utcp", "/.well-known/utcp", `"manual_version"`},
 	}
 	for _, rt := range routes {
 		resp, rErr := probe(http.MethodGet, rt.path, nil, "")

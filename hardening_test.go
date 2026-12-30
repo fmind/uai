@@ -1,7 +1,6 @@
 package uai_test
 
 import (
-	"bytes"
 	"context"
 	"net/http"
 	"os"
@@ -13,7 +12,6 @@ import (
 	"time"
 
 	"github.com/fmind/uai"
-	"github.com/fmind/uai/cli"
 )
 
 func TestAdversarialCoreHardening(t *testing.T) {
@@ -101,8 +99,8 @@ func TestAdversarialCoreHardening(t *testing.T) {
 		}
 	}
 
-	// Register valid op and verify NO_COLOR=1 suppresses ANSI color on real --format text output (not --help).
-	cleanApp := uai.NewApp("clean", "0.1.0", "Clean app")
+	// Register valid op and verify pointer default + enum schema inference.
+	cleanApp := uai.NewApp("clean", "0.2.0", "Clean app")
 	type pingIn struct {
 		Count *int `json:"count,omitzero" uai:"enum=1|2|7;default=7"`
 	}
@@ -115,20 +113,9 @@ func TestAdversarialCoreHardening(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	var out, errBuf bytes.Buffer
-	code := cli.Execute(t.Context(), cleanApp, []string{"clean", "--format", "text", "ping", "run"}, cli.IO{
-		Stdout:    &out,
-		Stderr:    &errBuf,
-		ConfigDir: t.TempDir(),
-		LookupEnv: func(k string) (string, bool) {
-			if k == "NO_COLOR" {
-				return "1", true
-			}
-			return "", false
-		},
-	}, cli.NewSurface())
-	if code != uai.ExitOK || strings.Contains(out.String(), "\x1b[") || !strings.Contains(out.String(), "true") {
-		t.Fatalf("runner NO_COLOR text output failed: code=%d out=%q err=%s", code, out.String(), errBuf.String())
+	pingOp, _ := cleanApp.Operation("ping.run")
+	if res, err := pingOp.Invoke(t.Context(), map[string]any{}, uai.InvokeOptions{}); err != nil || !strings.Contains(string(res.JSON), `"ok":true`) {
+		t.Fatalf("pointer default invoke failed: res=%+v err=%v", res, err)
 	}
 
 	// Mutating op with HTTPPath and HTTPMethod GET fails closed; omitted HTTPMethod on mutating op defaults to POST; negative MaxResponseBytes fails.

@@ -1,0 +1,12 @@
+go 1.27
+
+use (
+	.
+	./cmd/uai
+	./surfaces
+)
+
+replace (
+	github.com/fmind/uai v0.2.0 => .
+	github.com/fmind/uai/surfaces v0.2.0 => ./surfaces
+)

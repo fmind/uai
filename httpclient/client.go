@@ -13,8 +13,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/netip"
 	"net/url"
 	"path"
@@ -33,7 +35,49 @@ const (
 	DefaultMaxRetries       = 2
 	DefaultMaxRetrySleep    = 5 * time.Second
 	DefaultMaxRedirects     = 3
+	MaxAllowedRedirects     = 12
+	MaxErrorBodyBytes       = 16 << 10
 )
+
+// Authenticator attaches outbound credentials (such as OAuth2 tokens, API keys,
+// or local portal session cookies/headers) to validated requests.
+type Authenticator interface {
+	Authenticate(ctx context.Context, req *http.Request) error
+}
+
+// AuthenticatorFunc adapts a function into an Authenticator.
+type AuthenticatorFunc func(ctx context.Context, req *http.Request) error
+
+// Authenticate invokes f.
+func (f AuthenticatorFunc) Authenticate(ctx context.Context, req *http.Request) error {
+	return f(ctx, req)
+}
+
+// StatusError wraps a canonical *uai.Error alongside bounded upstream HTTP
+// metadata so Go adapters can translate vendor error payloads into safe hints
+// without ever leaking raw upstream bodies onto external surfaces.
+type StatusError struct {
+	StatusCode int
+	Headers    http.Header
+	Body       []byte
+	Err        *uai.Error
+}
+
+// Error returns the redacted canonical UAI error summary.
+func (e *StatusError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+// Unwrap exposes the underlying *uai.Error for errors.AsType[*uai.Error].
+func (e *StatusError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
 var (
 	prefixCGNAT      = netip.MustParsePrefix("100.64.0.0/10")
@@ -66,24 +110,31 @@ type Config struct {
 	AllowedHostSuffixes []string
 	AllowPublicHTTPS    bool
 	AllowedPathPrefixes []string
+	AllowedHTTPSPorts   []int
 	AllowLoopback       bool
 	AllowInsecureHTTP   bool
 	Timeout             time.Duration
 	MaxResponseBytes    int64
 	MaxRetries          int
 	MaxRetrySleep       time.Duration
+	MaxRedirects        int
+	EnableCookieJar     bool
+	CookieJar           http.CookieJar
+	Authenticator       Authenticator
 	UserAgent           string
 	Logger              *slog.Logger
 }
 
 // Client is a hardened outbound HTTP client enforcing SSRF and budget bounds.
 type Client struct {
-	cfg        Config
-	httpClient *http.Client
-	hosts      map[string]struct{}
-	suffixes   []string
-	origin     *uai.Origin
-	originHost string
+	cfg          Config
+	httpClient   *http.Client
+	hosts        map[string]struct{}
+	suffixes     []string
+	httpsPorts   map[string]struct{}
+	maxRedirects int
+	origin       *uai.Origin
+	originHost   string
 }
 
 // NewForOrigin constructs an SSRF-hardened Client pinned to orig.BaseURL that
@@ -158,7 +209,40 @@ func New(cfg Config) (*Client, error) {
 		return nil, uai.UsageError("httpclient requires at least one non-empty allowed host, suffix, or AllowPublicHTTPS")
 	}
 
-	c := &Client{cfg: cfg, hosts: hosts, suffixes: suffixes}
+	if cfg.AllowPublicHTTPS && (cfg.Authenticator != nil || cfg.EnableCookieJar || cfg.CookieJar != nil) {
+		return nil, uai.UsageError("AllowPublicHTTPS cannot be combined with Authenticator or CookieJar")
+	}
+	if cfg.MaxRedirects < 0 || cfg.MaxRedirects > MaxAllowedRedirects {
+		return nil, uai.UsageError(fmt.Sprintf("MaxRedirects must be between 0 and %d", MaxAllowedRedirects))
+	}
+	maxRedirects := cfg.MaxRedirects
+	if maxRedirects == 0 {
+		maxRedirects = DefaultMaxRedirects
+	}
+	httpsPorts := map[string]struct{}{"443": {}}
+	for _, p := range cfg.AllowedHTTPSPorts {
+		if p < 1 || p > 65535 {
+			return nil, uai.UsageError("invalid port in AllowedHTTPSPorts")
+		}
+		httpsPorts[strconv.Itoa(p)] = struct{}{}
+	}
+	c := &Client{
+		cfg:          cfg,
+		hosts:        hosts,
+		suffixes:     suffixes,
+		httpsPorts:   httpsPorts,
+		maxRedirects: maxRedirects,
+	}
+	var jar http.CookieJar
+	if cfg.CookieJar != nil {
+		jar = &confinedCookieJar{client: c, inner: cfg.CookieJar}
+	} else if cfg.EnableCookieJar {
+		inner, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: confinedPSL{hosts: hosts, suffixes: suffixes}})
+		if err != nil {
+			return nil, uai.RuntimeError("initialize cookie jar", err)
+		}
+		jar = &confinedCookieJar{client: c, inner: inner}
+	}
 	transport := &http.Transport{
 		Proxy:                 nil, // Explicitly nil so ambient HTTP_PROXY never bypasses SSRF checks.
 		DialContext:           c.pinnedDialContext,
@@ -175,6 +259,7 @@ func New(cfg Config) (*Client, error) {
 		Transport:     transport,
 		Timeout:       cfg.Timeout,
 		CheckRedirect: c.checkRedirect,
+		Jar:           jar,
 	}
 	return c, nil
 }
@@ -240,8 +325,10 @@ func (c *Client) ValidateURL(rawURL string) (*url.URL, error) {
 	scheme := strings.ToLower(u.Scheme)
 	switch scheme {
 	case "https":
-		if p := u.Port(); p != "" && p != "443" && !c.cfg.AllowInsecureHTTP {
-			return nil, uai.UsageError("non-443 HTTPS ports are forbidden")
+		if p := u.Port(); p != "" && !c.cfg.AllowInsecureHTTP {
+			if _, ok := c.httpsPorts[p]; !ok {
+				return nil, uai.UsageError("non-allowlisted HTTPS port is forbidden")
+			}
 		}
 	case "http":
 		if !c.cfg.AllowInsecureHTTP {
@@ -323,6 +410,11 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (Response, error) {
 	if err := c.injectOriginAuth(ctx, req); err != nil {
 		return Response{}, err
 	}
+	if c.cfg.Authenticator != nil {
+		if err := c.cfg.Authenticator.Authenticate(ctx, req); err != nil {
+			return Response{}, err
+		}
+	}
 	if c.cfg.AllowPublicHTTPS && hasSensitiveRequestHeader(req.Header) {
 		return Response{}, uai.UsageError("credential headers are forbidden when AllowPublicHTTPS is enabled")
 	}
@@ -344,10 +436,14 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (Response, error) {
 
 	var lastErr error
 	for attempt := range attempts {
-		if err := rewindRequestBody(req, attempt); err != nil {
+		attemptReq := req.Clone(ctx)
+		if err := rewindRequestBody(attemptReq, req, attempt); err != nil {
 			return Response{}, err
 		}
-		resp, retryDelay, shouldRetry, err := c.doOnce(ctx, req)
+		if c.httpClient.Jar != nil {
+			dedupeRequestCookiesAgainstJar(attemptReq, c.httpClient.Jar)
+		}
+		resp, retryDelay, shouldRetry, err := c.doOnce(ctx, attemptReq)
 		if err == nil {
 			return resp, nil
 		}
@@ -362,15 +458,19 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (Response, error) {
 	return Response{}, lastErr
 }
 
-func rewindRequestBody(req *http.Request, attempt int) error {
-	if attempt == 0 || req.GetBody == nil {
+func rewindRequestBody(attemptReq, baseReq *http.Request, attempt int) error {
+	if attempt == 0 {
+		attemptReq.Body = baseReq.Body
 		return nil
 	}
-	body, err := req.GetBody()
+	if baseReq.GetBody == nil {
+		return nil
+	}
+	body, err := baseReq.GetBody()
 	if err != nil {
 		return uai.RuntimeError("rewind request body", err)
 	}
-	req.Body = body
+	attemptReq.Body = body
 	return nil
 }
 
@@ -431,7 +531,7 @@ func (c *Client) DoJSON(ctx context.Context, method, rawURL string, headers map[
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		return resp.Headers, mapHTTPStatusError(resp.StatusCode, resp.Headers)
+		return resp.Headers, newStatusError(resp.StatusCode, resp.Headers, resp.Body)
 	}
 	if dst != nil && len(bytes.TrimSpace(resp.Body)) > 0 {
 		if err := json.Unmarshal(resp.Body, dst); err != nil {
@@ -460,6 +560,11 @@ func (c *Client) Download(ctx context.Context, rawURL string, headers map[string
 	if err := c.injectOriginAuth(ctx, req); err != nil {
 		return uai.DownloadReceipt{}, err
 	}
+	if c.cfg.Authenticator != nil {
+		if err := c.cfg.Authenticator.Authenticate(ctx, req); err != nil {
+			return uai.DownloadReceipt{}, err
+		}
+	}
 	if c.cfg.AllowPublicHTTPS && hasSensitiveRequestHeader(req.Header) {
 		return uai.DownloadReceipt{}, uai.UsageError("credential headers are forbidden when AllowPublicHTTPS is enabled")
 	}
@@ -471,6 +576,9 @@ func (c *Client) Download(ctx context.Context, rawURL string, headers map[string
 	}
 	if req.Header.Get("Accept-Encoding") == "" {
 		req.Header.Set("Accept-Encoding", "gzip")
+	}
+	if c.httpClient.Jar != nil {
+		dedupeRequestCookiesAgainstJar(req, c.httpClient.Jar)
 	}
 	httpResp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -484,7 +592,8 @@ func (c *Client) Download(ctx context.Context, rawURL string, headers map[string
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 	if httpResp.StatusCode >= 400 {
-		return uai.DownloadReceipt{}, mapHTTPStatusError(httpResp.StatusCode, httpResp.Header)
+		errBody, _ := readBoundedResponseBody(httpResp, MaxErrorBodyBytes)
+		return uai.DownloadReceipt{}, newStatusError(httpResp.StatusCode, httpResp.Header, errBody)
 	}
 	wireLimited := &io.LimitedReader{R: httpResp.Body, N: maxBytes + 1}
 	var reader io.Reader = wireLimited
@@ -518,6 +627,20 @@ func (c *Client) injectOriginAuth(ctx context.Context, req *http.Request) error 
 	}
 	lookup := uai.SecretsFromContext(ctx)
 	if lookup == nil {
+		if c.origin.SecretRequired {
+			return uai.AuthError(
+				fmt.Sprintf("credential %s is not configured", c.origin.SecretName),
+				fmt.Sprintf("Set %s in environment or store it in a 0600 secret file", c.origin.SecretName),
+			)
+		}
+		return nil
+	}
+	if c.origin.SecretRequired {
+		val, err := lookup.Require(ctx, c.origin.SecretName)
+		if err != nil {
+			return err
+		}
+		req.Header.Set(hdr, c.origin.AuthPrefix+val)
 		return nil
 	}
 	val, ok, err := lookup.Get(ctx, c.origin.SecretName)
@@ -534,19 +657,43 @@ func (c *Client) waitBeforeRetry(ctx context.Context, attempt int, retryDelay ti
 	if retryDelay > c.cfg.MaxRetrySleep {
 		return lastErr
 	}
-	if dl, hasDL := ctx.Deadline(); hasDL && time.Until(dl) <= retryDelay {
+	delay := exponentialBackoff(attempt, retryDelay, c.cfg.MaxRetrySleep)
+	if dl, hasDL := ctx.Deadline(); hasDL && time.Until(dl) <= delay {
 		return lastErr
 	}
 	if c.cfg.Logger != nil {
-		c.cfg.Logger.WarnContext(ctx, "retrying upstream request", "attempt", attempt+1, "delay_ms", retryDelay.Milliseconds())
+		c.cfg.Logger.WarnContext(ctx, "retrying upstream request", "attempt", attempt+1, "delay_ms", delay.Milliseconds())
 	}
-	if err := sleepContext(ctx, retryDelay); err != nil {
+	if err := sleepContext(ctx, delay); err != nil {
 		if errors.Is(err, context.Canceled) {
 			return uai.RuntimeError("request canceled during retry backoff", err)
 		}
 		return uai.TimeoutError("request timed out during retry backoff", err)
 	}
 	return nil
+}
+
+func exponentialBackoff(attempt int, base, maxSleep time.Duration) time.Duration {
+	if base <= 0 {
+		base = 100 * time.Millisecond
+	}
+	scaled := base
+	for range attempt {
+		if scaled >= maxSleep {
+			scaled = maxSleep
+			break
+		}
+		scaled *= 2
+	}
+	if scaled > maxSleep {
+		scaled = maxSleep
+	}
+	// Apply 50%..100% full jitter to avoid synchronized retry bursts.
+	half := scaled / 2
+	if half <= 0 {
+		return scaled
+	}
+	return half + time.Duration(rand.Int64N(int64(half)+1)) //nolint:gosec // non-cryptographic jitter for retry backoff
 }
 
 func (c *Client) doOnce(ctx context.Context, req *http.Request) (Response, time.Duration, bool, error) {
@@ -652,17 +799,31 @@ var safeCrossOriginRedirectHeaders = []string{
 }
 
 func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) > DefaultMaxRedirects {
+	if len(via) > c.maxRedirects {
 		return uai.UpstreamError("too many upstream redirects", nil)
 	}
+	initial := via[0]
 	prev := via[len(via)-1]
-	if strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+	if (strings.EqualFold(initial.URL.Scheme, "https") || strings.EqualFold(prev.URL.Scheme, "https")) && !strings.EqualFold(req.URL.Scheme, "https") {
 		return uai.UpstreamError("HTTPS downgrade redirect rejected", nil)
 	}
 	if _, err := c.ValidateURL(req.URL.String()); err != nil {
 		return err
 	}
-	if !sameOrigin(prev.URL, req.URL) {
+	// Strip sensitive headers whenever the redirect leaves the initial origin
+	// OR any prior hop left it, preventing Go's makeHeadersCopier from
+	// re-injecting via[0] credentials on multi-hop redirects (A -> B/1 -> B/2
+	// or A -> B -> A).
+	originChanged := !sameOrigin(initial.URL, req.URL)
+	if !originChanged {
+		for _, hop := range via[1:] {
+			if !sameOrigin(initial.URL, hop.URL) {
+				originChanged = true
+				break
+			}
+		}
+	}
+	if originChanged {
 		clean := make(http.Header)
 		for _, hdr := range safeCrossOriginRedirectHeaders {
 			if vals := req.Header.Values(hdr); len(vals) > 0 {
@@ -670,12 +831,142 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 			}
 		}
 		req.Header = clean //nolint:gosec // G119: replaces req.Header with explicit non-sensitive allowlist on cross-origin redirect
+		return nil
+	}
+	if c.httpClient.Jar != nil {
+		dedupeRequestCookiesAgainstJar(req, c.httpClient.Jar)
 	}
 	return nil
 }
 
 func sameOrigin(a, b *url.URL) bool {
-	return strings.EqualFold(a.Scheme, b.Scheme) && strings.EqualFold(a.Host, b.Host)
+	if a == nil || b == nil {
+		return false
+	}
+	schemeA := strings.ToLower(a.Scheme)
+	schemeB := strings.ToLower(b.Scheme)
+	if schemeA != schemeB {
+		return false
+	}
+	return canonicalOriginHost(a, schemeA) == canonicalOriginHost(b, schemeB)
+}
+
+func canonicalOriginHost(u *url.URL, scheme string) string {
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" || (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		if strings.Contains(host, ":") {
+			return "[" + host + "]"
+		}
+		return host
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func dedupeRequestCookiesAgainstJar(req *http.Request, jar http.CookieJar) {
+	if req == nil || req.URL == nil || jar == nil || req.Header.Get("Cookie") == "" {
+		return
+	}
+	jarCookies := jar.Cookies(req.URL)
+	if len(jarCookies) == 0 {
+		return
+	}
+	inJar := make(map[string]struct{}, len(jarCookies))
+	for _, ck := range jarCookies {
+		inJar[ck.Name] = struct{}{}
+	}
+	reqCookies := req.Cookies()
+	req.Header.Del("Cookie")
+	var kept []string
+	for _, ck := range reqCookies {
+		if _, rotated := inJar[ck.Name]; rotated {
+			continue
+		}
+		kept = append(kept, ck.Name+"="+ck.Value)
+	}
+	if len(kept) > 0 {
+		req.Header.Set("Cookie", strings.Join(kept, "; "))
+	}
+}
+
+type confinedPSL struct {
+	hosts    map[string]struct{}
+	suffixes []string
+}
+
+func (confinedPSL) String() string { return "uai-confined-psl" }
+
+// PublicSuffix fails closed: only domains explicitly listed in AllowedHosts
+// (not bare TLDs or AllowedHostSuffixes boundaries) may carry domain-scoped
+// cookies across subdomains. All other domains behave as public suffixes,
+// keeping cookies strictly host-only and preventing cross-host cookie tossing.
+func (p confinedPSL) PublicSuffix(domain string) string {
+	clean := strings.ToLower(strings.Trim(strings.TrimSpace(domain), "."))
+	if clean == "" || !strings.Contains(clean, ".") {
+		return clean
+	}
+	if slices.Contains(p.suffixes, clean) {
+		return clean
+	}
+	if _, explicitlyAllowed := p.hosts[clean]; explicitlyAllowed {
+		if _, parent, ok := strings.Cut(clean, "."); ok && parent != "" {
+			return parent
+		}
+	}
+	return clean
+}
+
+type confinedCookieJar struct {
+	client *Client
+	inner  http.CookieJar
+}
+
+func (j *confinedCookieJar) Cookies(u *url.URL) []*http.Cookie {
+	if u == nil || !j.client.isHostAllowed(strings.ToLower(u.Hostname())) {
+		return nil
+	}
+	return j.inner.Cookies(u)
+}
+
+func (j *confinedCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
+	if u == nil || len(cookies) == 0 {
+		return
+	}
+	reqHost := strings.ToLower(u.Hostname())
+	if !j.client.isHostAllowed(reqHost) {
+		return
+	}
+	filtered := make([]*http.Cookie, 0, len(cookies))
+	for _, ck := range cookies {
+		if ck == nil {
+			continue
+		}
+		cp := *ck //nolint:gosec // G124: copies server-sent Set-Cookie attributes intact during allowlist confinement
+		if cp.Domain != "" {
+			dom := strings.ToLower(strings.Trim(strings.TrimSpace(cp.Domain), "."))
+			if dom == "" || !strings.Contains(dom, ".") {
+				continue
+			}
+			if dom == reqHost {
+				// Scope explicitly matching the origin host as host-only.
+				cp.Domain = ""
+			} else {
+				if !strings.HasSuffix(reqHost, "."+dom) {
+					continue
+				}
+				if slices.Contains(j.client.suffixes, dom) {
+					continue
+				}
+				if _, explicitlyAllowed := j.client.hosts[dom]; !explicitlyAllowed {
+					continue
+				}
+			}
+		}
+		filtered = append(filtered, &cp)
+	}
+	if len(filtered) > 0 {
+		j.inner.SetCookies(u, filtered)
+	}
 }
 
 func isIdempotentRequest(req *http.Request) bool {
@@ -699,6 +990,19 @@ func parseRetryAfter(raw string) time.Duration {
 		}
 	}
 	return 0
+}
+
+func newStatusError(status int, hdrs http.Header, body []byte) *StatusError {
+	bounded := body
+	if len(bounded) > MaxErrorBodyBytes {
+		bounded = bounded[:MaxErrorBodyBytes]
+	}
+	return &StatusError{
+		StatusCode: status,
+		Headers:    hdrs.Clone(),
+		Body:       slices.Clone(bounded),
+		Err:        mapHTTPStatusError(status, hdrs),
+	}
 }
 
 func mapHTTPStatusError(status int, hdrs http.Header) *uai.Error {

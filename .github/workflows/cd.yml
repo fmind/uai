@@ -50,6 +50,7 @@ jobs:
         if: ${{ !github.event.repository.private }}
         env:
           GOPROXY: https://proxy.golang.org
+          GOWORK: "off"
           TAG: ${{ github.ref_name }}
         run: |
           module="$(go list -m)"

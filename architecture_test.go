@@ -27,10 +27,10 @@ var (
 	}
 
 	cliAllowedPackages = map[string]bool{
-		"cli":      true,
-		"surfaces": true,
-		"cmd/uai":  true,
-		"uaitest":  true,
+		"surfaces/cli":     true,
+		"surfaces":         true,
+		"cmd/uai":          true,
+		"surfaces/uaitest": true,
 	}
 )
 
@@ -40,13 +40,13 @@ func classifyUAILayer(rel string) (int, bool) {
 		return 0, true
 	case "httpclient", "internal/safefs", "manifest", "prompt", "secrets":
 		return 1, true
-	case "httpsec", "skill":
+	case "auth", "skill", "surfaces/httpsec":
 		return 2, true
-	case "cli", "httpapi", "mcp":
+	case "surfaces/cli", "surfaces/httpapi", "surfaces/mcp":
 		return 3, true
 	case "surfaces", "cmd/uai":
 		return 4, true
-	case "uaitest", "examples/local", "examples/quickstart":
+	case "surfaces/uaitest", "surfaces/examples/local", "surfaces/examples/quickstart", "surfaces/examples/portal":
 		return 5, true
 	default:
 		return 0, false
@@ -135,7 +135,7 @@ func TestNoOSExitOrInitInLibrary(t *testing.T) {
 				violations = append(violations, relPath+": forbidden func init()")
 			}
 		}
-		if relDir == "cmd/uai" || strings.HasPrefix(relDir, "examples/") {
+		if relDir == "cmd/uai" || strings.HasPrefix(relDir, "surfaces/examples/") {
 			return
 		}
 		osAliases := map[string]bool{}

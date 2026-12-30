@@ -12,7 +12,7 @@ import (
 	"testing"
 
 	"github.com/fmind/uai"
-	"github.com/fmind/uai/httpapi"
+	"github.com/fmind/uai/surfaces/httpapi"
 )
 
 func TestCheckCommandBinaryDirAndURL(t *testing.T) {
@@ -24,7 +24,7 @@ func TestCheckCommandBinaryDirAndURL(t *testing.T) {
 		binName += ".exe"
 	}
 	binPath := filepath.Join(t.TempDir(), binName)
-	buildCmd := exec.CommandContext(t.Context(), "go", "build", "-o", binPath, "../../examples/quickstart")
+	buildCmd := exec.CommandContext(t.Context(), "go", "build", "-o", binPath, "../../surfaces/examples/quickstart")
 	if rawOut, err := buildCmd.CombinedOutput(); err != nil {
 		t.Fatalf("build quickstart binary failed: %v\n%s", err, rawOut)
 	}
@@ -44,7 +44,7 @@ func TestCheckCommandBinaryDirAndURL(t *testing.T) {
 		t.Fatalf("uai check --bin --dir failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
 	}
 	var report checkReport
-	if err := json.Unmarshal(out.Bytes(), &report); err != nil || !report.OK || report.Failed != 0 || report.Passed < 12 {
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil || !report.OK || report.Failed != 0 || report.Passed < 10 {
 		t.Fatalf("unexpected conformance report: err=%v report=%+v", err, report)
 	}
 
@@ -56,7 +56,7 @@ func TestCheckCommandBinaryDirAndURL(t *testing.T) {
 	}
 
 	// 2. Live --url conformance against an api-agent server with --allow-loopback.
-	app := uai.NewApp("url-demo", "0.1.0", "URL check demo")
+	app := uai.NewApp("url-demo", "0.2.0", "URL check demo")
 	h, err := httpapi.NewHandler(app, httpapi.Config{
 		PublicURL: "http://127.0.0.1",
 	})
@@ -102,5 +102,25 @@ func TestCheckCommandBinaryDirAndURL(t *testing.T) {
 	errBuf.Reset()
 	if c := run(t.Context(), []string{"uai", "check", "--dir", badDir}, &out, &errBuf); c != uai.ExitRuntime {
 		t.Fatalf("expected exit 1 on unsafe plugin.json, got %d (%s)", c, errBuf.String())
+	}
+
+	// 4. LocalOnly binary (surfaces/examples/portal) skips http.agent_local cleanly instead of failing.
+	portalBinName := "portal"
+	if runtime.GOOS == "windows" {
+		portalBinName += ".exe"
+	}
+	portalBinPath := filepath.Join(t.TempDir(), portalBinName)
+	portalBuild := exec.CommandContext(t.Context(), "go", "build", "-o", portalBinPath, "../../surfaces/examples/portal")
+	if rawOut, err := portalBuild.CombinedOutput(); err != nil {
+		t.Fatalf("build portal binary failed: %v\n%s", err, rawOut)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if c := run(t.Context(), []string{"uai", "check", "--bin", portalBinPath}, &out, &errBuf); c != uai.ExitOK {
+		t.Fatalf("expected uai check --bin on LocalOnly portal to pass: code=%d out=%s err=%s", c, out.String(), errBuf.String())
+	}
+	var portalReport checkReport
+	if err := json.Unmarshal(out.Bytes(), &portalReport); err != nil || !portalReport.OK || portalReport.Skipped < 1 {
+		t.Fatalf("expected LocalOnly portal check to pass with http.agent_local skipped: err=%v report=%+v", err, portalReport)
 	}
 }

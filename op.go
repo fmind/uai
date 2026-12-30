@@ -162,12 +162,13 @@ type AuthSpec struct {
 
 // Origin declares a pinned upstream API origin with per-origin credential scope.
 type Origin struct {
-	Name        string `json:"name"`
-	BaseURL     string `json:"base_url"`
-	MountPrefix string `json:"mount_prefix,omitzero"`
-	SecretName  string `json:"secret_name,omitzero"`
-	AuthHeader  string `json:"auth_header,omitzero"`
-	AuthPrefix  string `json:"auth_prefix,omitzero"`
+	Name           string `json:"name"`
+	BaseURL        string `json:"base_url"`
+	MountPrefix    string `json:"mount_prefix,omitzero"`
+	SecretName     string `json:"secret_name,omitzero"`
+	SecretRequired bool   `json:"secret_required,omitzero"`
+	AuthHeader     string `json:"auth_header,omitzero"`
+	AuthPrefix     string `json:"auth_prefix,omitzero"`
 }
 
 // Example records one typed input/output example compiled into schema introspection and OpenAPI.
@@ -177,9 +178,11 @@ type Example struct {
 	Output any    `json:"output,omitempty"`
 }
 
-// ResponseMeta carries optional out-of-band HTTP cache, rate-limit, auth, and
-// warning metadata attached by handlers without polluting pure domain SDK Out structs.
+// ResponseMeta carries optional out-of-band HTTP status, cache, rate-limit,
+// auth, and warning metadata attached by handlers without polluting pure domain
+// SDK Out structs.
 type ResponseMeta struct {
+	StatusCode        int
 	ETag              string
 	CacheMaxAge       time.Duration
 	UpstreamRateLimit string
@@ -302,6 +305,7 @@ type Operation struct {
 	auth             AuthSpec
 	timeout          time.Duration
 	hasDryRun        bool
+	isPaged          bool
 	supportsFields   bool
 	keepRequired     []string
 	cursorParam      string
@@ -359,6 +363,9 @@ func (op *Operation) Timeout() time.Duration { return op.timeout }
 
 // HasDryRun reports whether this operation defines a DryRun preview handler.
 func (op *Operation) HasDryRun() bool { return op.hasDryRun }
+
+// IsPaged reports whether this operation returns a canonical uai.Page[T] envelope.
+func (op *Operation) IsPaged() bool { return op.isPaged }
 
 // SupportsFields reports whether this operation supports allowlisted field projection.
 func (op *Operation) SupportsFields() bool { return op.supportsFields }
@@ -436,6 +443,20 @@ func (op *Operation) invokeCore(ctx context.Context, _ *Operation, rawInput any,
 	if sec := SecretsFromContext(runCtx); sec != nil {
 		runCtx = WithSecrets(runCtx, &trackingSecretLookup{inner: sec, slot: metaSlot})
 	}
+	if !opts.DryRun && op.auth.Mode == AuthRequired && len(op.auth.Secrets) > 0 {
+		lookup := SecretsFromContext(runCtx)
+		if lookup == nil {
+			return InvokeResult{Meta: metaSlot.snapshot()}, AuthError(
+				fmt.Sprintf("credential %s is not configured", op.auth.Secrets[0]),
+				fmt.Sprintf("Set %s in environment or store it in a 0600 secret file", op.auth.Secrets[0]),
+			)
+		}
+		for _, secName := range op.auth.Secrets {
+			if _, err := lookup.Require(runCtx, secName); err != nil {
+				return InvokeResult{Meta: metaSlot.snapshot()}, NormalizePrivateLookup(err, op.tenantPrivate)
+			}
+		}
+	}
 
 	res, err := op.invokeFn(runCtx, input, opts.DryRun)
 	meta := metaSlot.snapshot()
@@ -461,14 +482,9 @@ func (op *Operation) finalizeOutput(res any, meta ResponseMeta, opts InvokeOptio
 		if !op.supportsFields {
 			return InvokeResult{Meta: meta}, UsageError("operation does not support field projection")
 		}
-		generic, err = ProjectFields(generic, opts.Fields, op.allowedFields, op.keepRequired)
+		generic, err = projectObjectFields(generic, op.isPaged, opts.Fields, op.allowedFields, op.keepRequired)
 		if err != nil {
 			return InvokeResult{Meta: meta}, err
-		}
-	}
-	if !opts.DryRun && op.outputResolved != nil {
-		if err := op.outputResolved.Validate(generic); err != nil {
-			return InvokeResult{Meta: meta}, RuntimeError("operation output violated declared outputSchema", err)
 		}
 	}
 	maxBytes, err := resolveMaxBytes(opts.MaxResponseBytes, op.maxResponseBytes)
@@ -476,9 +492,14 @@ func (op *Operation) finalizeOutput(res any, meta ResponseMeta, opts InvokeOptio
 		return InvokeResult{Meta: meta}, err
 	}
 	if !opts.DryRun && maxBytes > 0 {
-		generic, err = EnforceMapPageByteBudget(generic, maxBytes)
+		generic, err = enforceOutputByteBudget(generic, op.isPaged, maxBytes)
 		if err != nil {
 			return InvokeResult{Meta: meta}, err
+		}
+	}
+	if !opts.DryRun && op.outputResolved != nil {
+		if err := op.outputResolved.Validate(generic); err != nil {
+			return InvokeResult{Meta: meta}, RuntimeError("operation output violated declared outputSchema", err)
 		}
 	}
 	finalJSON, err := json.Marshal(generic, json.Deterministic(true))

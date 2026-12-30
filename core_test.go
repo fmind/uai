@@ -48,10 +48,14 @@ func TestErrorsSanitizeAndPageHelpers(t *testing.T) {
 		t.Fatalf("EscapeTTYText failed to escape controls: %q", escaped)
 	}
 
-	// Exercise typed Page[T] EnforceByteBudget directly.
-	page := uai.Page[string]{Items: []string{strings.Repeat("a", 100), strings.Repeat("b", 100), strings.Repeat("c", 100)}, Limit: 3}
+	// Exercise typed Page[T] EnforceByteBudget directly, verifying NextCursor is cleared on truncation.
+	page := uai.Page[string]{
+		Items:      []string{strings.Repeat("a", 100), strings.Repeat("b", 100), strings.Repeat("c", 100)},
+		Limit:      3,
+		NextCursor: "page-2",
+	}
 	trimmed, bErr := uai.EnforceByteBudget(page, 220)
-	if bErr != nil || !trimmed.Truncated || len(trimmed.Items) >= 3 || len(trimmed.Warnings) == 0 {
+	if bErr != nil || !trimmed.Truncated || len(trimmed.Items) >= 3 || len(trimmed.Warnings) == 0 || trimmed.NextCursor != "" {
 		t.Fatalf("unexpected EnforceByteBudget result: %+v err=%v", trimmed, bErr)
 	}
 
@@ -112,5 +116,128 @@ func TestErrorsSanitizeAndPageHelpers(t *testing.T) {
 		"dt": "2026-12-28T10:00:00Z", "date": "2026-12-28", "uri": "https://example.com/a", "email": "a@example.com",
 	}, uai.InvokeOptions{Fields: []string{"unknown_field"}}); err == nil {
 		t.Fatal("expected unknown field error")
+	}
+}
+
+func TestNonPageItemsStructAndSecretOptOutAndRequiredSecrets(t *testing.T) {
+	t.Parallel()
+
+	type lineItem struct {
+		SKU string `json:"sku"`
+	}
+	type orderOut struct {
+		ID       string     `json:"id"`
+		Customer string     `json:"customer"`
+		Items    []lineItem `json:"items"`
+	}
+	type orderIn struct {
+		CredentialID string `json:"credential_id"`
+		SecretName   string `json:"secret_name"`
+		CustomTag    string `json:"auth_token_label,omitzero" uai:"nonsecret"`
+	}
+
+	app := uai.NewApp("orders", "0.2.0", "Orders adapter")
+	if err := uai.HandleRead(app, uai.OpSpec[orderIn, orderOut]{
+		ID:             "orders.get",
+		Summary:        "Fetch one order",
+		SupportsFields: true,
+		KeepRequired:   []string{"id"},
+		Auth:           uai.AuthSpec{Mode: uai.AuthRequired, Secrets: []string{"ORDERS_API_KEY"}},
+	}, func(_ context.Context, _ orderIn) (orderOut, error) {
+		return orderOut{
+			ID:       "ord-1",
+			Customer: "Acme",
+			Items:    []lineItem{{SKU: strings.Repeat("x", 80)}, {SKU: strings.Repeat("y", 80)}},
+		}, nil
+	}); err != nil {
+		t.Fatalf("HandleRead failed on identifier/nonsecret fields: %v", err)
+	}
+	op, _ := app.Operation("orders.get")
+	if op.IsPaged() {
+		t.Fatal("non-Page struct with Items field must not be marked IsPaged")
+	}
+
+	// Required outbound secret must fail closed with CodeAuthRequired when absent.
+	if _, err := op.Invoke(t.Context(), map[string]any{"credential_id": "c1", "secret_name": "s1"}, uai.InvokeOptions{}); err == nil {
+		t.Fatal("expected AuthRequired when ORDERS_API_KEY is absent")
+	} else if uerr, ok := errors.AsType[*uai.Error](err); !ok || uerr.Code != uai.CodeAuthRequired {
+		t.Fatalf("expected CodeAuthRequired, got %v", err)
+	}
+
+	// With secret provided: field projection operates on root Order fields, not Order.Items.
+	ctx := uai.WithSecrets(t.Context(), mapSecrets{"ORDERS_API_KEY": "valid-key"})
+	res, err := op.Invoke(ctx, map[string]any{"credential_id": "c1", "secret_name": "s1"}, uai.InvokeOptions{Fields: []string{"customer"}})
+	if err != nil {
+		t.Fatalf("Invoke with secret failed: %v", err)
+	}
+	if !strings.Contains(string(res.JSON), `"customer":"Acme"`) || strings.Contains(string(res.JSON), `"items"`) {
+		t.Fatalf("expected root field projection on non-Page struct, got %s", res.JSON)
+	}
+
+	// Byte-budget overflow on non-Page struct must fail closed without injecting truncated/warnings.
+	if _, err := op.Invoke(ctx, map[string]any{"credential_id": "c1", "secret_name": "s1"}, uai.InvokeOptions{MaxResponseBytes: 50}); err == nil {
+		t.Fatal("expected byte budget error on oversized non-Page struct")
+	}
+}
+
+type mapSecrets map[string]string
+
+func (m mapSecrets) Get(_ context.Context, name string) (string, bool, error) {
+	v, ok := m[name]
+	return v, ok, nil
+}
+
+func (m mapSecrets) Require(_ context.Context, name string) (string, error) {
+	v, ok := m[name]
+	if ok {
+		return v, nil
+	}
+	return "", uai.AuthError("missing "+name, "")
+}
+
+func TestSecretInputGuardAndCLIPrefixCollision(t *testing.T) {
+	t.Parallel()
+
+	type nestedSecret struct {
+		APIKey string `json:"api_key"`
+	}
+	type containerIn struct {
+		Meta nestedSecret `json:"meta" uai:"nonsecret"`
+	}
+	type cookieIn struct {
+		Cookie string `json:"cookie"`
+	}
+	type out struct {
+		OK bool `json:"ok"`
+	}
+
+	app := uai.NewApp("guard-test", "0.2.0", "Guard test")
+	if err := uai.HandleRead(app, uai.OpSpec[containerIn, out]{
+		ID:      "nested.check",
+		Summary: "Nested secret check",
+	}, func(_ context.Context, _ containerIn) (out, error) { return out{OK: true}, nil }); err == nil {
+		t.Fatal("expected uai:\"nonsecret\" on parent struct to still reject nested api_key field")
+	}
+	if err := uai.HandleRead(app, uai.OpSpec[cookieIn, out]{
+		ID:      "cookie.check",
+		Summary: "Cookie secret check",
+	}, func(_ context.Context, _ cookieIn) (out, error) { return out{OK: true}, nil }); err == nil {
+		t.Fatal("expected cookie input field to be rejected")
+	}
+
+	type emptyIn struct{}
+	if err := uai.HandleRead(app, uai.OpSpec[emptyIn, out]{
+		ID:      "items.root",
+		Summary: "Root items command",
+		CLIPath: []string{"items"},
+	}, func(_ context.Context, _ emptyIn) (out, error) { return out{OK: true}, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := uai.HandleRead(app, uai.OpSpec[emptyIn, out]{
+		ID:      "items.list",
+		Summary: "Nested items list command",
+		CLIPath: []string{"items", "list"},
+	}, func(_ context.Context, _ emptyIn) (out, error) { return out{OK: true}, nil }); err == nil {
+		t.Fatal("expected CLI path prefix collision between [items] and [items list] to fail registration")
 	}
 }

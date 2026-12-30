@@ -197,16 +197,30 @@ func GenerateMCPJSON(app *uai.App, binaryName string) ([]byte, error) {
 	return raw, nil
 }
 
+// ServerJSONOptions configures deterministic MCP Registry server.json generation.
+type ServerJSONOptions struct {
+	RegistryName string
+	PublicMCPURL string
+	OCIImage     string
+}
+
 // GenerateServerJSON deterministically renders server.json for the MCP Registry
 // including repository metadata, secret environmentVariables derived from app,
-// bounded <= 100-char description, and optional Streamable HTTP remote URL.
-func GenerateServerJSON(app *uai.App, registryName, publicMCPURL string) ([]byte, error) {
+// bounded <= 100-char description, an explicit OCI package reference (when set),
+// and an optional Streamable HTTP remote URL. At least one of OCIImage or
+// PublicMCPURL must be provided (never fabricating package identifiers).
+func GenerateServerJSON(app *uai.App, opts ServerJSONOptions) ([]byte, error) {
 	if err := app.Validate(); err != nil {
 		return nil, err
 	}
-	name := strings.TrimSpace(registryName)
+	name := strings.TrimSpace(opts.RegistryName)
 	if name == "" {
 		return nil, uai.UsageError("registryName is required for server.json (e.g. io.github.owner/name)")
+	}
+	ociImage := strings.TrimSpace(opts.OCIImage)
+	publicURL := strings.TrimSpace(opts.PublicMCPURL)
+	if ociImage == "" && publicURL == "" {
+		return nil, uai.UsageError("server.json requires an explicit OCIImage or PublicMCPURL")
 	}
 	title := app.Title
 	if title == "" {
@@ -227,20 +241,17 @@ func GenerateServerJSON(app *uai.App, registryName, publicMCPURL string) ([]byte
 	if app.Repository != "" {
 		doc.Repository = &ServerRepository{URL: app.Repository, Source: "github"}
 	}
-	envVars := collectAppSecretEnvVars(app)
-	pkgID := app.Name
-	if app.Repository != "" {
-		pkgID = strings.TrimPrefix(strings.TrimRight(app.Repository, "/"), "https://")
+	if ociImage != "" {
+		doc.Packages = []ServerPackage{{
+			RegistryType:         "oci",
+			Identifier:           ociImage,
+			Version:              app.Version,
+			Transport:            ServerTransport{Type: "stdio"},
+			EnvironmentVariables: collectAppSecretEnvVars(app),
+		}}
 	}
-	doc.Packages = []ServerPackage{{
-		RegistryType:         "oci",
-		Identifier:           pkgID,
-		Version:              app.Version,
-		Transport:            ServerTransport{Type: "stdio"},
-		EnvironmentVariables: envVars,
-	}}
-	if u := strings.TrimSpace(publicMCPURL); u != "" {
-		doc.Remotes = []ServerRemote{{Type: "streamable-http", URL: u}}
+	if publicURL != "" {
+		doc.Remotes = []ServerRemote{{Type: "streamable-http", URL: publicURL}}
 	}
 	raw, err := marshalCanonical(doc)
 	if err != nil {
@@ -449,6 +460,9 @@ func collectAppSecretEnvVars(app *uai.App) []ServerEnvVar {
 	for _, orig := range app.Origins {
 		if orig.SecretName != "" {
 			seen[orig.SecretName] = struct{}{}
+			if orig.SecretRequired {
+				required[orig.SecretName] = true
+			}
 		}
 	}
 	for _, op := range app.Operations() {

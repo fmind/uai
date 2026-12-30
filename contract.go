@@ -7,7 +7,7 @@ import (
 )
 
 // ContractVersion identifies the UAI wire and specification contract version.
-const ContractVersion = "0.1"
+const ContractVersion = "0.2"
 
 // Canonical semantic CLI exit codes shared across every UAI binary.
 const (
@@ -59,6 +59,7 @@ var allErrorCodes = []ErrorCode{
 
 var reservedRootCommands = []string{
 	"api",
+	"auth",
 	"completion",
 	"help",
 	"manifest",
@@ -66,7 +67,6 @@ var reservedRootCommands = []string{
 	"prompt",
 	"schema",
 	"skill",
-	"utcp",
 	"version",
 }
 

@@ -17,7 +17,7 @@ import (
 	"github.com/fmind/uai"
 )
 
-var version = "0.1.0-dev"
+var version = "0.2.0-dev"
 
 func main() {
 	os.Exit(executeMain())
@@ -73,8 +73,8 @@ func buildInitCommand(stdout io.Writer) *ufcli.Command {
 		Flags: []ufcli.Flag{
 			&ufcli.StringFlag{Name: "dir", Usage: "Target directory (defaults to ./<name>)"},
 			&ufcli.StringFlag{Name: "module", Usage: "Go module path (defaults to github.com/example/<name>)"},
-			&ufcli.StringFlag{Name: "template", Value: "minimal", Usage: "Project layout: minimal, sdk, or local"},
-			&ufcli.StringFlag{Name: "from-openapi", Usage: "Optional local OpenAPI 3.0/3.1 JSON file to scaffold operations from"},
+			&ufcli.StringFlag{Name: "template", Value: "minimal", Usage: "Project layout: minimal, sdk, local, or portal"},
+			&ufcli.StringFlag{Name: "from-openapi", Usage: "Optional local OpenAPI 3.0/3.1 JSON or YAML file to scaffold typed operations from"},
 			&ufcli.BoolFlag{Name: "force", Usage: "Overwrite existing files in target directory"},
 		},
 		Action: func(_ context.Context, c *ufcli.Command) error {

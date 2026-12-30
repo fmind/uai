@@ -21,11 +21,39 @@ const (
 	MaxYAMLNodes = 512
 )
 
+// Limits configures bounded YAML decoding.
+type Limits struct {
+	MaxBytes           int
+	MaxDepth           int
+	MaxNodes           int
+	AllowUnknownFields bool
+}
+
 // UnmarshalStrict parses a single YAML document into dst while enforcing byte,
-// depth, alias, duplicate-key, multi-document, and total-node-count bounds.
+// depth, alias, duplicate-key, multi-document, known-fields, and node bounds.
 func UnmarshalStrict(raw []byte, dst any) error {
-	if len(raw) > MaxYAMLBytes {
-		return fmt.Errorf("YAML input exceeds %d byte limit", MaxYAMLBytes)
+	return UnmarshalBounded(raw, dst, Limits{
+		MaxBytes: MaxYAMLBytes,
+		MaxDepth: MaxYAMLDepth,
+		MaxNodes: MaxYAMLNodes,
+	})
+}
+
+// UnmarshalBounded parses a single YAML document into dst with explicit byte,
+// depth, and node limits while always rejecting aliases, multi-document streams,
+// and duplicate mapping keys.
+func UnmarshalBounded(raw []byte, dst any, lim Limits) error {
+	if lim.MaxBytes <= 0 {
+		lim.MaxBytes = MaxYAMLBytes
+	}
+	if lim.MaxDepth <= 0 {
+		lim.MaxDepth = MaxYAMLDepth
+	}
+	if lim.MaxNodes <= 0 {
+		lim.MaxNodes = MaxYAMLNodes
+	}
+	if len(raw) > lim.MaxBytes {
+		return fmt.Errorf("YAML input exceeds %d byte limit", lim.MaxBytes)
 	}
 	aliasPlug, err := aliasdata.New(aliasdata.WithDisable(true))
 	if err != nil {
@@ -33,7 +61,7 @@ func UnmarshalStrict(raw []byte, dst any) error {
 	}
 	loader, err := yaml.NewLoader(
 		bytes.NewReader(raw),
-		yaml.WithPlugin(loaderlimits.New(loaderlimits.DepthValue(MaxYAMLDepth)), aliasPlug),
+		yaml.WithPlugin(loaderlimits.New(loaderlimits.DepthValue(lim.MaxDepth)), aliasPlug),
 	)
 	if err != nil {
 		return fmt.Errorf("create YAML loader: %w", err)
@@ -49,22 +77,23 @@ func UnmarshalStrict(raw []byte, dst any) error {
 	}
 
 	nodes := 0
-	if err := validateNode(&doc, &nodes); err != nil {
+	if err := validateNode(&doc, &nodes, lim.MaxNodes); err != nil {
 		return err
 	}
 
-	// Decode strictly with known fields enabled.
 	aliasPlug2, err := aliasdata.New(aliasdata.WithDisable(true))
 	if err != nil {
 		return fmt.Errorf("configure aliasdata plugin: %w", err)
 	}
-	strictLoader, err := yaml.NewLoader(
-		bytes.NewReader(raw),
-		yaml.WithKnownFields(),
-		yaml.WithPlugin(loaderlimits.New(loaderlimits.DepthValue(MaxYAMLDepth)), aliasPlug2),
-	)
+	opts := []yaml.Option{
+		yaml.WithPlugin(loaderlimits.New(loaderlimits.DepthValue(lim.MaxDepth)), aliasPlug2),
+	}
+	if !lim.AllowUnknownFields {
+		opts = append(opts, yaml.WithKnownFields())
+	}
+	strictLoader, err := yaml.NewLoader(bytes.NewReader(raw), opts...)
 	if err != nil {
-		return fmt.Errorf("create strict YAML loader: %w", err)
+		return fmt.Errorf("create YAML decoder: %w", err)
 	}
 	if err := strictLoader.Load(dst); err != nil {
 		return fmt.Errorf("decode YAML: %w", err)
@@ -72,13 +101,13 @@ func UnmarshalStrict(raw []byte, dst any) error {
 	return nil
 }
 
-func validateNode(n *yaml.Node, count *int) error {
+func validateNode(n *yaml.Node, count *int, maxNodes int) error {
 	if n == nil {
 		return nil
 	}
 	*count++
-	if *count > MaxYAMLNodes {
-		return fmt.Errorf("YAML node count exceeds limit of %d", MaxYAMLNodes)
+	if *count > maxNodes {
+		return fmt.Errorf("YAML node count exceeds limit of %d", maxNodes)
 	}
 	if n.Kind == yaml.AliasNode {
 		return errors.New("YAML aliases are forbidden")
@@ -96,7 +125,7 @@ func validateNode(n *yaml.Node, count *int) error {
 		}
 	}
 	for _, child := range n.Content {
-		if err := validateNode(child, count); err != nil {
+		if err := validateNode(child, count, maxNodes); err != nil {
 			return err
 		}
 	}

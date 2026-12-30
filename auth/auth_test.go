@@ -1,0 +1,446 @@
+package auth_test
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/fmind/uai"
+	"github.com/fmind/uai/auth"
+	"github.com/fmind/uai/httpclient"
+	"github.com/fmind/uai/logx"
+)
+
+func TestClientCredentialsCachesAndRedacts(t *testing.T) {
+	t.Parallel()
+
+	var tokenCalls atomic.Int32
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tokenCalls.Add(1)
+		if err := r.ParseForm(); err != nil {
+			t.Errorf("ParseForm: %v", err)
+		}
+		if r.FormValue("grant_type") != "client_credentials" || r.FormValue("client_id") != "cid" || r.FormValue("client_secret") != "csec" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"tok-secret-123","token_type":"Bearer","expires_in":3600}`))
+	}))
+	t.Cleanup(idp.Close)
+
+	var seenAuth string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(api.Close)
+
+	redactor := logx.NewRedactor()
+	src, err := auth.NewClientCredentialsSource(auth.ClientCredentialsConfig{
+		TokenURL:          idp.URL + "/oauth/token",
+		ClientID:          "cid",
+		ClientSecret:      "csec",
+		Scopes:            []string{"read"},
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		Redactor:          redactor,
+	})
+	if err != nil {
+		t.Fatalf("NewClientCredentialsSource: %v", err)
+	}
+
+	apiURL, _ := url.Parse(api.URL)
+	bearerAuth, err := auth.BearerAuthenticator(src, []string{apiURL.Hostname()}, redactor)
+	if err != nil {
+		t.Fatalf("BearerAuthenticator: %v", err)
+	}
+	client, err := httpclient.New(httpclient.Config{
+		AllowedHosts:      []string{apiURL.Hostname()},
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		Authenticator:     bearerAuth,
+	})
+	if err != nil {
+		t.Fatalf("httpclient.New: %v", err)
+	}
+
+	var out map[string]any
+	for range 2 {
+		if _, err := client.GetJSON(t.Context(), api.URL+"/items", nil, &out); err != nil {
+			t.Fatalf("GetJSON: %v", err)
+		}
+	}
+	if seenAuth != "Bearer tok-secret-123" {
+		t.Fatalf("expected Bearer token, got %q", seenAuth)
+	}
+	if tokenCalls.Load() != 1 {
+		t.Fatalf("expected cached token (1 call), got %d", tokenCalls.Load())
+	}
+	if got := redactor.RedactString("leaked tok-secret-123"); strings.Contains(got, "tok-secret-123") {
+		t.Fatalf("expected token registered in redactor, got %q", got)
+	}
+}
+
+func TestPKCELoopbackAndSessionRefresh(t *testing.T) {
+	t.Parallel()
+
+	verifier, challenge, err := auth.MakePKCEPair()
+	if err != nil || verifier == "" || challenge == "" {
+		t.Fatalf("MakePKCEPair: %v", err)
+	}
+	state, err := auth.GenerateState()
+	if err != nil || state == "" {
+		t.Fatalf("GenerateState: %v", err)
+	}
+	cb, err := auth.StartLoopbackCallback(t.Context(), "127.0.0.1:0", "/callback", state)
+	if err != nil {
+		t.Fatalf("StartLoopbackCallback: %v", err)
+	}
+	t.Cleanup(func() { _ = cb.Close(t.Context()) })
+
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.FormValue("grant_type") {
+		case "authorization_code":
+			if r.FormValue("code_verifier") != verifier {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write([]byte(`{"access_token":"tok-initial","refresh_token":"ref-1","expires_in":1}`))
+		case "refresh_token":
+			if r.FormValue("refresh_token") != "ref-1" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			_, _ = w.Write([]byte(`{"access_token":"tok-refreshed","expires_in":3600}`))
+		default:
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(idp.Close)
+
+	prov := auth.OAuth2Provider{
+		Name:              "demo",
+		AuthorizeURL:      idp.URL + "/authorize",
+		TokenURL:          idp.URL + "/token",
+		Scopes:            []string{"profile"},
+		PKCE:              true,
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+	}
+	authURL, err := prov.BuildAuthorizeURL("cid", cb.RedirectURI, state, challenge)
+	if err != nil || !strings.Contains(authURL, "code_challenge="+challenge) {
+		t.Fatalf("BuildAuthorizeURL: url=%q err=%v", authURL, err)
+	}
+
+	// Simulate browser redirect back to loopback callback.
+	cbClient := &http.Client{Timeout: 5 * time.Second}
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, cb.RedirectURI+"?code=auth-code-99&state="+state, http.NoBody)
+	resp, err := cbClient.Do(req)
+	if err != nil {
+		t.Fatalf("callback GET: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	code, err := cb.Wait(t.Context())
+	if err != nil || code != "auth-code-99" {
+		t.Fatalf("cb.Wait: code=%q err=%v", code, err)
+	}
+	tok, err := prov.ExchangeCode(t.Context(), "cid", "csec", code, cb.RedirectURI, verifier)
+	if err != nil || tok.AccessToken != "tok-initial" || tok.RefreshToken != "ref-1" {
+		t.Fatalf("ExchangeCode: tok=%+v err=%v", tok, err)
+	}
+
+	store := &auth.SessionStore{Dir: t.TempDir()}
+	expiredRec := auth.SessionRecord{
+		Kind:      auth.KindOAuth2,
+		Provider:  "demo",
+		Token:     auth.Token{AccessToken: tok.AccessToken, RefreshToken: tok.RefreshToken, ExpiresAt: time.Now().Add(-time.Minute)},
+		ExpiresAt: time.Now().Add(-time.Minute),
+	}
+	if err := store.Save("default", expiredRec); err != nil {
+		t.Fatalf("store.Save: %v", err)
+	}
+
+	var gotAuth string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(api.Close)
+	apiURL, _ := url.Parse(api.URL)
+
+	authn, err := auth.NewSessionAuthenticator(auth.SessionAuthenticatorConfig{
+		Store:        store,
+		AppName:      "demo",
+		AllowedHosts: []string{apiURL.Hostname()},
+		OAuth2:       &prov,
+		ClientID:     "cid",
+		ClientSecret: "csec",
+	})
+	if err != nil {
+		t.Fatalf("NewSessionAuthenticator: %v", err)
+	}
+	client, err := httpclient.New(httpclient.Config{
+		AllowedHosts:      []string{apiURL.Hostname()},
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		Authenticator:     authn,
+	})
+	if err != nil {
+		t.Fatalf("httpclient.New: %v", err)
+	}
+	var res map[string]any
+	if _, err := client.GetJSON(t.Context(), api.URL+"/me", nil, &res); err != nil {
+		t.Fatalf("GetJSON after refresh: %v", err)
+	}
+	if gotAuth != "Bearer tok-refreshed" {
+		t.Fatalf("expected refreshed token, got %q", gotAuth)
+	}
+}
+
+func TestWebSessionStorePermissionsAndExpiry(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	redactor := logx.NewRedactor()
+	store := &auth.SessionStore{Dir: dir, Redactor: redactor}
+	cookies := auth.ParseCookieHeader("SESSION=secret-cookie-val; XSRF=xsrf-99")
+	if len(cookies) != 2 {
+		t.Fatalf("expected 2 cookies, got %d", len(cookies))
+	}
+	rec := auth.SessionRecord{
+		Kind:         auth.KindWebSession,
+		Provider:     "portal-demo",
+		Cookies:      cookies,
+		ExtraHeaders: map[string]string{"X-Csrf-Token": "xsrf-99"},
+		ExpiresAt:    time.Now().Add(time.Hour),
+	}
+	if err := store.Save("default", rec); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(filepath.Join(dir, "default.json"))
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 session file, got %o err=%v", info.Mode().Perm(), err)
+		}
+	}
+
+	st, err := store.Status("default")
+	if err != nil || !st.Authenticated || st.CookieCount != 2 {
+		t.Fatalf("Status: %+v err=%v", st, err)
+	}
+	if strings.Contains(redactor.RedactString("SESSION=secret-cookie-val"), "secret-cookie-val") {
+		t.Fatal("expected cookie value to be redacted")
+	}
+
+	var gotCookie, gotCSRF string
+	portal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotCookie = r.Header.Get("Cookie")
+		gotCSRF = r.Header.Get("X-Csrf-Token")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	t.Cleanup(portal.Close)
+	pURL, _ := url.Parse(portal.URL)
+
+	authn, err := auth.NewSessionAuthenticator(auth.SessionAuthenticatorConfig{
+		Store:        store,
+		AppName:      "portal",
+		AllowedHosts: []string{pURL.Hostname()},
+	})
+	if err != nil {
+		t.Fatalf("NewSessionAuthenticator: %v", err)
+	}
+	client, err := httpclient.New(httpclient.Config{
+		AllowedHosts:      []string{pURL.Hostname()},
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		EnableCookieJar:   true,
+		MaxRedirects:      6,
+		Authenticator:     authn,
+	})
+	if err != nil {
+		t.Fatalf("httpclient.New: %v", err)
+	}
+	var out map[string]any
+	if _, err := client.GetJSON(t.Context(), portal.URL+"/api/declarations", nil, &out); err != nil {
+		t.Fatalf("GetJSON: %v", err)
+	}
+	if !strings.Contains(gotCookie, "SESSION=secret-cookie-val") || gotCSRF != "xsrf-99" {
+		t.Fatalf("unexpected portal headers: cookie=%q csrf=%q", gotCookie, gotCSRF)
+	}
+
+	// Expired web session must fail closed with CodeAuthRequired (exit 3).
+	rec.ExpiresAt = time.Now().Add(-time.Minute)
+	if err := store.Save("default", rec); err != nil {
+		t.Fatalf("Save expired: %v", err)
+	}
+	_, err = client.GetJSON(t.Context(), portal.URL+"/api/declarations", nil, &out)
+	uerr, ok := errors.AsType[*uai.Error](err)
+	if !ok || uerr.Code != uai.CodeAuthRequired {
+		t.Fatalf("expected auth_required on expired web session, got %v", err)
+	}
+	if !strings.Contains(uerr.Hint, "portal auth login") {
+		t.Fatalf("expected actionable login hint, got %q", uerr.Hint)
+	}
+}
+
+func TestAuthHardeningEdges(t *testing.T) {
+	t.Parallel()
+
+	// 1. BearerAuthenticator fails closed on empty/whitespace host allowlists.
+	if _, err := auth.BearerAuthenticator(nil, []string{"api.example.com"}, nil); err == nil {
+		t.Fatal("expected error for nil TokenSource")
+	}
+	src, err := auth.NewClientCredentialsSource(auth.ClientCredentialsConfig{
+		TokenURL:     "https://idp.example.com/token",
+		ClientID:     "cid",
+		ClientSecret: "csec",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.BearerAuthenticator(src, []string{"  "}, nil); err == nil {
+		t.Fatal("expected fail-closed error for empty allowedHosts")
+	}
+
+	// 2. BuildAuthorizeURL fails closed on http:// (without opt-in), userinfo, empty state, and missing PKCE challenge.
+	strictProv := auth.OAuth2Provider{AuthorizeURL: "http://idp.example.com/auth", TokenURL: "https://idp.example.com/token", PKCE: true}
+	if _, err := strictProv.BuildAuthorizeURL("cid", "http://127.0.0.1:9999/cb", "st", "ch"); err == nil {
+		t.Fatal("expected http AuthorizeURL rejected without AllowInsecureHTTP")
+	}
+	strictProv.AuthorizeURL = "https://user:pass@idp.example.com/auth"
+	if _, err := strictProv.BuildAuthorizeURL("cid", "http://127.0.0.1:9999/cb", "st", "ch"); err == nil {
+		t.Fatal("expected userinfo in AuthorizeURL rejected")
+	}
+	strictProv.AuthorizeURL = "https://idp.example.com/auth"
+	if _, err := strictProv.BuildAuthorizeURL("cid", "http://127.0.0.1:9999/cb", "", "ch"); err == nil {
+		t.Fatal("expected empty state rejected")
+	}
+	if _, err := strictProv.BuildAuthorizeURL("cid", "http://127.0.0.1:9999/cb", "st", ""); err == nil {
+		t.Fatal("expected empty PKCE challenge rejected when PKCE is true")
+	}
+
+	// 3. LoopbackCallback ignores bad Host and bad state without aborting active login.
+	cb, err := auth.StartLoopbackCallback(t.Context(), "127.0.0.1:0", "/callback", "expected-state")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cb.Close(t.Context()) })
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+
+	badHostReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, cb.RedirectURI+"?state=expected-state&code=bad", http.NoBody)
+	badHostReq.Host = "evil.example.com"
+	badHostResp, err := httpClient.Do(badHostReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badHostResp.Body.Close()
+	if badHostResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for DNS-rebinding Host, got %d", badHostResp.StatusCode)
+	}
+
+	badStateReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, cb.RedirectURI+"?error=spoofed&state=wrong", http.NoBody)
+	badStateResp, err := httpClient.Do(badStateReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = badStateResp.Body.Close()
+	if badStateResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for wrong state, got %d", badStateResp.StatusCode)
+	}
+
+	goodReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, cb.RedirectURI+"?state=expected-state&code=real-code", http.NoBody)
+	goodResp, err := httpClient.Do(goodReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = goodResp.Body.Close()
+	code, err := cb.Wait(t.Context())
+	if err != nil || code != "real-code" {
+		t.Fatalf("expected login to survive bad probes and deliver real-code, got code=%q err=%v", code, err)
+	}
+
+	// 4. Web session: short TTL (< 60s skew), Secure flag over HTTP, RFC 6265 path boundary, and sorted HeaderNames.
+	now := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	store := &auth.SessionStore{Dir: t.TempDir(), Now: func() time.Time { return now }}
+	if err := store.Save("default", auth.SessionRecord{
+		Kind:     auth.KindWebSession,
+		Provider: "portal",
+		Cookies: []auth.SessionCookie{
+			{Name: "HTTP_OK", Value: "v1", Path: "/admin"},
+			{Name: "HTTPS_ONLY", Value: "v2", Path: "/admin", Secure: true},
+		},
+		ExtraHeaders: map[string]string{"X-Zebra": "1", "X-Alpha": "2"},
+		ExpiresAt:    now.Add(45 * time.Second),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Status("default")
+	if err != nil || !st.Authenticated || len(st.HeaderNames) != 2 || st.HeaderNames[0] != "X-Alpha" || st.HeaderNames[1] != "X-Zebra" {
+		t.Fatalf("expected deterministic sorted HeaderNames, got %+v err=%v", st, err)
+	}
+
+	authn, err := auth.NewSessionAuthenticator(auth.SessionAuthenticatorConfig{
+		Store:        store,
+		AllowedHosts: []string{"portal.example.com"},
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Short 45s TTL succeeds on /admin/items over http:// without leaking Secure cookie.
+	req1, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://portal.example.com/admin/items", http.NoBody)
+	if err := authn.Authenticate(t.Context(), req1); err != nil {
+		t.Fatalf("expected 45s web session to pass (no 60s refresh skew), got %v", err)
+	}
+	if req1.Header.Get("Cookie") != "HTTP_OK=v1" {
+		t.Fatalf("expected only non-Secure cookie over http://, got %q", req1.Header.Get("Cookie"))
+	}
+	// /admin-public must NOT match Path: "/admin".
+	req2, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://portal.example.com/admin-public", http.NoBody)
+	if err := authn.Authenticate(t.Context(), req2); err != nil {
+		t.Fatalf("expected ExtraHeaders to authenticate /admin-public: %v", err)
+	}
+	if req2.Header.Get("Cookie") != "" {
+		t.Fatalf("expected /admin cookie NOT sent to /admin-public, got %q", req2.Header.Get("Cookie"))
+	}
+	// All per-cookie ExpiresAt expired with no ExtraHeaders must fail closed with CodeAuthRequired.
+	if err := store.Save("default", auth.SessionRecord{
+		Kind:      auth.KindWebSession,
+		Provider:  "portal",
+		Cookies:   []auth.SessionCookie{{Name: "OLD", Value: "v1", ExpiresAt: now.Add(-time.Second)}},
+		ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req3, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://portal.example.com/admin", http.NoBody)
+	if err := authn.Authenticate(t.Context(), req3); err == nil {
+		t.Fatal("expected expired per-cookie session to fail closed")
+	} else if uerr, ok := errors.AsType[*uai.Error](err); !ok || uerr.Code != uai.CodeAuthRequired {
+		t.Fatalf("expected CodeAuthRequired, got %v", err)
+	}
+}
+
+func TestSessionStoreIgnoresRelativeXDGStateHome(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", "relative/state/dir")
+	store := &auth.SessionStore{AppName: "demo"}
+	dir, err := store.ResolveDir()
+	if err != nil {
+		t.Fatalf("ResolveDir: %v", err)
+	}
+	if !filepath.IsAbs(dir) || strings.Contains(dir, "relative/state/dir") {
+		t.Fatalf("expected relative XDG_STATE_HOME to be ignored, got %q", dir)
+	}
+}

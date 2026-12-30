@@ -12,6 +12,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -36,6 +37,19 @@ type Page[T any] struct {
 	Warnings   []string       `json:"warnings,omitempty"`
 }
 
+type pageMarker interface {
+	isUAIPage()
+}
+
+func (Page[T]) isUAIPage() {}
+
+var pageMarkerType = reflect.TypeFor[pageMarker]()
+
+func isPageType(t reflect.Type) bool {
+	t = derefType(t)
+	return t != nil && t.Implements(pageMarkerType)
+}
+
 func outputBudgetError(msg string) *Error {
 	return &Error{
 		Code:         CodeUsage,
@@ -46,7 +60,8 @@ func outputBudgetError(msg string) *Error {
 
 // EnforceByteBudget trims a Page[T] cleanly at item boundaries until compact
 // deterministic JSON serialization fits within maxBytes. When truncated, it
-// sets Truncated=true and appends an actionable warning.
+// sets Truncated=true, clears NextCursor so callers never skip dropped items,
+// and appends an actionable warning.
 func EnforceByteBudget[T any](page Page[T], maxBytes int) (Page[T], error) {
 	if page.Items == nil {
 		page.Items = []T{}
@@ -64,6 +79,7 @@ func EnforceByteBudget[T any](page Page[T], maxBytes int) (Page[T], error) {
 
 	out := page
 	out.Truncated = true
+	out.NextCursor = ""
 	const warnMsg = "response truncated to byte budget; pass --fields or lower --limit"
 	if !slices.Contains(out.Warnings, warnMsg) {
 		out.Warnings = append(slices.Clone(out.Warnings), warnMsg)
@@ -95,8 +111,13 @@ func EnforceByteBudget[T any](page Page[T], maxBytes int) (Page[T], error) {
 }
 
 // EnforceMapPageByteBudget trims a generic map-encoded Page (with an "items"
-// slice) at item boundaries so serialized JSON stays within maxBytes.
+// slice) at item boundaries so serialized JSON stays within maxBytes. When
+// items are dropped, next_cursor is cleared so cursor loops never skip items.
 func EnforceMapPageByteBudget(val any, maxBytes int) (any, error) {
+	return enforceOutputByteBudget(val, true, maxBytes)
+}
+
+func enforceOutputByteBudget(val any, isPaged bool, maxBytes int) (any, error) {
 	if maxBytes <= 0 {
 		return val, nil
 	}
@@ -106,6 +127,9 @@ func EnforceMapPageByteBudget(val any, maxBytes int) (any, error) {
 	}
 	if len(raw) <= maxBytes {
 		return val, nil
+	}
+	if !isPaged {
+		return nil, outputBudgetError("response exceeds max_bytes ceiling; pass --fields or raise --max-bytes")
 	}
 	obj, ok := val.(map[string]any) //allow:dynamic-map schema-less JSON AST page envelope
 	if !ok {
@@ -120,6 +144,7 @@ func EnforceMapPageByteBudget(val any, maxBytes int) (any, error) {
 	base := make(map[string]any, len(obj)+2) //allow:dynamic-map schema-less JSON AST page envelope
 	maps.Copy(base, obj)
 	base["truncated"] = true
+	delete(base, "next_cursor")
 	warnings := toStringSlice(base["warnings"])
 	if !slices.Contains(warnings, warnMsg) {
 		warnings = append(warnings, warnMsg)
@@ -156,6 +181,17 @@ func EnforceMapPageByteBudget(val any, maxBytes int) (any, error) {
 // ProjectFields projects allowlisted fields from a decoded JSON object or
 // Page's items elements (preserving all top-level Page envelope keys).
 func ProjectFields(val any, fields []string, allowed map[string]struct{}, alwaysKeep []string) (any, error) {
+	isPaged := false
+	if obj, ok := val.(map[string]any); ok { //allow:dynamic-map schema-less JSON AST object for field projection
+		_, isItems := obj["items"].([]any)
+		_, hasLimit := obj["limit"]
+		_, hasTrunc := obj["truncated"]
+		isPaged = isItems && hasLimit && hasTrunc
+	}
+	return projectObjectFields(val, isPaged, fields, allowed, alwaysKeep)
+}
+
+func projectObjectFields(val any, isPaged bool, fields []string, allowed map[string]struct{}, alwaysKeep []string) (any, error) {
 	if len(fields) == 0 {
 		return val, nil
 	}
@@ -188,19 +224,21 @@ func ProjectFields(val any, fields []string, allowed map[string]struct{}, always
 	if !ok {
 		return val, nil
 	}
-	if items, isPage := obj["items"].([]any); isPage {
-		out := make(map[string]any, len(obj)) //allow:dynamic-map schema-less JSON AST page envelope
-		maps.Copy(out, obj)
-		proj := make([]any, len(items))
-		for i, elem := range items {
-			if m, ok := elem.(map[string]any); ok { //allow:dynamic-map schema-less JSON AST page item
-				proj[i] = pickKeys(m, selected)
-			} else {
-				proj[i] = elem
+	if isPaged {
+		if items, ok := obj["items"].([]any); ok {
+			out := make(map[string]any, len(obj)) //allow:dynamic-map schema-less JSON AST page envelope
+			maps.Copy(out, obj)
+			proj := make([]any, len(items))
+			for i, elem := range items {
+				if m, ok := elem.(map[string]any); ok { //allow:dynamic-map schema-less JSON AST page item
+					proj[i] = pickKeys(m, selected)
+				} else {
+					proj[i] = elem
+				}
 			}
+			out["items"] = proj
+			return out, nil
 		}
-		out["items"] = proj
-		return out, nil
 	}
 	return pickKeys(obj, selected), nil
 }

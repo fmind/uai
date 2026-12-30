@@ -1,0 +1,96 @@
+{
+  "claims": [
+    {
+      "cases": [
+        {
+          "params": {},
+          "reason": null,
+          "records": [
+            {
+              "key": "idempotency_principal_isolated",
+              "value": true
+            }
+          ],
+          "status": "implemented",
+          "steps": [
+            {
+              "status": "passed",
+              "title": "Verify pre-auth /health & Server Card vs auth-gated discovery (/openapi.json, RFC 9727, /llms.txt, v0.2.0 archive)"
+            },
+            {
+              "status": "passed",
+              "title": "Verify field masks, RateLimit headers, principal-scoped Idempotency-Key, and Content-Type 415"
+            }
+          ]
+        }
+      ],
+      "declared_status": "implemented",
+      "id": "HTTP-AGENT-DISCOVERY",
+      "id_explicit": true,
+      "qualname": "TestHTTPAgentDiscoveryAndHardening",
+      "section": null,
+      "source": {
+        "path": "claim_http_test.go"
+      },
+      "status": "implemented",
+      "summary": "Serves /openapi.json, /schemas/{op}.json, /llms.txt, RFC 9727 api-catalog with profile, Agent Skills Discovery v0.2.0, HTTPMount co-mounting, explicit --public-url, authenticated private no-store caching, and opt-in principal-scoped Idempotency-Key and RateLimit middleware.",
+      "tags": [
+        "http",
+        "schema",
+        "security"
+      ],
+      "title": "api-agent emits OpenAPI 3.1.0, RFC 9457 errors, auth-aware .well-known discovery, and baseline security headers"
+    },
+    {
+      "cases": [
+        {
+          "params": {},
+          "reason": null,
+          "records": [
+            {
+              "key": "local_only_and_status_verified",
+              "value": true
+            }
+          ],
+          "status": "implemented",
+          "steps": [
+            {
+              "status": "passed",
+              "title": "Refuse api-agent handler construction for LocalOnly apps"
+            },
+            {
+              "status": "passed",
+              "title": "Verify ResponseMeta.StatusCode 201 Created and inbound-only OpenAPI bearerAuth"
+            }
+          ]
+        }
+      ],
+      "declared_status": "implemented",
+      "id": "HTTP-LOCAL-ONLY-AND-STATUS",
+      "id_explicit": true,
+      "qualname": "TestHTTPLocalOnlyAndCustomStatusCode",
+      "section": null,
+      "source": {
+        "path": "claim_http_test.go"
+      },
+      "status": "implemented",
+      "summary": "Prevents accidental HTTP exposure of single-user LocalOnly session adapters, keeps outbound secret specs from emitting false OpenAPI bearerAuth, and supports 201/202/204 status codes via ResponseMeta.",
+      "tags": [
+        "http",
+        "security"
+      ],
+      "title": "api-agent refuses LocalOnly apps, emits OpenAPI bearerAuth strictly from inbound AuthVerifier, and honors ResponseMeta.StatusCode"
+    }
+  ],
+  "counts": {
+    "broken": 0,
+    "implemented": 2,
+    "skipped": 0,
+    "todo": 0,
+    "total": 2
+  },
+  "description": "Stdlib ServeMux + google/jsonschema-go OpenAPI 3.1.0 api-agent discovery stack, RFC 9457 Problem Details, and fail-closed LocalOnly guards.",
+  "schema_version": 2,
+  "slug": "http",
+  "title": "Curated HTTP Surface (api-agent)"
+}

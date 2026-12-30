@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json/v2"
 	"fmt"
 	"go/format"
@@ -12,28 +13,76 @@ import (
 	"strings"
 
 	"github.com/fmind/uai"
+	"github.com/fmind/uai/internal/safeyaml"
 )
 
 const maxOpenAPISpecBytes = 4 << 20
 
 type openAPIDoc struct {
 	Servers []struct {
-		URL string `json:"url"`
-	} `json:"servers"`
-	Paths map[string]map[string]openAPIOpDoc `json:"paths"`
+		URL string `json:"url" yaml:"url"`
+	} `json:"servers" yaml:"servers"`
+	Paths      map[string]openAPIPathItem `json:"paths" yaml:"paths"`
+	Components openAPIComponents          `json:"components" yaml:"components"`
+}
+
+type openAPIComponents struct {
+	Schemas       map[string]openAPISchema      `json:"schemas" yaml:"schemas"`
+	Parameters    map[string]openAPIParamDoc    `json:"parameters" yaml:"parameters"`
+	RequestBodies map[string]openAPIRequestBody `json:"requestBodies" yaml:"requestBodies"`
+}
+
+type openAPIPathItem struct {
+	Parameters []openAPIParamDoc `json:"parameters" yaml:"parameters"`
+	Get        *openAPIOpDoc     `json:"get" yaml:"get"`
+	Post       *openAPIOpDoc     `json:"post" yaml:"post"`
+	Put        *openAPIOpDoc     `json:"put" yaml:"put"`
+	Patch      *openAPIOpDoc     `json:"patch" yaml:"patch"`
+	Delete     *openAPIOpDoc     `json:"delete" yaml:"delete"`
 }
 
 type openAPIOpDoc struct {
-	OperationID string            `json:"operationId"`
-	Summary     string            `json:"summary"`
-	Parameters  []openAPIParamDoc `json:"parameters"`
+	OperationID string              `json:"operationId" yaml:"operationId"`
+	Summary     string              `json:"summary" yaml:"summary"`
+	Parameters  []openAPIParamDoc   `json:"parameters" yaml:"parameters"`
+	RequestBody *openAPIRequestBody `json:"requestBody" yaml:"requestBody"`
 }
 
 type openAPIParamDoc struct {
-	Name        string `json:"name"`
-	In          string `json:"in"`
-	Description string `json:"description"`
-	Required    bool   `json:"required"`
+	Ref         string        `json:"$ref" yaml:"$ref"`
+	Name        string        `json:"name" yaml:"name"`
+	In          string        `json:"in" yaml:"in"`
+	Description string        `json:"description" yaml:"description"`
+	Required    bool          `json:"required" yaml:"required"`
+	Schema      openAPISchema `json:"schema" yaml:"schema"`
+}
+
+type openAPIRequestBody struct {
+	Ref      string                      `json:"$ref" yaml:"$ref"`
+	Required bool                        `json:"required" yaml:"required"`
+	Content  map[string]openAPIMediaType `json:"content" yaml:"content"`
+}
+
+type openAPIMediaType struct {
+	Schema openAPISchema `json:"schema" yaml:"schema"`
+}
+
+type openAPISchema struct {
+	Ref         string                   `json:"$ref" yaml:"$ref"`
+	Type        any                      `json:"type" yaml:"type"`
+	Description string                   `json:"description" yaml:"description"`
+	Properties  map[string]openAPISchema `json:"properties" yaml:"properties"`
+	Required    []string                 `json:"required" yaml:"required"`
+	Items       *openAPISchema           `json:"items" yaml:"items"`
+}
+
+type openAPIField struct {
+	JSONName    string
+	GoName      string
+	GoType      string
+	Location    string // "path", "query", or "body"
+	Description string
+	Required    bool
 }
 
 type openAPIOp struct {
@@ -41,7 +90,7 @@ type openAPIOp struct {
 	Method  string
 	Path    string
 	Summary string
-	Params  []openAPIParamDoc
+	Fields  []openAPIField
 }
 
 func parseOpenAPIFile(specPath string) (string, []openAPIOp, error) {
@@ -57,8 +106,20 @@ func parseOpenAPIFile(specPath string) (string, []openAPIOp, error) {
 		return "", nil, uai.IOError("read OpenAPI spec", err)
 	}
 	var doc openAPIDoc
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return "", nil, uai.UsageError("invalid OpenAPI JSON document")
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && trimmed[0] == '{' {
+		if err := json.Unmarshal(trimmed, &doc); err != nil {
+			return "", nil, uai.UsageError("invalid OpenAPI JSON document")
+		}
+	} else {
+		if err := safeyaml.UnmarshalBounded(raw, &doc, safeyaml.Limits{
+			MaxBytes:           maxOpenAPISpecBytes,
+			MaxDepth:           32,
+			MaxNodes:           65536,
+			AllowUnknownFields: true,
+		}); err != nil {
+			return "", nil, uai.UsageError("invalid OpenAPI YAML document")
+		}
 	}
 	baseURL := "https://api.example.com"
 	if len(doc.Servers) > 0 && strings.TrimSpace(doc.Servers[0].URL) != "" {
@@ -74,36 +135,270 @@ func parseOpenAPIFile(specPath string) (string, []openAPIOp, error) {
 	var ops []openAPIOp
 	seenIDs := make(map[string]int)
 	for _, p := range pathKeys {
-		methods := doc.Paths[p]
-		methodKeys := make([]string, 0, len(methods))
-		for m := range methods {
-			methodKeys = append(methodKeys, m)
+		item := doc.Paths[p]
+		methodOps := []struct {
+			method string
+			opDoc  *openAPIOpDoc
+		}{
+			{http.MethodGet, item.Get},
+			{http.MethodPost, item.Post},
+			{http.MethodPut, item.Put},
+			{http.MethodPatch, item.Patch},
+			{http.MethodDelete, item.Delete},
 		}
-		slices.Sort(methodKeys)
-		for _, m := range methodKeys {
-			upper := strings.ToUpper(m)
-			if !slices.Contains([]string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete}, upper) {
+		for _, entry := range methodOps {
+			if entry.opDoc == nil {
 				continue
 			}
-			opDoc := methods[m]
-			opID := deduplicateOpID(sanitizeOpID(opDoc.OperationID, upper, p), seenIDs)
-			summary := sanitizeSingleLine(opDoc.Summary, 110)
+			opID := deduplicateOpID(sanitizeOpID(entry.opDoc.OperationID, entry.method, p), seenIDs)
+			summary := sanitizeSingleLine(entry.opDoc.Summary, 110)
 			if summary == "" {
-				summary = sanitizeSingleLine(upper+" "+p, 110)
+				summary = sanitizeSingleLine(entry.method+" "+p, 110)
 			}
+			fields := collectOpenAPIFields(&doc, item.Parameters, entry.opDoc.Parameters, entry.opDoc.RequestBody)
 			ops = append(ops, openAPIOp{
 				ID:      opID,
-				Method:  upper,
+				Method:  entry.method,
 				Path:    p,
 				Summary: summary,
-				Params:  opDoc.Parameters,
+				Fields:  fields,
 			})
 		}
 	}
 	if len(ops) == 0 {
 		return "", nil, uai.UsageError("OpenAPI spec contains no HTTP operations")
 	}
+	resolveOpenAPIPrefixCollisions(ops)
 	return baseURL, ops, nil
+}
+
+func resolveOpenAPIPrefixCollisions(ops []openAPIOp) {
+	hasCollision := func(idx int, parts []string) bool {
+		for j, other := range ops {
+			if j == idx {
+				continue
+			}
+			oparts := strings.Split(other.ID, ".")
+			if len(parts) == len(oparts) {
+				if slices.Equal(parts, oparts) {
+					return true
+				}
+				continue
+			}
+			short, long := parts, oparts
+			if len(short) > len(long) {
+				short, long = oparts, parts
+			}
+			if slices.Equal(short, long[:len(short)]) {
+				return true
+			}
+		}
+		return false
+	}
+	// Process operations in ascending order of CLI segment count so any shorter
+	// prefix ID is disambiguated before longer descendants, guaranteeing
+	// termination in <= len(ops)+1 steps.
+	order := make([]int, len(ops))
+	for i := range ops {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int {
+		return strings.Count(ops[a].ID, ".") - strings.Count(ops[b].ID, ".")
+	})
+	for _, i := range order {
+		parts := strings.Split(ops[i].ID, ".")
+		if !hasCollision(i, parts) {
+			continue
+		}
+		base := ops[i].ID
+		for n := 2; ; n++ {
+			cand := base + "-" + strconv.Itoa(n)
+			if !hasCollision(i, strings.Split(cand, ".")) {
+				ops[i].ID = cand
+				break
+			}
+		}
+	}
+}
+
+func collectOpenAPIFields(doc *openAPIDoc, pathParams, opParams []openAPIParamDoc, body *openAPIRequestBody) []openAPIField {
+	byParamKey := make(map[string]openAPIParamDoc)
+	var paramOrder []string
+	addParam := func(raw openAPIParamDoc) {
+		p := resolveParamRef(doc, raw, 0)
+		if p.In != "path" && p.In != "query" {
+			return
+		}
+		clean := sanitizeTagValue(p.Name)
+		if clean == "" {
+			return
+		}
+		key := p.In + ":" + clean
+		if _, exists := byParamKey[key]; !exists {
+			paramOrder = append(paramOrder, key)
+		}
+		p.Name = clean
+		byParamKey[key] = p
+	}
+	for _, p := range pathParams {
+		addParam(p)
+	}
+	for _, p := range opParams {
+		addParam(p)
+	}
+
+	var fields []openAPIField
+	seenGo := make(map[string]int)
+	seenJSON := make(map[string]struct{})
+	// Process path parameters before query parameters so a query parameter with
+	// the same name never drops a required path substitution.
+	orderedKeys := make([]string, 0, len(paramOrder))
+	for _, key := range paramOrder {
+		if strings.HasPrefix(key, "path:") {
+			orderedKeys = append(orderedKeys, key)
+		}
+	}
+	for _, key := range paramOrder {
+		if !strings.HasPrefix(key, "path:") {
+			orderedKeys = append(orderedKeys, key)
+		}
+	}
+	for _, key := range orderedKeys {
+		p := byParamKey[key]
+		if _, dup := seenJSON[p.Name]; dup {
+			continue
+		}
+		seenJSON[p.Name] = struct{}{}
+		s := resolveSchemaRef(doc, p.Schema, 0)
+		desc := sanitizeTagValue(p.Description)
+		if desc == "" {
+			desc = sanitizeTagValue(s.Description)
+		}
+		if desc == "" {
+			desc = p.Name
+		}
+		fields = append(fields, openAPIField{
+			JSONName:    p.Name,
+			GoName:      deduplicateFieldName(toExportedGoName(p.Name), seenGo),
+			GoType:      openAPISchemaToGoType(doc, s),
+			Location:    p.In,
+			Description: desc,
+			Required:    p.Required || p.In == "path",
+		})
+	}
+
+	if body != nil {
+		rb := resolveRequestBodyRef(doc, *body, 0)
+		if mt, ok := rb.Content["application/json"]; ok {
+			bs := resolveSchemaRef(doc, mt.Schema, 0)
+			propNames := make([]string, 0, len(bs.Properties))
+			for name := range bs.Properties {
+				propNames = append(propNames, name)
+			}
+			slices.Sort(propNames)
+			for _, propName := range propNames {
+				clean := sanitizeTagValue(propName)
+				if clean == "" {
+					continue
+				}
+				if _, dup := seenJSON[clean]; dup {
+					continue
+				}
+				seenJSON[clean] = struct{}{}
+				ps := resolveSchemaRef(doc, bs.Properties[propName], 0)
+				desc := sanitizeTagValue(ps.Description)
+				if desc == "" {
+					desc = clean
+				}
+				fields = append(fields, openAPIField{
+					JSONName:    clean,
+					GoName:      deduplicateFieldName(toExportedGoName(clean), seenGo),
+					GoType:      openAPISchemaToGoType(doc, ps),
+					Location:    "body",
+					Description: desc,
+					Required:    slices.Contains(bs.Required, propName),
+				})
+			}
+		}
+	}
+	return fields
+}
+
+func resolveParamRef(doc *openAPIDoc, p openAPIParamDoc, depth int) openAPIParamDoc {
+	if p.Ref == "" || depth > 8 {
+		return p
+	}
+	if name, ok := strings.CutPrefix(p.Ref, "#/components/parameters/"); ok {
+		if target, found := doc.Components.Parameters[name]; found {
+			return resolveParamRef(doc, target, depth+1)
+		}
+	}
+	return p
+}
+
+func resolveRequestBodyRef(doc *openAPIDoc, rb openAPIRequestBody, depth int) openAPIRequestBody {
+	if rb.Ref == "" || depth > 8 {
+		return rb
+	}
+	if name, ok := strings.CutPrefix(rb.Ref, "#/components/requestBodies/"); ok {
+		if target, found := doc.Components.RequestBodies[name]; found {
+			return resolveRequestBodyRef(doc, target, depth+1)
+		}
+	}
+	return rb
+}
+
+func resolveSchemaRef(doc *openAPIDoc, s openAPISchema, depth int) openAPISchema {
+	if s.Ref == "" || depth > 8 {
+		return s
+	}
+	if name, ok := strings.CutPrefix(s.Ref, "#/components/schemas/"); ok {
+		if target, found := doc.Components.Schemas[name]; found {
+			return resolveSchemaRef(doc, target, depth+1)
+		}
+	}
+	return s
+}
+
+func openAPISchemaToGoType(doc *openAPIDoc, s openAPISchema) string {
+	typ := extractSchemaType(s.Type)
+	switch typ {
+	case "integer":
+		return "int"
+	case "number":
+		return "float64"
+	case "boolean":
+		return "bool"
+	case "array":
+		if s.Items != nil {
+			itemSchema := resolveSchemaRef(doc, *s.Items, 0)
+			switch extractSchemaType(itemSchema.Type) {
+			case "integer":
+				return "[]int"
+			case "number":
+				return "[]float64"
+			case "boolean":
+				return "[]bool"
+			}
+		}
+		return "[]string"
+	default:
+		return "string"
+	}
+}
+
+func extractSchemaType(raw any) string {
+	switch x := raw.(type) {
+	case string:
+		return strings.ToLower(strings.TrimSpace(x))
+	case []any:
+		for _, elem := range x {
+			if s, ok := elem.(string); ok && !strings.EqualFold(s, "null") {
+				return strings.ToLower(strings.TrimSpace(s))
+			}
+		}
+	}
+	return "string"
 }
 
 func deduplicateOpID(base string, seen map[string]int) string {
@@ -134,8 +429,8 @@ func sanitizeOpID(rawID, method, httpPath string) string {
 			segs = []string{"root"}
 		}
 		verb := strings.ToLower(method)
-		if verb == "get" && hasParam {
-			verb = "get_by_id"
+		if verb == "get" && !hasParam {
+			verb = "list"
 		}
 		candidate = strings.Join(segs, ".") + "." + verb
 	}
@@ -147,7 +442,7 @@ func sanitizeOpID(rawID, method, httpPath string) string {
 	return candidate
 }
 
-func renderOpenAPIMain(name, baseURL string, ops []openAPIOp) (string, error) {
+func renderOpenAPIMinimal(name, baseURL string, ops []openAPIOp) (mainSrc, testSrc string, err error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, `package main
 
@@ -155,10 +450,13 @@ import (
 	"context"
 	"embed"
 	"encoding/json/jsontext"
-	"net/http"
+	"fmt"
+	"net/url"
 	"os"
+	"strings"
 
 	"github.com/fmind/uai"
+	"github.com/fmind/uai/httpclient"
 	"github.com/fmind/uai/surfaces"
 )
 
@@ -168,69 +466,405 @@ var skillFS embed.FS
 //go:embed prompts
 var promptFS embed.FS
 
-type genericOut struct {
+// ResponseOut wraps the raw JSON payload returned by an OpenAPI upstream call.
+type ResponseOut struct {
 	Operation string         `+"`json:\"operation\"`"+`
-	Params    jsontext.Value `+"`json:\"params,omitempty\"`"+`
+	Data      jsontext.Value `+"`json:\"data,omitempty\"`"+`
 }
 
-func buildApp() *uai.App {
+func buildApp(baseURL string, allowLoopback bool) (*uai.App, error) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = %q
+	}
+	origin := uai.Origin{Name: "upstream", BaseURL: base}
+	hc, err := httpclient.NewForOrigin(origin, func(cfg *httpclient.Config) {
+		cfg.AllowLoopback = allowLoopback
+		cfg.AllowInsecureHTTP = allowLoopback
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	app := uai.NewApp(%q, "0.1.0", %q)
 	app.SkillFS = skillFS
 	app.PromptFS = promptFS
-	app.Origins = []uai.Origin{{Name: "upstream", BaseURL: %q}}
+	app.Origins = []uai.Origin{origin}
 
-`, name, "OpenAPI-scaffolded UAI adapter for "+name, baseURL)
+`, baseURL, name, "OpenAPI-wired UAI adapter for "+name)
 
-	for i, op := range ops {
-		inName := fmt.Sprintf("op%dIn", i+1)
-		fmt.Fprintf(&b, "\ttype %s struct {\n", inName)
-		seenFields := make(map[string]int)
-		for _, p := range op.Params {
-			if p.In != "path" && p.In != "query" {
-				continue
-			}
-			cleanName := sanitizeTagValue(p.Name)
-			if cleanName == "" {
-				continue
-			}
-			fieldName := deduplicateFieldName(toExportedGoName(cleanName), seenFields)
-			jsonTag := cleanName
-			if !p.Required {
-				jsonTag += ",omitzero"
-			}
-			desc := sanitizeTagValue(p.Description)
-			if desc == "" {
-				desc = cleanName
-			}
-			// Emit the struct tag as an escaped Go double-quoted literal so
-			// untrusted OpenAPI text can never break out of a raw backtick tag.
-			tagLiteral := fmt.Sprintf("json:%q jsonschema:%q", jsonTag, desc)
-			fmt.Fprintf(&b, "\t\t%s string %q\n", fieldName, tagLiteral)
-		}
-		b.WriteString("\t}\n")
-		if op.Method == http.MethodGet {
-			fmt.Fprintf(&b, "\tuai.MustHandleRead(app, uai.OpSpec[%s, genericOut]{\n", inName)
-			fmt.Fprintf(&b, "\t\tID:         %q,\n\t\tSummary:    %q,\n\t\tHTTPMethod: %q,\n\t\tHTTPPath:   %q,\n", op.ID, op.Summary, op.Method, op.Path)
-		} else {
-			annExpr := "uai.Mutating()"
-			switch op.Method {
-			case http.MethodDelete:
-				annExpr += ".AsDestructive().AsIdempotent()"
-			case http.MethodPut:
-				annExpr += ".AsIdempotent()"
-			}
-			fmt.Fprintf(&b, "\tuai.MustHandleWrite(app, uai.OpSpec[%s, genericOut]{\n", inName)
-			fmt.Fprintf(&b, "\t\tID:          %q,\n\t\tSummary:     %q,\n\t\tHTTPMethod:  %q,\n\t\tHTTPPath:    %q,\n\t\tAnnotations: %s,\n", op.ID, op.Summary, op.Method, op.Path, annExpr)
-		}
-		fmt.Fprintf(&b, "\t}, func(_ context.Context, _ %s) (genericOut, error) {\n\t\treturn genericOut{Operation: %q}, nil\n\t})\n\n", inName, op.ID)
+	writeOpenAPIOpRegistrations(&b, "app", "hc", "base", ops)
+
+	b.WriteString(`	return app, nil
+}
+
+func escapePathSegment(raw string) (string, error) {
+	if raw == "" || raw == "." || raw == ".." || strings.ContainsAny(raw, "/\\") {
+		return "", uai.UsageError("invalid path parameter")
 	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return "", uai.UsageError("invalid path parameter")
+		}
+	}
+	return url.PathEscape(raw), nil
+}
 
-	b.WriteString("\treturn app\n}\n\nfunc main() {\n\tos.Exit(surfaces.Main(buildApp()))\n}\n")
+func main() {
+	app, err := buildApp("", false)
+	if err != nil {
+		_, _ = os.Stderr.WriteString(err.Error() + "\n")
+		os.Exit(uai.ExitRuntime)
+	}
+	os.Exit(surfaces.Main(app))
+}
+`)
 	formatted, err := format.Source([]byte(b.String()))
 	if err != nil {
-		return "", uai.RuntimeError("format generated OpenAPI Go source", err)
+		return "", "", uai.RuntimeError("format generated OpenAPI Go source", err)
 	}
-	return string(formatted), nil
+	testSrc = renderOpenAPIMinimalTest(name, ops[0].ID, firstReadOnlyOpID(ops))
+	return string(formatted), testSrc, nil
+}
+
+func renderOpenAPISDK(name, mod, baseURL string, ops []openAPIOp) (clientSrc, appSrc, mainSrc, testSrc string) {
+	pkg := sanitizeGoPackageName(name)
+	clientSrc = fmt.Sprintf(`// Package %s provides a pure Go SDK for %s free of CLI or MCP dependencies.
+package %s
+
+import (
+	"context"
+	"embed"
+	"encoding/json/jsontext"
+	"strings"
+
+	"github.com/fmind/uai"
+	"github.com/fmind/uai/httpclient"
+)
+
+// DefaultBaseURL is the upstream OpenAPI server URL.
+const DefaultBaseURL = %q
+
+//go:embed skills
+var SkillFS embed.FS
+
+//go:embed prompts
+var PromptFS embed.FS
+
+// Options configures a pure Go SDK Client.
+type Options struct {
+	BaseURL           string
+	AllowLoopback     bool
+	AllowInsecureHTTP bool
+}
+
+// ResponseOut holds the normalized JSON response returned by an upstream endpoint.
+type ResponseOut struct {
+	Operation string         `+"`json:\"operation\"`"+`
+	Data      jsontext.Value `+"`json:\"data,omitempty\"`"+`
+}
+
+// Client executes SSRF-hardened upstream HTTP calls.
+type Client struct {
+	BaseURL string
+	HTTP    *httpclient.Client
+	Origin  uai.Origin
+}
+
+// NewClient creates a host-pinned SDK Client.
+func NewClient(opts Options) (*Client, error) {
+	base := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
+	if base == "" {
+		base = DefaultBaseURL
+	}
+	origin := uai.Origin{Name: "upstream", BaseURL: base}
+	hc, err := httpclient.NewForOrigin(origin, func(cfg *httpclient.Config) {
+		cfg.AllowLoopback = opts.AllowLoopback
+		cfg.AllowInsecureHTTP = opts.AllowInsecureHTTP
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &Client{BaseURL: base, HTTP: hc, Origin: origin}, nil
+}
+
+// Call executes one upstream JSON HTTP operation.
+func (c *Client) Call(ctx context.Context, opID, method, rawURL string, body any) (ResponseOut, error) {
+	var raw jsontext.Value
+	if _, err := c.HTTP.DoJSON(ctx, method, rawURL, nil, body, &raw); err != nil {
+		return ResponseOut{}, err
+	}
+	return ResponseOut{Operation: opID, Data: raw}, nil
+}
+`, pkg, name, pkg, baseURL)
+
+	var ab strings.Builder
+	fmt.Fprintf(&ab, `// Package app wires the pure Go SDK onto a uai.App.
+package app
+
+import (
+	"context"
+	"fmt"
+	"net/url"
+	"strings"
+
+	sdk %q
+	"github.com/fmind/uai"
+)
+
+// New constructs and validates the OpenAPI-wired uai.App.
+func New(version string, opts sdk.Options) (*uai.App, error) {
+	if version == "" {
+		version = "0.0.0-dev"
+	}
+	client, err := sdk.NewClient(opts)
+	if err != nil {
+		return nil, err
+	}
+	a := uai.NewApp(%q, version, %q)
+	a.SkillFS = sdk.SkillFS
+	a.PromptFS = sdk.PromptFS
+	a.Origins = []uai.Origin{client.Origin}
+
+`, mod, name, "OpenAPI-wired UAI adapter for "+name)
+
+	writeOpenAPISDKOpRegistrations(&ab, ops)
+	ab.WriteString(`	if err := a.Validate(); err != nil {
+		return nil, err
+	}
+	return a, nil
+}
+
+func escapePathSegment(raw string) (string, error) {
+	if raw == "" || raw == "." || raw == ".." || strings.ContainsAny(raw, "/\\") {
+		return "", uai.UsageError("invalid path parameter")
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return "", uai.UsageError("invalid path parameter")
+		}
+	}
+	return url.PathEscape(raw), nil
+}
+`)
+
+	mainSrc = fmt.Sprintf(`package main
+
+import (
+	"os"
+
+	sdk %q
+	%q
+	"github.com/fmind/uai/surfaces"
+)
+
+var version = "0.0.0-dev"
+
+func main() {
+	a, err := app.New(version, sdk.Options{})
+	if err != nil {
+		_, _ = os.Stderr.WriteString(err.Error() + "\n")
+		os.Exit(1)
+	}
+	os.Exit(surfaces.Main(a))
+}
+`, mod, mod+"/internal/app")
+
+	httpSchemaOpID := firstReadOnlyOpID(ops)
+	testSrc = fmt.Sprintf(`package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	sdk %q
+	%q
+	"github.com/fmind/uai/surfaces/uaitest"
+)
+
+func TestOpenAPISDKAndSurfaces(t *testing.T) {
+	t.Parallel()
+	uaitest.VerifyPureSDKIsolation(t, "../..")
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`+"`{\"ok\":true}`"+`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	a, err := app.New("0.1.0", sdk.Options{BaseURL: upstream.URL, AllowLoopback: true, AllowInsecureHTTP: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	uaitest.VerifyCLI(t, a, uaitest.CLIOptions{SchemaOpID: %q})
+	uaitest.VerifyAgentHTTP(t, a, uaitest.AgentHTTPOptions{
+		PublicURL:   "https://%s.example.com",
+		OpSchemaID:  %q,
+		ExpectSkill: true,
+	})
+}
+`, mod, mod+"/internal/app", ops[0].ID, name, httpSchemaOpID)
+
+	return clientSrc, ab.String(), mainSrc, testSrc
+}
+
+func writeOpenAPIOpRegistrations(b *strings.Builder, appVar, hcVar, baseVar string, ops []openAPIOp) {
+	for i, op := range ops {
+		inName := fmt.Sprintf("op%dIn", i+1)
+		writeOpenAPIInputStruct(b, inName, op.Fields)
+		writeHandleHeader(b, appVar, inName, "ResponseOut", op)
+		fmt.Fprintf(b, "\t}, func(ctx context.Context, in %s) (ResponseOut, error) {\n", inName)
+		writeOpenAPIRequestCode(b, baseVar, "ResponseOut", op)
+		fmt.Fprintf(b, "\t\tvar raw jsontext.Value\n")
+		fmt.Fprintf(b, "\t\tif _, err := %s.DoJSON(ctx, %q, reqURL, nil, reqBody, &raw); err != nil {\n\t\t\treturn ResponseOut{}, err\n\t\t}\n", hcVar, op.Method)
+		fmt.Fprintf(b, "\t\treturn ResponseOut{Operation: %q, Data: raw}, nil\n\t})\n\n", op.ID)
+	}
+}
+
+func writeOpenAPISDKOpRegistrations(b *strings.Builder, ops []openAPIOp) {
+	for i, op := range ops {
+		inName := fmt.Sprintf("op%dIn", i+1)
+		writeOpenAPIInputStruct(b, inName, op.Fields)
+		writeHandleHeader(b, "a", inName, "sdk.ResponseOut", op)
+		fmt.Fprintf(b, "\t}, func(ctx context.Context, in %s) (sdk.ResponseOut, error) {\n", inName)
+		writeOpenAPIRequestCode(b, "client.BaseURL", "sdk.ResponseOut", op)
+		fmt.Fprintf(b, "\t\treturn client.Call(ctx, %q, %q, reqURL, reqBody)\n\t})\n\n", op.ID, op.Method)
+	}
+}
+
+func writeOpenAPIInputStruct(b *strings.Builder, inName string, fields []openAPIField) {
+	fmt.Fprintf(b, "\ttype %s struct {\n", inName)
+	for _, f := range fields {
+		jsonTag := f.JSONName
+		if !f.Required {
+			if strings.HasPrefix(f.GoType, "[]") {
+				jsonTag += ",omitempty"
+			} else {
+				jsonTag += ",omitzero"
+			}
+		}
+		tagLiteral := fmt.Sprintf("json:%q jsonschema:%q", jsonTag, f.Description)
+		fmt.Fprintf(b, "\t\t%s %s %q\n", f.GoName, f.GoType, tagLiteral)
+	}
+	b.WriteString("\t}\n")
+}
+
+func writeHandleHeader(b *strings.Builder, appVar, inName, outName string, op openAPIOp) {
+	if op.Method == http.MethodGet {
+		fmt.Fprintf(b, "\tuai.MustHandleRead(%s, uai.OpSpec[%s, %s]{\n", appVar, inName, outName)
+		fmt.Fprintf(b, "\t\tID:         %q,\n\t\tSummary:    %q,\n\t\tHTTPMethod: %q,\n\t\tHTTPPath:   %q,\n", op.ID, op.Summary, op.Method, op.Path)
+		return
+	}
+	annExpr := "uai.Mutating()"
+	switch op.Method {
+	case http.MethodDelete:
+		annExpr += ".AsDestructive().AsIdempotent()"
+	case http.MethodPut:
+		annExpr += ".AsIdempotent()"
+	}
+	fmt.Fprintf(b, "\tuai.MustHandleWrite(%s, uai.OpSpec[%s, %s]{\n", appVar, inName, outName)
+	fmt.Fprintf(b, "\t\tID:          %q,\n\t\tSummary:     %q,\n\t\tHTTPMethod:  %q,\n\t\tHTTPPath:    %q,\n\t\tAnnotations: %s,\n", op.ID, op.Summary, op.Method, op.Path, annExpr)
+}
+
+func writeOpenAPIRequestCode(b *strings.Builder, baseVar, outType string, op openAPIOp) {
+	fmt.Fprintf(b, "\t\t_ = in\n")
+	fmt.Fprintf(b, "\t\t_ = escapePathSegment\n")
+	fmt.Fprintf(b, "\t\treqPath := %q\n", op.Path)
+	hasQuery := false
+	hasBody := false
+	for _, f := range op.Fields {
+		switch f.Location {
+		case "path":
+			fmt.Fprintf(b, "\t\tseg%s, err := escapePathSegment(fmt.Sprint(in.%s))\n", f.GoName, f.GoName)
+			fmt.Fprintf(b, "\t\tif err != nil { return %s{}, err }\n", outType)
+			fmt.Fprintf(b, "\t\treqPath = strings.ReplaceAll(reqPath, %q, seg%s)\n", "{"+f.JSONName+"}", f.GoName)
+		case "query":
+			hasQuery = true
+		case "body":
+			hasBody = true
+		}
+	}
+	fmt.Fprintf(b, "\t\treqURL := %s + reqPath\n", baseVar)
+	if hasQuery {
+		b.WriteString("\t\tq := url.Values{}\n")
+		for _, f := range op.Fields {
+			if f.Location != "query" {
+				continue
+			}
+			switch f.GoType {
+			case "string":
+				fmt.Fprintf(b, "\t\tif in.%s != \"\" { q.Set(%q, in.%s) }\n", f.GoName, f.JSONName, f.GoName)
+			case "int", "float64":
+				fmt.Fprintf(b, "\t\tif in.%s != 0 { q.Set(%q, fmt.Sprint(in.%s)) }\n", f.GoName, f.JSONName, f.GoName)
+			case "bool":
+				fmt.Fprintf(b, "\t\tif in.%s { q.Set(%q, \"true\") }\n", f.GoName, f.JSONName)
+			default:
+				fmt.Fprintf(b, "\t\tfor _, v := range in.%s { q.Add(%q, fmt.Sprint(v)) }\n", f.GoName, f.JSONName)
+			}
+		}
+		b.WriteString("\t\tif enc := q.Encode(); enc != \"\" { reqURL += \"?\" + enc }\n")
+	} else {
+		b.WriteString("\t\t_ = url.Values{}\n")
+	}
+	if hasBody {
+		b.WriteString("\t\treqBodyMap := map[string]any{}\n")
+		for _, f := range op.Fields {
+			if f.Location != "body" {
+				continue
+			}
+			fmt.Fprintf(b, "\t\treqBodyMap[%q] = in.%s\n", f.JSONName, f.GoName)
+		}
+		b.WriteString("\t\tvar reqBody any = reqBodyMap\n")
+	} else {
+		b.WriteString("\t\tvar reqBody any\n")
+	}
+	b.WriteString("\t\t_ = fmt.Sprint\n\t\t_ = strings.ReplaceAll\n")
+}
+
+func firstReadOnlyOpID(ops []openAPIOp) string {
+	for _, op := range ops {
+		if op.Method == http.MethodGet {
+			return op.ID
+		}
+	}
+	return ""
+}
+
+func renderOpenAPIMinimalTest(name, cliSchemaOpID, httpSchemaOpID string) string {
+	return fmt.Sprintf(`package main
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/fmind/uai/surfaces/uaitest"
+)
+
+func TestOpenAPIAdapterSurfaces(t *testing.T) {
+	t.Parallel()
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`+"`{\"ok\":true}`"+`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	app, err := buildApp(upstream.URL, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uaitest.VerifyCLI(t, app, uaitest.CLIOptions{SchemaOpID: %q})
+	uaitest.VerifyAgentHTTP(t, app, uaitest.AgentHTTPOptions{
+		PublicURL:   "https://%s.example.com",
+		OpSchemaID:  %q,
+		ExpectSkill: true,
+	})
+	uaitest.VerifyMCPMatrix(t, app, uaitest.MCPMatrixOptions{
+		PublicURL:        "https://%s.example.com",
+		SkillResourceURI: "skill://%s/SKILL.md",
+	})
+}
+`, cliSchemaOpID, name, httpSchemaOpID, name, name)
 }
 
 func deduplicateFieldName(base string, seen map[string]int) string {
@@ -252,42 +886,35 @@ func sanitizeSingleLine(s string, maxRunes int) string {
 }
 
 func sanitizeTagValue(s string) string {
-	var b strings.Builder
-	b.Grow(len(s))
-	for _, r := range strings.TrimSpace(s) {
-		if r < 0x20 || r == 0x7F || r == '`' || uai.IsUnsafeUnicodeRune(r) {
-			b.WriteByte(' ')
-			continue
+	clean := strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7F {
+			return ' '
 		}
-		if r == '"' {
-			b.WriteByte('\'')
-			continue
-		}
-		b.WriteRune(r)
-	}
-	return strings.TrimSpace(b.String())
+		return r
+	}, s)
+	return strings.Join(strings.Fields(clean), " ")
 }
 
-func toExportedGoName(s string) string {
-	parts := strings.FieldsFunc(s, func(r rune) bool {
-		return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9')
-	})
+func toExportedGoName(raw string) string {
 	var b strings.Builder
-	for _, p := range parts {
-		if p == "" {
-			continue
+	upperNext := true
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			if upperNext && r >= 'a' && r <= 'z' {
+				r -= 'a' - 'A'
+			}
+			b.WriteRune(r)
+			upperNext = false
+		} else {
+			upperNext = true
 		}
-		b.WriteString(strings.ToUpper(p[:1]))
-		if len(p) > 1 {
-			b.WriteString(p[1:])
-		}
 	}
-	name := b.String()
-	if name == "" || (name[0] >= '0' && name[0] <= '9') {
-		name = "Param" + name
+	out := b.String()
+	if out == "" || (out[0] >= '0' && out[0] <= '9') {
+		out = "Field" + out
 	}
-	if token.Lookup(name).IsKeyword() {
-		name += "Field"
+	if token.Lookup(strings.ToLower(out)).IsKeyword() {
+		out += "Val"
 	}
-	return name
+	return out
 }

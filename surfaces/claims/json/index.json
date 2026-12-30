@@ -1,0 +1,216 @@
+{
+  "counts": {
+    "broken": 0,
+    "implemented": 15,
+    "skipped": 0,
+    "todo": 0,
+    "total": 15
+  },
+  "markdown": true,
+  "modules": [
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 3,
+        "skipped": 0,
+        "todo": 0,
+        "total": 3
+      },
+      "json": "json/bundles.json",
+      "markdown": "bundles.md",
+      "slug": "bundles",
+      "summary": "Embedded single-skill bundles, parameterized prompt templates, and deterministic Agent Plugin and MCP Registry manifests.",
+      "title": "Skills, Prompts & Generated Manifests"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 2,
+        "skipped": 0,
+        "todo": 0,
+        "total": 2
+      },
+      "json": "json/cli.json",
+      "markdown": "cli.md",
+      "slug": "cli",
+      "summary": "Deterministic JSON stdout, NDJSON streaming, runtime schema introspection, input AST merging, dry-run safety, and non-hijackable config p...",
+      "title": "Agent-First CLI Surface"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 6,
+        "skipped": 0,
+        "todo": 0,
+        "total": 6
+      },
+      "json": "json/core.json",
+      "markdown": "core.md",
+      "slug": "core",
+      "summary": "Canonical error taxonomy, reserved CLI namespaces, tri-schema compilation, response byte budgets, secrets, and SSRF-safe HTTP egress.",
+      "title": "Core Contract & Primitives"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 2,
+        "skipped": 0,
+        "todo": 0,
+        "total": 2
+      },
+      "json": "json/http.json",
+      "markdown": "http.md",
+      "slug": "http",
+      "summary": "Stdlib ServeMux + google/jsonschema-go OpenAPI 3.1.0 api-agent discovery stack, RFC 9457 Problem Details, and fail-closed LocalOnly guards.",
+      "title": "Curated HTTP Surface (api-agent)"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 2,
+        "skipped": 0,
+        "todo": 0,
+        "total": 2
+      },
+      "json": "json/mcp.json",
+      "markdown": "mcp.md",
+      "slug": "mcp",
+      "summary": "Official modelcontextprotocol/go-sdk projection across stdio and Streamable HTTP modes with OAuth 2.1 RS security and validated structure...",
+      "title": "MCP Surface (2026-07-28 & 2025-11-25)"
+    }
+  ],
+  "open_items": [],
+  "schema_version": 2,
+  "tags": [
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 4,
+        "skipped": 0,
+        "todo": 0,
+        "total": 4
+      },
+      "tag": "cli"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 6,
+        "skipped": 0,
+        "todo": 0,
+        "total": 6
+      },
+      "tag": "core"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 1,
+        "skipped": 0,
+        "todo": 0,
+        "total": 1
+      },
+      "tag": "errors"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 3,
+        "skipped": 0,
+        "todo": 0,
+        "total": 3
+      },
+      "tag": "http"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 1,
+        "skipped": 0,
+        "todo": 0,
+        "total": 1
+      },
+      "tag": "manifest"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 2,
+        "skipped": 0,
+        "todo": 0,
+        "total": 2
+      },
+      "tag": "mcp"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 1,
+        "skipped": 0,
+        "todo": 0,
+        "total": 1
+      },
+      "tag": "plugins"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 1,
+        "skipped": 0,
+        "todo": 0,
+        "total": 1
+      },
+      "tag": "prompts"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 1,
+        "skipped": 0,
+        "todo": 0,
+        "total": 1
+      },
+      "tag": "protocol"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 5,
+        "skipped": 0,
+        "todo": 0,
+        "total": 5
+      },
+      "tag": "schema"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 10,
+        "skipped": 0,
+        "todo": 0,
+        "total": 10
+      },
+      "tag": "security"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 1,
+        "skipped": 0,
+        "todo": 0,
+        "total": 1
+      },
+      "tag": "skills"
+    },
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 2,
+        "skipped": 0,
+        "todo": 0,
+        "total": 2
+      },
+      "tag": "tokens"
+    }
+  ]
+}
