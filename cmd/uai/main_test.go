@@ -218,19 +218,26 @@ paths:
 
 func verifyGeneratedProjectCompiles(t *testing.T, projDir string) {
 	t.Helper()
+	resolvedProj, err := filepath.EvalSymlinks(projDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	repoRoot, err := filepath.Abs("../..")
 	if err != nil {
 		t.Fatal(err)
 	}
-	workPath := filepath.Join(projDir, "go.work")
+	if resolvedRoot, sErr := filepath.EvalSymlinks(repoRoot); sErr == nil {
+		repoRoot = resolvedRoot
+	}
+	workPath := filepath.Join(resolvedProj, "go.work")
 	workContent := "go 1.27\n\nuse (\n\t.\n\t" + filepath.ToSlash(repoRoot) + "\n\t" + filepath.ToSlash(filepath.Join(repoRoot, "surfaces")) + "\n)\n\nreplace (\n\tgithub.com/fmind/uai v0.2.0 => " + filepath.ToSlash(repoRoot) + "\n\tgithub.com/fmind/uai/surfaces v0.2.0 => " + filepath.ToSlash(filepath.Join(repoRoot, "surfaces")) + "\n)\n"
 	if err := os.WriteFile(workPath, []byte(workContent), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(t.Context(), "go", "test", "-count=1", "./...")
-	cmd.Dir = projDir
+	cmd.Dir = resolvedProj
 	cmd.Env = append(os.Environ(), "GOWORK="+workPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("generated project in %s failed go test ./...: %v\n%s", projDir, err, out)
+		t.Fatalf("generated project in %s failed go test ./...: %v\n%s", resolvedProj, err, out)
 	}
 }
