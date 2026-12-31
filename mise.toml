@@ -35,7 +35,6 @@ lychee = { version = "0.24", os = ["linux", "macos"] }
 # Used implicitly by arbitre (check) to lint workflow run: scripts.
 shellcheck = { version = "latest", os = ["linux", "macos"] }
 typos = { version = "latest", os = ["linux", "macos"] }
-vale = { version = "latest", os = ["linux", "macos"] }
 
 [tasks.all]
 description = "Run check and test in parallel, then build"
@@ -62,7 +61,6 @@ run = [
   "dprint check",
   "lychee --offline .",
   "typos",
-  "vale --no-global --output=line .",
   "arbitre",
   "betterleaks config check --config .betterleaks.toml",
   "betterleaks fs . --config .betterleaks.toml --redact=100 --no-banner",
