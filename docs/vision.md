@@ -66,7 +66,7 @@ Real-world integrations span three distinct authentication tiers:
 
 - **Built-in LLM inference or agent loops**: UAI builds interfaces _for_ agents, never an agent runtime.
 - **Hosted multi-tenant SaaS or cloud control plane**: Runs locally or self-hosted in your own container.
-- **Headless browsers, DOM scraping, or CAPTCHA automation**: Keep browser engines out of UAI core; use bounded `LocalOnly` session adapters over private JSON endpoints when no official API exists.
+- **Headless browsers, DOM scraping, or CAPTCHA automation**: Keep browser engines out of UAI core. Use bounded `LocalOnly` session adapters over private JSON endpoints when no official API exists.
 - **Re-wrapping complete vendor ecosystems**: Never duplicate Resend, GitHub, or Stripe.
 
 ## Living Specifications

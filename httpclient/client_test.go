@@ -221,7 +221,7 @@ func TestOriginClientJSONVerbsTraceparentAndStreamingDownload(t *testing.T) {
 		t.Fatalf("NewForOrigin error = %v", err)
 	}
 
-	const tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	const tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" // typos: ignore-line
 	ctx := uai.WithTraceparent(uai.WithSecrets(t.Context(), staticSecrets{"DEMO_KEY": "origin-secret"}), tp)
 
 	var out map[string]string
@@ -345,7 +345,7 @@ func TestStatusErrorAllowedHTTPSPortsCookieJarAndRequiredOriginSecret(t *testing
 	}
 	if _, err := reqClient.GetJSON(t.Context(), srv.URL+"/done", nil, &out); err == nil {
 		t.Fatal("expected SecretRequired origin to fail closed without secrets")
-	} else if ue, ok := errors.AsType[*uai.Error](err); !ok || ue.Code != uai.CodeAuthRequired {
+	} else if uaiErr, ok := errors.AsType[*uai.Error](err); !ok || uaiErr.Code != uai.CodeAuthRequired {
 		t.Fatalf("expected CodeAuthRequired, got %v", err)
 	}
 }
@@ -439,7 +439,7 @@ func TestStatusErrorAllowedPortsCookieJarAndRequiredOriginSecret(t *testing.T) {
 	}
 	if _, err := reqClient.GetJSON(t.Context(), srv.URL+"/v1/final", nil, &dst); err == nil {
 		t.Fatal("expected auth_required when Origin.SecretRequired is missing")
-	} else if ue, ok := errors.AsType[*uai.Error](err); !ok || ue.Code != uai.CodeAuthRequired {
+	} else if uaiErr, ok := errors.AsType[*uai.Error](err); !ok || uaiErr.Code != uai.CodeAuthRequired {
 		t.Fatalf("expected CodeAuthRequired, got %v", err)
 	}
 }

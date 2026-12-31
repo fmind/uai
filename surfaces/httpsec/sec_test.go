@@ -31,7 +31,7 @@ func TestHostOriginCompressionAndClientIP(t *testing.T) {
 	)
 
 	// Valid loopback GET succeeds with security headers and traceparent propagation to response and context.
-	const validTP = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	const validTP = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" // typos: ignore-line
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:8080/v1/x", http.NoBody)
 	req.Host = "127.0.0.1:8080"
 	req.Header.Set("Traceparent", validTP)

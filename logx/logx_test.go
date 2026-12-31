@@ -37,14 +37,14 @@ func TestRedactorAndHandler(t *testing.T) {
 		}
 	}
 
-	// Longest-first secret sorting, http.Header redaction, url.URL by value, []byte, and unparseable URL fail-closed.
+	// Longest-first secret sorting, http.Header redaction, url.URL by value, []byte, and unparsable URL fail-closed.
 	r.Add("secret-token")
 	r.Add("secret-token-xyz-longer")
 	if got := r.RedactString("val=secret-token-xyz-longer"); strings.Contains(got, "longer") || strings.Contains(got, "secret-token") {
 		t.Fatalf("longest-first redaction failed: %q", got)
 	}
 	if got := r.RedactString("bad https://host/%ZZsecret"); strings.Contains(got, "ZZsecret") {
-		t.Fatalf("unparseable URL leaked raw string: %q", got)
+		t.Fatalf("unparsable URL leaked raw string: %q", got)
 	}
 	buf.Reset()
 	hdrs := http.Header{"Authorization": []string{"Bearer top-secret"}, "X-Trace": []string{"secret-token-xyz"}}

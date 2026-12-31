@@ -24,15 +24,18 @@ dir = "{{config_root}}"
 GOTOOLCHAIN = "local"
 
 [tools]
-arbitre = { version = "3.2.0", os = ["linux", "macos"] }
-betterleaks = { version = "2.0.3", os = ["linux", "macos"] }
-dprint = { version = "0.67.2", os = ["linux", "macos"] }
-go = "1.27.5"
-golangci-lint = { version = "2.16.0", os = ["linux", "macos"] }
-lefthook = { version = "2.3.3", os = ["linux", "macos"] }
-lychee = { version = "0.24.2", os = ["linux", "macos"] }
+arbitre = { version = "latest", os = ["linux", "macos"] }
+betterleaks = { version = "latest", os = ["linux", "macos"] }
+dprint = { version = "latest", os = ["linux", "macos"] }
+go = "1.27"
+golangci-lint = { version = "latest", os = ["linux", "macos"] }
+lefthook = { version = "latest", os = ["linux", "macos"] }
+# Held: 0.25.0 lacks macos-arm64 release assets.
+lychee = { version = "0.24", os = ["linux", "macos"] }
 # Used implicitly by arbitre (check) to lint workflow run: scripts.
-shellcheck = { version = "0.12.0", os = ["linux", "macos"] }
+shellcheck = { version = "latest", os = ["linux", "macos"] }
+typos = { version = "latest", os = ["linux", "macos"] }
+vale = { version = "latest", os = ["linux", "macos"] }
 
 [tasks.all]
 description = "Run check and test in parallel, then build"
@@ -57,7 +60,9 @@ run = [
   "mise tasks validate",
   "lefthook validate",
   "dprint check",
-  "lychee --offline --include-fragments --no-progress --extensions md .",
+  "lychee --offline .",
+  "typos",
+  "vale --no-global --output=line .",
   "arbitre",
   "betterleaks config check --config .betterleaks.toml",
   "betterleaks fs . --config .betterleaks.toml --redact=100 --no-banner",
@@ -65,7 +70,7 @@ run = [
 
 [tasks."check:links"]
 description = "Verify live external and internal Markdown links (requires network)"
-run = "lychee --no-progress --include-fragments=full --extensions md ."
+run = "lychee ."
 
 [tasks."check:schemas"]
 description = "Validate generated manifests against live upstream JSON Schemas (requires network)"
@@ -98,9 +103,8 @@ output = "summary"
 run = [
   { task = "vuln" },
   { task = "check:schemas" },
-  "mise audit --no-global",
   "arbitre --online=strict --strict-exit",
-  "lychee --include-fragments --no-progress --max-concurrency 4 --retry-wait-time 5 --timeout 20 --max-retries 5 --extensions md .",
+  "lychee .",
 ]
 
 [tasks.test]
@@ -112,8 +116,10 @@ run = [
 ]
 
 [tasks.upgrade]
-description = "Upgrade Go deps, Go tools, GitHub Actions SHAs, and dprint plugins"
+description = "Upgrade mise tools, Go deps, Go tools, GitHub Actions SHAs, and dprint plugins"
 run = [
+  "mise lock --bump --yes",
+  "mise install",
   "GOWORK=off go get -u ./...",
   "GOWORK=off go mod tidy",
   "GOWORK=off go get -modfile=tools/govulncheck.mod -u tool",
