@@ -12,6 +12,7 @@ minimum_release_age = "2d"
 minimum_release_age_excludes = ["github:fmind/theme"]
 task.quiet = true
 task.run_auto_install = false
+versions_host_exclude = ["fmind/*"]
 
 [tool_config]
 locked = true
@@ -61,7 +62,7 @@ run = [
   "mise tasks validate",
   "lefthook validate",
   "dprint check",
-  "theme audit docs/assets/banner.svg",
+  "theme audit .github/assets/banner.svg",
   "lychee --offline .",
   "typos",
   "arbitre",

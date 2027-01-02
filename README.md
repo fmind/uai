@@ -1,6 +1,6 @@
 <p align="center">
   <img
-    src="docs/assets/banner.svg"
+    src=".github/assets/banner.svg"
     alt="Universal Agent Interface: Connect your agents with modern standards, not legacy APIs"
     width="760"
   >
