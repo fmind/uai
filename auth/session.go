@@ -80,14 +80,16 @@ func (r SessionRecord) IsExpired(now time.Time, skew time.Duration) bool {
 
 // SessionStatus exposes non-secret session metadata safe for CLI stdout.
 type SessionStatus struct {
-	Authenticated bool        `json:"authenticated"`
-	Kind          SessionKind `json:"kind,omitzero"`
-	Provider      string      `json:"provider,omitzero"`
-	Expired       bool        `json:"expired"`
-	ExpiresAt     string      `json:"expires_at,omitzero"`
-	UpdatedAt     string      `json:"updated_at,omitzero"`
-	CookieCount   int         `json:"cookie_count,omitzero"`
-	HeaderNames   []string    `json:"header_names,omitempty"`
+	Authenticated   bool        `json:"authenticated"`
+	Kind            SessionKind `json:"kind,omitzero"`
+	Provider        string      `json:"provider,omitzero"`
+	Expired         bool        `json:"expired"`
+	HasRefreshToken bool        `json:"has_refresh_token,omitzero"`
+	Renewable       bool        `json:"renewable,omitzero"`
+	ExpiresAt       string      `json:"expires_at,omitzero"`
+	UpdatedAt       string      `json:"updated_at,omitzero"`
+	CookieCount     int         `json:"cookie_count,omitzero"`
+	HeaderNames     []string    `json:"header_names,omitempty"`
 }
 
 // SessionStore persists and loads 0600 session files confined under Dir (or
@@ -244,8 +246,25 @@ func (s *SessionStore) Load(name string) (SessionRecord, bool, error) {
 	return rec, true, nil
 }
 
-// Delete removes the named session file if present.
+// Delete removes the named session file if present while holding the
+// per-profile cross-process lock.
 func (s *SessionStore) Delete(name string) error {
+	if _, err := sessionFileName(name); err != nil {
+		return err
+	}
+	dir, err := s.ResolveDir()
+	if err != nil {
+		return err
+	}
+	if _, statErr := os.Stat(dir); os.IsNotExist(statErr) {
+		return nil
+	}
+	return s.WithLock(name, func() error {
+		return s.deleteUnlocked(name)
+	})
+}
+
+func (s *SessionStore) deleteUnlocked(name string) error {
 	rel, err := sessionFileName(name)
 	if err != nil {
 		return err
@@ -280,12 +299,15 @@ func (s *SessionStore) Status(name string) (SessionStatus, error) {
 	}
 	expired := rec.IsExpired(s.now(), 0)
 	hasCreds := recordHasCredentials(rec)
+	hasRefresh := rec.Kind == KindOAuth2 && strings.TrimSpace(rec.Token.RefreshToken) != ""
 	st := SessionStatus{
-		Authenticated: hasCreds && !expired,
-		Kind:          rec.Kind,
-		Provider:      rec.Provider,
-		Expired:       expired,
-		CookieCount:   len(rec.Cookies),
+		Authenticated:   hasCreds && !expired,
+		Kind:            rec.Kind,
+		Provider:        rec.Provider,
+		Expired:         expired,
+		HasRefreshToken: hasRefresh,
+		Renewable:       hasRefresh,
+		CookieCount:     len(rec.Cookies),
 	}
 	if exp := rec.EffectiveExpiry(); !exp.IsZero() {
 		st.ExpiresAt = exp.UTC().Format(time.RFC3339)

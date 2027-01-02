@@ -64,7 +64,9 @@ func (*CoreSurface) Commands(rt *Runtime) ([]*ufcli.Command, error) {
 	schemaCmd.Category = "Introspection"
 	manifestCmd := buildManifestCommand(rt)
 	manifestCmd.Category = "Introspection"
-	cmds = append(cmds, schemaCmd, manifestCmd)
+	versionCmd := buildVersionCommand(rt)
+	versionCmd.Category = "Introspection"
+	cmds = append(cmds, schemaCmd, manifestCmd, versionCmd)
 	if rt.App.SkillFS != nil {
 		sc := buildSkillCommand(rt)
 		sc.Category = "Introspection"

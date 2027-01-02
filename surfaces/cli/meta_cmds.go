@@ -95,6 +95,29 @@ type manifestResultDoc struct {
 	Files []string `json:"files"`
 }
 
+type versionDoc struct {
+	Service         string `json:"service"`
+	Version         string `json:"version"`
+	ContractVersion string `json:"contract_version"`
+}
+
+func buildVersionCommand(rt *Runtime) *ufcli.Command {
+	return &ufcli.Command{
+		Name:  "version",
+		Usage: "Print service, version, and UAI contract version metadata",
+		Action: func(_ context.Context, c *ufcli.Command) error {
+			if c.Args().Len() != 0 {
+				return uai.UsageError("version takes no arguments")
+			}
+			return WriteOutput(rt, c, versionDoc{
+				Service:         rt.App.Name,
+				Version:         rt.App.Version,
+				ContractVersion: uai.ContractVersion,
+			})
+		},
+	}
+}
+
 func buildSchemaCommand(rt *Runtime) *ufcli.Command {
 	return &ufcli.Command{
 		Name:      "schema",

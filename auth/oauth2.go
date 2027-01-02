@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -137,7 +138,7 @@ func BearerAuthenticator(src TokenSource, allowedHosts []string, redactor *logx.
 }
 
 // ClientCredentialsConfig configures an SSRF-pinned OAuth2 client_credentials
-// token source.
+// token source with optional cross-process 0600 disk caching via Store.
 type ClientCredentialsConfig struct {
 	TokenURL          string
 	ClientID          string
@@ -150,6 +151,9 @@ type ClientCredentialsConfig struct {
 	UseBasicAuth      bool
 	ExtraParams       map[string]string
 	TokenEnvelopeKey  string
+	Store             *SessionStore
+	Profile           string
+	Provider          string
 	RefreshSkew       time.Duration
 	AllowLoopback     bool
 	AllowInsecureHTTP bool
@@ -180,6 +184,14 @@ func NewClientCredentialsSource(cfg ClientCredentialsConfig) (*ClientCredentials
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.Store != nil {
+		if strings.TrimSpace(cfg.Profile) == "" {
+			cfg.Profile = "default"
+		}
+		if strings.TrimSpace(cfg.Provider) == "" {
+			cfg.Provider = strings.TrimSpace(cfg.Store.AppName)
+		}
+	}
 	client, err := httpclient.New(httpclient.Config{
 		AllowedHosts:      []string{u.Hostname()},
 		AllowedHTTPSPorts: cfg.AllowedHTTPSPorts,
@@ -193,21 +205,34 @@ func NewClientCredentialsSource(cfg ClientCredentialsConfig) (*ClientCredentials
 	return &ClientCredentialsSource{cfg: cfg, client: client}, nil
 }
 
-// Invalidate clears the cached token if it matches failedAccessToken (or if
-// failedAccessToken is empty), avoiding evicting a newer token refreshed by a
-// concurrent caller.
+// Invalidate clears the cached token (and optional disk cache) if it matches
+// failedAccessToken (or if failedAccessToken is empty), avoiding evicting a
+// newer token refreshed by a concurrent caller.
 func (s *ClientCredentialsSource) Invalidate(failedAccessToken string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.cached.AccessToken == "" {
-		return
-	}
-	if failedAccessToken == "" || s.cached.AccessToken == failedAccessToken {
+	if s.cached.AccessToken != "" && (failedAccessToken == "" || s.cached.AccessToken == failedAccessToken) {
 		s.cached = Token{}
+	}
+	if s.cfg.Store != nil {
+		_ = s.cfg.Store.WithLock(s.cfg.Profile, func() error {
+			rec, ok, err := s.cfg.Store.Load(s.cfg.Profile)
+			if err != nil {
+				return err
+			}
+			if !ok {
+				return nil
+			}
+			if failedAccessToken == "" || rec.Token.AccessToken == failedAccessToken {
+				return s.cfg.Store.deleteUnlocked(s.cfg.Profile)
+			}
+			return nil
+		})
 	}
 }
 
-// Token returns a valid cached or freshly fetched OAuth2 access token.
+// Token returns a valid cached (in-memory or optional 0600 disk Store) or
+// freshly fetched OAuth2 access token.
 func (s *ClientCredentialsSource) Token(ctx context.Context) (Token, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -215,6 +240,52 @@ func (s *ClientCredentialsSource) Token(ctx context.Context) (Token, error) {
 	if s.cached.Valid(now, s.cfg.RefreshSkew) {
 		return s.cached, nil
 	}
+	if s.cfg.Store != nil {
+		if rec, ok, err := s.cfg.Store.Load(s.cfg.Profile); err == nil && ok && rec.Kind == KindOAuth2 && rec.Token.Valid(now, s.cfg.RefreshSkew) {
+			s.redactToken(rec.Token)
+			s.cached = rec.Token
+			return rec.Token, nil
+		}
+		var out Token
+		err := s.cfg.Store.WithLock(s.cfg.Profile, func() error {
+			nowLocked := s.cfg.Now()
+			if rec, ok, lErr := s.cfg.Store.Load(s.cfg.Profile); lErr == nil && ok && rec.Kind == KindOAuth2 && rec.Token.Valid(nowLocked, s.cfg.RefreshSkew) {
+				s.redactToken(rec.Token)
+				out = rec.Token
+				return nil
+			}
+			tok, fErr := s.fetchToken(ctx, nowLocked)
+			if fErr != nil {
+				return fErr
+			}
+			rec := SessionRecord{
+				Kind:      KindOAuth2,
+				Provider:  s.cfg.Provider,
+				Token:     tok,
+				UpdatedAt: nowLocked.UTC(),
+				ExpiresAt: tok.ExpiresAt,
+			}
+			if sErr := s.cfg.Store.saveUnlocked(s.cfg.Profile, rec); sErr != nil {
+				return sErr
+			}
+			out = tok
+			return nil
+		})
+		if err != nil {
+			return Token{}, err
+		}
+		s.cached = out
+		return out, nil
+	}
+	tok, err := s.fetchToken(ctx, now)
+	if err != nil {
+		return Token{}, err
+	}
+	s.cached = tok
+	return tok, nil
+}
+
+func (s *ClientCredentialsSource) fetchToken(ctx context.Context, now time.Time) (Token, error) {
 	clientID, clientSecret, err := s.resolveClientCreds(ctx)
 	if err != nil {
 		return Token{}, err
@@ -247,14 +318,20 @@ func (s *ClientCredentialsSource) Token(ctx context.Context) (Token, error) {
 	if err != nil {
 		return Token{}, err
 	}
-	if s.cfg.Redactor != nil {
-		s.cfg.Redactor.Add(tok.AccessToken)
-		if tok.RefreshToken != "" {
-			s.cfg.Redactor.Add(tok.RefreshToken)
-		}
-	}
-	s.cached = tok
+	s.redactToken(tok)
 	return tok, nil
+}
+
+func (s *ClientCredentialsSource) redactToken(tok Token) {
+	if s.cfg.Redactor == nil {
+		return
+	}
+	if tok.AccessToken != "" {
+		s.cfg.Redactor.Add(tok.AccessToken)
+	}
+	if tok.RefreshToken != "" {
+		s.cfg.Redactor.Add(tok.RefreshToken)
+	}
 }
 
 func (s *ClientCredentialsSource) resolveClientCreds(ctx context.Context) (id, secret string, err error) {
@@ -639,11 +716,65 @@ func (cb *LoopbackCallback) Close(ctx context.Context) error {
 }
 
 type tokenWire struct {
-	AccessToken  string  `json:"access_token"`
-	TokenType    string  `json:"token_type"`
-	RefreshToken string  `json:"refresh_token"`
-	Scope        string  `json:"scope"`
-	ExpiresIn    float64 `json:"expires_in"`
+	AccessToken  string         `json:"access_token"`
+	TokenType    string         `json:"token_type"`
+	RefreshToken string         `json:"refresh_token"`
+	Scope        jsontext.Value `json:"scope"`
+	ExpiresIn    jsontext.Value `json:"expires_in"`
+	ExpireIn     jsontext.Value `json:"expire_in"`
+}
+
+func decodeTokenScope(raw jsontext.Value) (string, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "", nil
+	}
+	if trimmed[0] == '[' {
+		var list []string
+		if err := json.Unmarshal(raw, &list); err != nil {
+			return "", err
+		}
+		parts := make([]string, 0, len(list))
+		for _, item := range list {
+			if clean := strings.TrimSpace(item); clean != "" {
+				parts = append(parts, clean)
+			}
+		}
+		return strings.Join(parts, " "), nil
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(s), nil
+}
+
+func decodeTokenExpiresIn(primary, fallback jsontext.Value) (float64, error) {
+	raw := primary
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		raw = fallback
+		trimmed = strings.TrimSpace(string(raw))
+	}
+	if trimmed == "" || trimmed == "null" {
+		return 0, nil
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(raw, &s); err != nil {
+			return 0, err
+		}
+		s = strings.TrimSpace(s)
+		if s == "" {
+			return 0, nil
+		}
+		return strconv.ParseFloat(s, 64)
+	}
+	var n float64
+	if err := json.Unmarshal(raw, &n); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 func postTokenForm(ctx context.Context, client *httpclient.Client, tokenURL string, form url.Values, headers map[string]string, envelopeKey string, now time.Time) (Token, error) {
@@ -681,18 +812,26 @@ func postTokenForm(ctx context.Context, client *httpclient.Client, tokenURL stri
 	if err := json.Unmarshal(payload, &wire); err != nil {
 		return Token{}, uai.UpstreamError("decode OAuth2 token response", err)
 	}
+	scope, err := decodeTokenScope(wire.Scope)
+	if err != nil {
+		return Token{}, uai.UpstreamError("decode OAuth2 token scope", err)
+	}
+	expiresIn, err := decodeTokenExpiresIn(wire.ExpiresIn, wire.ExpireIn)
+	if err != nil {
+		return Token{}, uai.UpstreamError("decode OAuth2 token expiry", err)
+	}
 	if strings.TrimSpace(wire.AccessToken) == "" {
 		return Token{}, uai.UpstreamError("OAuth2 token response missing access_token", nil)
 	}
 	var exp time.Time
-	if wire.ExpiresIn > 0 && !math.IsNaN(wire.ExpiresIn) && !math.IsInf(wire.ExpiresIn, 0) {
-		exp = now.Add(time.Duration(int64(wire.ExpiresIn)) * time.Second).UTC()
+	if expiresIn > 0 && !math.IsNaN(expiresIn) && !math.IsInf(expiresIn, 0) {
+		exp = now.Add(time.Duration(int64(expiresIn)) * time.Second).UTC()
 	}
 	return Token{
 		AccessToken:  strings.TrimSpace(wire.AccessToken),
 		TokenType:    strings.TrimSpace(wire.TokenType),
 		RefreshToken: strings.TrimSpace(wire.RefreshToken),
-		Scope:        strings.TrimSpace(wire.Scope),
+		Scope:        scope,
 		ExpiresAt:    exp,
 	}, nil
 }

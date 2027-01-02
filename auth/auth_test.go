@@ -852,3 +852,95 @@ func TestUnauthorizedRefreshRetryAndLoopbackHost(t *testing.T) {
 		t.Fatal("expected oauth error rejected")
 	}
 }
+
+func TestOAuth2FlexibleTokenWireDiskCacheAndRenewableStatus(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2027, 1, 2, 18, 0, 0, 0, time.UTC)
+
+	// 1. Netatmo-style array scope + expire_in fallback + string expires_in decode cleanly.
+	var calls atomic.Int32
+	idp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/netatmo":
+			_, _ = w.Write([]byte(`{"access_token":"net-at","refresh_token":"net-rt","scope":["read_station","read_thermostat"],"expire_in":10800}`))
+		case "/str-exp":
+			_, _ = fmt.Fprintf(w, `{"access_token":"cc-at-%d","scope":["openid"],"expires_in":"3600"}`, n)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(idp.Close)
+
+	netProv := auth.OAuth2Provider{
+		Name:              "netatmo",
+		AuthorizeURL:      "https://api.netatmo.com/oauth2/authorize",
+		TokenURL:          idp.URL + "/netatmo",
+		Scopes:            []string{"read_station"},
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		Now:               func() time.Time { return now },
+	}
+	tok, err := netProv.ExchangeCode(t.Context(), "cid", "csec", "code-1", "http://127.0.0.1:8765/callback", "")
+	if err != nil {
+		t.Fatalf("Netatmo array-scope ExchangeCode failed: %v", err)
+	}
+	if tok.AccessToken != "net-at" || tok.RefreshToken != "net-rt" || tok.Scope != "read_station read_thermostat" || !tok.ExpiresAt.Equal(now.Add(10800*time.Second)) {
+		t.Fatalf("unexpected decoded Netatmo token: %+v", tok)
+	}
+
+	// 2. SessionStore.Status reports HasRefreshToken and Renewable even when access token expired.
+	sessDir := t.TempDir()
+	store := &auth.SessionStore{Dir: sessDir, Now: func() time.Time { return now }}
+	if err := store.Save("default", auth.SessionRecord{
+		Kind:      auth.KindOAuth2,
+		Provider:  "netatmo",
+		Token:     auth.Token{AccessToken: "expired-at", RefreshToken: "net-rt", ExpiresAt: now.Add(-time.Minute)},
+		ExpiresAt: now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Status("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Authenticated || !st.Expired || !st.HasRefreshToken || !st.Renewable {
+		t.Fatalf("expected expired+renewable status, got %+v", st)
+	}
+
+	// 3. ClientCredentialsSource shares disk cache across independent instances and clears on Invalidate.
+	ccDir := t.TempDir()
+	calls.Store(0)
+	makeCC := func() *auth.ClientCredentialsSource {
+		s, err := auth.NewClientCredentialsSource(auth.ClientCredentialsConfig{
+			TokenURL:          idp.URL + "/str-exp",
+			ClientID:          "cid",
+			ClientSecret:      "csec",
+			Store:             &auth.SessionStore{Dir: ccDir, AppName: "legifrance", Now: func() time.Time { return now }},
+			AllowLoopback:     true,
+			AllowInsecureHTTP: true,
+			Now:               func() time.Time { return now },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	cc1 := makeCC()
+	cc2 := makeCC()
+	t1, err := cc1.Token(t.Context())
+	if err != nil || t1.AccessToken != "cc-at-1" {
+		t.Fatalf("cc1.Token: tok=%+v err=%v", t1, err)
+	}
+	t2, err := cc2.Token(t.Context())
+	if err != nil || t2.AccessToken != "cc-at-1" || calls.Load() != 1 {
+		t.Fatalf("expected cc2 to reuse disk-cached token (1 call), got tok=%+v calls=%d err=%v", t2, calls.Load(), err)
+	}
+	cc2.Invalidate("cc-at-1")
+	t3, err := cc2.Token(t.Context())
+	if err != nil || t3.AccessToken != "cc-at-2" || calls.Load() != 2 {
+		t.Fatalf("expected Invalidate to evict disk cache and mint cc-at-2, got tok=%+v calls=%d err=%v", t3, calls.Load(), err)
+	}
+}

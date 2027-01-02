@@ -478,6 +478,53 @@ func TestNonLoopbackMountedMCPAuthRequiredAndPromptOverflow(t *testing.T) {
 	if gotCode != "manual-code-9" || gotRedirect != "http://localhost:4200/" || !strings.Contains(manualOut.String(), `"authenticated":true`) {
 		t.Fatalf("unexpected manual oauth result: code=%q redirect=%q out=%s", gotCode, gotRedirect, manualOut.String())
 	}
+
+	// 6. version subcommand returns structured JSON and rejects unexpected positional args.
+	var verOut, verErr bytes.Buffer
+	if code := Execute(t.Context(), app, []string{"auth-req", "version"}, cli.IO{
+		Stdin: strings.NewReader(""), Stdout: &verOut, Stderr: &verErr, ConfigDir: t.TempDir(),
+	}); code != uai.ExitOK || !strings.Contains(verOut.String(), `"service":"auth-req"`) || !strings.Contains(verOut.String(), `"version":"0.2.0"`) || !strings.Contains(verOut.String(), `"contract_version":"0.2"`) {
+		t.Fatalf("version subcommand failed: code=%d out=%s err=%s", code, verOut.String(), verErr.String())
+	}
+	verOut.Reset()
+	verErr.Reset()
+	if code := Execute(t.Context(), app, []string{"auth-req", "version", "extra"}, cli.IO{
+		Stdin: strings.NewReader(""), Stdout: &verOut, Stderr: &verErr, ConfigDir: t.TempDir(),
+	}); code != uai.ExitUsage {
+		t.Fatalf("expected exit 2 on version extra arg, got %d (%s)", code, verErr.String())
+	}
+
+	// 7. OAuth2 auth login --session-stdin imports OAuth2 tokens and rejects web_session when AllowWebSession is false.
+	importStore := &auth.SessionStore{Dir: t.TempDir()}
+	importAuth := WithAuthSurface(AuthSurfaceOptions{
+		Store:          importStore,
+		ProviderName:   "netatmo",
+		ClientIDSecret: "DEMO_CLIENT_ID",
+		OAuth2: &auth.OAuth2Provider{
+			Name:         "netatmo",
+			AuthorizeURL: "https://idp.example.com/authorize",
+			TokenURL:     "https://idp.example.com/token",
+		},
+	})
+	var impOut, impErr bytes.Buffer
+	if code := Execute(t.Context(), app, []string{"auth-req", "auth", "login", "--session-stdin"}, cli.IO{
+		Stdin:     strings.NewReader(`{"token":{"access_token":"imp-at","refresh_token":"imp-rt","expires_at":"2099-01-01T00:00:00Z"}}`),
+		Stdout:    &impOut,
+		Stderr:    &impErr,
+		ConfigDir: t.TempDir(),
+	}, importAuth); code != uai.ExitOK || !strings.Contains(impOut.String(), `"has_refresh_token":true`) || !strings.Contains(impOut.String(), `"renewable":true`) {
+		t.Fatalf("oauth2 --session-stdin import failed: code=%d out=%s err=%s", code, impOut.String(), impErr.String())
+	}
+	impOut.Reset()
+	impErr.Reset()
+	if code := Execute(t.Context(), app, []string{"auth-req", "auth", "login", "--session-stdin"}, cli.IO{
+		Stdin:     strings.NewReader(`{"kind":"web_session","cookies":[{"name":"S","value":"V"}]}`),
+		Stdout:    &impOut,
+		Stderr:    &impErr,
+		ConfigDir: t.TempDir(),
+	}, importAuth); code != uai.ExitUsage {
+		t.Fatalf("expected web_session rejected on OAuth2-only surface, got code=%d err=%s", code, impErr.String())
+	}
 }
 
 type syncBuffer struct {

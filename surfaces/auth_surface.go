@@ -60,6 +60,11 @@ func (s *authSurface) Commands(rt *cli.Runtime) ([]*ufcli.Command, error) {
 	profileFlag := &ufcli.StringFlag{Name: "profile", Value: defaultProfile, Usage: "Session profile name"}
 
 	loginFlags := []ufcli.Flag{profileFlag}
+	if s.opts.AllowWebSession || s.opts.OAuth2 != nil {
+		loginFlags = append(loginFlags,
+			&ufcli.BoolFlag{Name: "session-stdin", Usage: "Read a JSON auth.SessionRecord from stdin and store a bounded 0600 session"},
+		)
+	}
 	if s.opts.AllowWebSession {
 		ttl := s.opts.DefaultTTL
 		if ttl <= 0 {
@@ -67,7 +72,6 @@ func (s *authSurface) Commands(rt *cli.Runtime) ([]*ufcli.Command, error) {
 		}
 		loginFlags = append(loginFlags,
 			&ufcli.BoolFlag{Name: "cookie-stdin", Usage: "Read Cookie header string from stdin and store a bounded 0600 web session"},
-			&ufcli.BoolFlag{Name: "session-stdin", Usage: "Read a JSON auth.SessionRecord from stdin and store a bounded 0600 session"},
 			&ufcli.StringFlag{Name: "csrf-header", Usage: "Optional CSRF header name read alongside --cookie-stdin via --csrf-env"},
 			&ufcli.StringFlag{Name: "csrf-env", Usage: "Optional environment variable name holding a CSRF header value"},
 			&ufcli.DurationFlag{Name: "ttl", Value: ttl, Usage: "Local session validity duration"},
@@ -143,8 +147,8 @@ func (s *authSurface) resolveStore(rt *cli.Runtime) *auth.SessionStore {
 func (s *authSurface) runLogin(ctx context.Context, rt *cli.Runtime, c *ufcli.Command) error {
 	store := s.resolveStore(rt)
 	profile := c.String("profile")
-	if s.opts.AllowWebSession && (c.Bool("cookie-stdin") || c.Bool("session-stdin")) {
-		return s.importWebSession(rt, c, store, profile)
+	if c.Bool("session-stdin") || (s.opts.AllowWebSession && c.Bool("cookie-stdin")) {
+		return s.importSession(rt, c, store, profile)
 	}
 	if s.opts.OAuth2 != nil {
 		if rt.NoInput {
@@ -155,8 +159,8 @@ func (s *authSurface) runLogin(ctx context.Context, rt *cli.Runtime, c *ufcli.Co
 	return uai.UsageError("provide --cookie-stdin or --session-stdin to import a local session")
 }
 
-func (s *authSurface) importWebSession(rt *cli.Runtime, c *ufcli.Command, store *auth.SessionStore, profile string) error {
-	if c.Bool("cookie-stdin") && c.Bool("session-stdin") {
+func (s *authSurface) importSession(rt *cli.Runtime, c *ufcli.Command, store *auth.SessionStore, profile string) error {
+	if s.opts.AllowWebSession && c.Bool("cookie-stdin") && c.Bool("session-stdin") {
 		return uai.UsageError("--cookie-stdin and --session-stdin are mutually exclusive")
 	}
 	limited := &io.LimitedReader{R: rt.Stdin, N: auth.MaxSessionFileBytes + 1}
@@ -167,7 +171,10 @@ func (s *authSurface) importWebSession(rt *cli.Runtime, c *ufcli.Command, store 
 	if limited.N == 0 {
 		return uai.UsageError("stdin session payload exceeds 64 KiB limit")
 	}
-	ttl := c.Duration("ttl")
+	ttl := s.opts.DefaultTTL
+	if s.opts.AllowWebSession {
+		ttl = c.Duration("ttl")
+	}
 	if ttl <= 0 {
 		ttl = DefaultWebSessionTTL
 	}
@@ -178,12 +185,22 @@ func (s *authSurface) importWebSession(rt *cli.Runtime, c *ufcli.Command, store 
 			return uai.UsageError("invalid JSON session payload on stdin")
 		}
 		if rec.Kind == "" {
-			rec.Kind = auth.KindWebSession
+			if s.opts.OAuth2 != nil && !s.opts.AllowWebSession {
+				rec.Kind = auth.KindOAuth2
+			} else {
+				rec.Kind = auth.KindWebSession
+			}
+		}
+		if rec.Kind == auth.KindWebSession && !s.opts.AllowWebSession {
+			return uai.UsageError("web sessions are not enabled for this tool")
+		}
+		if rec.Kind == auth.KindOAuth2 && s.opts.OAuth2 == nil && !s.opts.AllowWebSession {
+			return uai.UsageError("OAuth2 sessions are not enabled for this tool")
 		}
 		if !sessionHasCredentials(rec) {
 			return uai.UsageError("stdin session payload contains no credentials")
 		}
-		if rec.ExpiresAt.IsZero() && rec.Token.ExpiresAt.IsZero() {
+		if rec.Kind == auth.KindWebSession && rec.ExpiresAt.IsZero() && rec.Token.ExpiresAt.IsZero() {
 			rec.ExpiresAt = now.Add(ttl)
 		}
 	} else {
