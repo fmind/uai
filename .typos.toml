@@ -1,11 +1,8 @@
 # Docs: https://github.com/crate-ci/typos/blob/master/docs/reference.md
 
 [files]
-# Scan hidden dirs (.agents/, .github/) while skipping Git internals.
 ignore-hidden = false
-extend-exclude = [
-  ".git/**",
-]
+extend-exclude = [".git/**"]
 
 [default]
 locale = "en-us"
@@ -16,5 +13,4 @@ extend-ignore-re = [
 ]
 
 [default.extend-words]
-# Tool names flagged by default dictionaries.
-arbitre = "arbitre"
+arbitre = "arbitre" # GitHub Actions linter (jdx/arbitre)

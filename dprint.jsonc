@@ -3,9 +3,9 @@
   // Docs: https://dprint.dev/config/
   "lineWidth": 120,
   "excludes": [
+    "**/*-lock.json",
     ".mise/locks/**",
-    "surfaces/claims/json/",
-    "surfaces/claims/*.md",
+    "surfaces/claims/**",
     "!surfaces/claims/CONTEXT.md",
     "manifest/testdata/schemas/"
   ],
