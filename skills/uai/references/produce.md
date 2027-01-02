@@ -26,6 +26,7 @@ cd <tool> && go mod tidy && go test ./...
 - **Root module boundary**: Keep `client.go` plus per-group `<group>.go` files importing only stdlib plus `github.com/fmind/uai` (`httpclient`, `auth`, `secrets`, `logx`) with zero `init()`, zero `os.Exit`, and zero `surfaces/` imports, validating SDK inputs with `uai.ValidateInput(in)` and keeping a single `const Version`.
 - **Grouped app wiring and thin `main.go`**: Keep `internal/app/app.go` slim and register each domain group in `internal/app/<group>.go` via `app.Group(...)` (sharing prefix, `AuthSpec`, and `ResponseMeta`), keeping `cmd/<tool>/main.go` to `var version = sdk.Version` and `surfaces.Main(a)` (or `surfaces.MainLocal`).
 - **Safe embeds**: Embed bundles via `//go:embed skills` and `//go:embed prompts` (never `all:`), rejecting dotfiles, symlinks, invisible Unicode, and plugin lifecycle hooks, and keeping skills focused on domain quirks instead of duplicating `<tool> schema`.
+- **Upstream API reference in `AGENTS.md`**: Record the upstream API documentation and OpenAPI/Swagger specification URLs in each adapter's `AGENTS.md` so agents can verify endpoints, schemas, and auth quirks directly without hunting.
 
 ## Define typed operations and contracts
 

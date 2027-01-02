@@ -17,7 +17,7 @@ import (
 	"github.com/fmind/uai"
 )
 
-var version = "0.4.0-dev"
+var version = "0.5.0-dev"
 
 func main() {
 	os.Exit(executeMain())
