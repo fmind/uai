@@ -50,12 +50,7 @@
         {
           "params": {},
           "reason": null,
-          "records": [
-            {
-              "key": "prompt_validated_and_rendered",
-              "value": true
-            }
-          ],
+          "records": [],
           "status": "implemented",
           "steps": [
             {
@@ -91,15 +86,22 @@
         {
           "params": {},
           "reason": null,
-          "records": [
-            {
-              "key": "archive_digest_deterministic",
-              "value": true
-            }
-          ],
+          "records": [],
           "status": "implemented",
           "steps": [
             {
+              "children": [
+                {
+                  "children": [
+                    {
+                      "status": "passed",
+                      "title": "reject: refuses path traversal and O_EXCL overwrite on skill exports"
+                    }
+                  ],
+                  "status": "passed",
+                  "title": "boundary: Secrets & Bundles"
+                }
+              ],
               "status": "passed",
               "title": "Load multi-file skill, build deterministic Discovery v0.2.0 archive, and export safely via os.Root"
             },
@@ -135,7 +137,7 @@
     "total": 3
   },
   "description": "Embedded single-skill bundles, parameterized prompt templates, and deterministic Agent Plugin and MCP Registry manifests.",
-  "schema_version": 2,
+  "schema_version": 5,
   "slug": "bundles",
   "title": "Skills, Prompts & Generated Manifests"
 }

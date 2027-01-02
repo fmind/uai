@@ -5,12 +5,7 @@
         {
           "params": {},
           "reason": null,
-          "records": [
-            {
-              "key": "dry_run_validated",
-              "value": true
-            }
-          ],
+          "records": [],
           "status": "implemented",
           "steps": [
             {
@@ -55,10 +50,6 @@
           "reason": null,
           "records": [
             {
-              "key": "projected_valid_against_output_schema",
-              "value": true
-            },
-            {
               "key": "download_bytes",
               "value": 8
             }
@@ -72,6 +63,16 @@
             {
               "status": "passed",
               "title": "Write binary download safely via os.Root and emit JSON receipt"
+            },
+            {
+              "children": [
+                {
+                  "status": "passed",
+                  "title": "accept: trims items at byte budget and clears next_cursor on truncation"
+                }
+              ],
+              "status": "passed",
+              "title": "entity: Page"
             }
           ]
         }
@@ -119,8 +120,24 @@
               "title": "Verify exact semantic exit code, HTTP status, and retryability for each code"
             },
             {
+              "children": [
+                {
+                  "status": "passed",
+                  "title": "accept: captures structured pointer and safe message"
+                }
+              ],
               "status": "passed",
-              "title": "Verify unknown error codes fail closed and private lookups hide existence"
+              "title": "entity: FieldError"
+            },
+            {
+              "children": [
+                {
+                  "status": "passed",
+                  "title": "reject: unknown error codes fail closed to runtime_error"
+                }
+              ],
+              "status": "passed",
+              "title": "entity: ErrorEnvelope"
             }
           ]
         }
@@ -199,23 +216,46 @@
         {
           "params": {},
           "reason": null,
-          "records": [
-            {
-              "key": "logx_redacted",
-              "value": true
-            },
-            {
-              "key": "ssrf_and_gzip_guarded",
-              "value": true
-            }
-          ],
+          "records": [],
           "status": "implemented",
           "steps": [
             {
+              "children": [
+                {
+                  "children": [
+                    {
+                      "status": "passed",
+                      "title": "accept: reads 0600 regular secret files without implicit stdin fallback"
+                    },
+                    {
+                      "status": "passed",
+                      "title": "reject: rejects wide-mode and symlinked secret files via O_NOFOLLOW"
+                    }
+                  ],
+                  "status": "passed",
+                  "title": "boundary: Secrets & Bundles"
+                }
+              ],
               "status": "passed",
               "title": "Enforce 0600 + O_NOFOLLOW secret files and explicit-only stdin"
             },
             {
+              "children": [
+                {
+                  "children": [
+                    {
+                      "status": "passed",
+                      "title": "accept: fetches bounded JSON from pinned upstream host"
+                    },
+                    {
+                      "status": "passed",
+                      "title": "reject: blocks private SSRF IPs, gzip decompression bombs, and long Retry-After waits"
+                    }
+                  ],
+                  "status": "passed",
+                  "title": "boundary: Upstream API"
+                }
+              ],
               "status": "passed",
               "title": "Enforce SSRF IP blocklist, bounded gzip decompression, and Retry-After cap in httpclient"
             }
@@ -287,7 +327,7 @@
     "total": 6
   },
   "description": "Canonical error taxonomy, reserved CLI namespaces, tri-schema compilation, response byte budgets, secrets, and SSRF-safe HTTP egress.",
-  "schema_version": 2,
+  "schema_version": 5,
   "slug": "core",
   "title": "Core Contract & Primitives"
 }

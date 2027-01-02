@@ -77,7 +77,7 @@ func TestSkillEmbedValidateAndExport(t *testing.T) {
 			}
 
 			// Export via os.Root with 0644 non-executable perms and O_EXCL collision protection.
-			dest := t.TempDir()
+			dest := c.TempDir()
 			written, err := b.Export(dest, false)
 			if err != nil || len(written) != 2 {
 				c.Fatalf("Export() = %v, %v", written, err)
@@ -86,13 +86,16 @@ func TestSkillEmbedValidateAndExport(t *testing.T) {
 			if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0o644) {
 				c.Fatalf("unexpected exported file mode: %v (err=%v)", info, err)
 			}
-			if _, err := b.Export(dest, false); err == nil {
-				c.Fatal("expected O_EXCL refusal on second export without --force")
-			}
-			if _, err := b.File("../escape"); err == nil {
-				c.Fatal("expected fs.ValidPath rejection on traversal")
-			}
-			c.Record("archive_digest_deterministic", true)
+			bndLocalFS.Verify(c,
+				claims.Reject("refuses path traversal and O_EXCL overwrite on skill exports", func() {
+					if _, eerr := b.Export(dest, false); eerr == nil {
+						c.Fatal("expected O_EXCL refusal on second export without --force")
+					}
+					if _, ferr := b.File("../escape"); ferr == nil {
+						c.Fatal("expected fs.ValidPath rejection on traversal")
+					}
+				}),
+			)
 		})
 
 		c.Step("Reject dotfiles, broken relative links, binary content, and invisible Unicode", func() {
@@ -202,7 +205,6 @@ func TestPromptValidateAndSafeRender(t *testing.T) {
 			if _, err := pr.Render(map[string]string{"dataset_id": "dvf-" + string(rune(0x202E))}); err == nil {
 				c.Fatal("expected invisible Unicode rejection")
 			}
-			c.Record("prompt_validated_and_rendered", true)
 		})
 
 		c.Step("Reject unknown operation references, dotfiles, and missing pattern examples", func() {

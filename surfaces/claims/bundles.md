@@ -8,11 +8,11 @@ Embedded single-skill bundles, parameterized prompt templates, and deterministic
 
 ## Overview
 
-| Status        | ID                                                                                                                                                                      | Title                                                                                                                | Source                                                            |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| [implemented] | [MANIFEST-GENERATED-ZERO-DRIFT](#manifest-generated-zero-drift-agent-plugin-and-mcp-registry-manifests-generate-deterministically-from-uaiapp-with-zero-security-drift) | Agent Plugin and MCP Registry manifests generate deterministically from uai.App with zero security drift             | [`claim_skills_prompts_test.go`](../claim_skills_prompts_test.go) |
-| [implemented] | [PROMPT-VALIDATE-AND-RENDER](#prompt-validate-and-render-prompts-validate-string-arguments-against-json-schema-and-render-safely-via-mapstringstring-texttemplate)      | Prompts validate string arguments against JSON Schema and render safely via map\[string\]string text/template        | [`claim_skills_prompts_test.go`](../claim_skills_prompts_test.go) |
-| [implemented] | [SKILL-EMBED-AND-EXPORT](#skill-embed-and-export-skills-embed-without-dotfiles-pass-yamlbudgetunicode-checks-build-v020-archives-and-export-safely-via-osroot)          | Skills embed without dotfiles, pass YAML/budget/Unicode checks, build v0.2.0 archives, and export safely via os.Root | [`claim_skills_prompts_test.go`](../claim_skills_prompts_test.go) |
+| Status | ID | Title | Source |
+| --- | --- | --- | --- |
+| [implemented] | [MANIFEST-GENERATED-ZERO-DRIFT](#manifest-generated-zero-drift-agent-plugin-and-mcp-registry-manifests-generate-deterministically-from-uaiapp-with-zero-security-drift) | Agent Plugin and MCP Registry manifests generate deterministically from uai.App with zero security drift | [`claim_skills_prompts_test.go`](../claim_skills_prompts_test.go) (`TestManifestDeterministicGeneration`) |
+| [implemented] | [PROMPT-VALIDATE-AND-RENDER](#prompt-validate-and-render-prompts-validate-string-arguments-against-json-schema-and-render-safely-via-mapstringstring-texttemplate) | Prompts validate string arguments against JSON Schema and render safely via map\[string\]string text/template | [`claim_skills_prompts_test.go`](../claim_skills_prompts_test.go) (`TestPromptValidateAndSafeRender`) |
+| [implemented] | [SKILL-EMBED-AND-EXPORT](#skill-embed-and-export-skills-embed-without-dotfiles-pass-yamlbudgetunicode-checks-build-v020-archives-and-export-safely-via-osroot) | Skills embed without dotfiles, pass YAML/budget/Unicode checks, build v0.2.0 archives, and export safely via os.Root | [`claim_skills_prompts_test.go`](../claim_skills_prompts_test.go) (`TestSkillEmbedValidateAndExport`) |
 
 ## MANIFEST-GENERATED-ZERO-DRIFT: Agent Plugin and MCP Registry manifests generate deterministically from uai.App with zero security drift
 
@@ -27,7 +27,11 @@ Records:
 
 - `manifests_generated`: `["plugin.json","mcp.json","server.json"]`
 
-Status: [implemented] | Source: [`claim_skills_prompts_test.go`](../claim_skills_prompts_test.go) | Tags: `manifest` `plugins` `security`
+Metadata:
+
+- Status: [implemented]
+- Source: [`claim_skills_prompts_test.go`](../claim_skills_prompts_test.go) (`TestManifestDeterministicGeneration`)
+- Tags: `manifest` `plugins` `security`
 
 ## PROMPT-VALIDATE-AND-RENDER: Prompts validate string arguments against JSON Schema and render safely via map\[string\]string text/template
 
@@ -38,11 +42,11 @@ Steps:
 - [x] Load, dry-render check against uai.App, and render with defaults and constraints
 - [x] Reject unknown operation references, dotfiles, and missing pattern examples
 
-Records:
+Metadata:
 
-- `prompt_validated_and_rendered`: `true`
-
-Status: [implemented] | Source: [`claim_skills_prompts_test.go`](../claim_skills_prompts_test.go) | Tags: `prompts` `schema` `security`
+- Status: [implemented]
+- Source: [`claim_skills_prompts_test.go`](../claim_skills_prompts_test.go) (`TestPromptValidateAndSafeRender`)
+- Tags: `prompts` `schema` `security`
 
 ## SKILL-EMBED-AND-EXPORT: Skills embed without dotfiles, pass YAML/budget/Unicode checks, build v0.2.0 archives, and export safely via os.Root
 
@@ -51,10 +55,13 @@ Enforces //go:embed skills (never all:), YAML v4 loader limits, fs.ValidPath, pe
 Steps:
 
 - [x] Load multi-file skill, build deterministic Discovery v0.2.0 archive, and export safely via os.Root
+  - [x] boundary: Secrets & Bundles
+    - [x] reject: refuses path traversal and O_EXCL overwrite on skill exports
 - [x] Reject dotfiles, broken relative links, binary content, and invisible Unicode
 
-Records:
+Metadata:
 
-- `archive_digest_deterministic`: `true`
-
-Status: [implemented] | Source: [`claim_skills_prompts_test.go`](../claim_skills_prompts_test.go) | Tags: `security` `skills`
+- Status: [implemented]
+- Source: [`claim_skills_prompts_test.go`](../claim_skills_prompts_test.go) (`TestSkillEmbedValidateAndExport`)
+- Tags: `security` `skills`
+- Diagrams: [System](diagrams/system.md)

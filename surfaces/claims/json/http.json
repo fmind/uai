@@ -5,21 +5,22 @@
         {
           "params": {},
           "reason": null,
-          "records": [
-            {
-              "key": "idempotency_principal_isolated",
-              "value": true
-            }
-          ],
+          "records": [],
           "status": "implemented",
           "steps": [
             {
+              "children": [
+                {
+                  "status": "passed",
+                  "title": "accept: serves OpenAPI 3.1.0, RFC 9727 catalog, and authenticated operations"
+                },
+                {
+                  "status": "passed",
+                  "title": "reject: rejects unauthenticated discovery, invalid Content-Type, negative max_bytes, and mismatched idempotency with RFC 9457 errors"
+                }
+              ],
               "status": "passed",
-              "title": "Verify pre-auth /health & Server Card vs auth-gated discovery (/openapi.json, RFC 9727, /llms.txt, v0.2.0 archive)"
-            },
-            {
-              "status": "passed",
-              "title": "Verify field masks, RateLimit headers, principal-scoped Idempotency-Key, and Content-Type 415"
+              "title": "boundary: Curated HTTP API"
             }
           ]
         }
@@ -46,17 +47,18 @@
         {
           "params": {},
           "reason": null,
-          "records": [
-            {
-              "key": "local_only_and_status_verified",
-              "value": true
-            }
-          ],
+          "records": [],
           "status": "implemented",
           "steps": [
             {
+              "children": [
+                {
+                  "status": "passed",
+                  "title": "reject: refuses LocalOnly apps from exposing network HTTP surfaces"
+                }
+              ],
               "status": "passed",
-              "title": "Refuse api-agent handler construction for LocalOnly apps"
+              "title": "boundary: Curated HTTP API"
             },
             {
               "status": "passed",
@@ -90,7 +92,7 @@
     "total": 2
   },
   "description": "Stdlib ServeMux + google/jsonschema-go OpenAPI 3.1.0 api-agent discovery stack, RFC 9457 Problem Details, and fail-closed LocalOnly guards.",
-  "schema_version": 2,
+  "schema_version": 5,
   "slug": "http",
   "title": "Curated HTTP Surface (api-agent)"
 }

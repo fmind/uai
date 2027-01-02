@@ -1,13 +1,75 @@
 {
   "counts": {
     "broken": 0,
-    "implemented": 15,
+    "implemented": 16,
     "skipped": 0,
     "todo": 0,
-    "total": 15
+    "total": 16
   },
+  "diagrams": [
+    {
+      "claims": 3,
+      "kinds": [
+        "entities"
+      ],
+      "markdown": "diagrams/core.md",
+      "slug": "core",
+      "title": "Core"
+    },
+    {
+      "claims": 1,
+      "kinds": [
+        "sequences"
+      ],
+      "markdown": "diagrams/http.md",
+      "slug": "http",
+      "title": "HTTP"
+    },
+    {
+      "claims": 1,
+      "kinds": [
+        "sequences"
+      ],
+      "markdown": "diagrams/mcp.md",
+      "slug": "mcp",
+      "title": "MCP"
+    },
+    {
+      "claims": 1,
+      "kinds": [
+        "packages"
+      ],
+      "markdown": "diagrams/packages.md",
+      "slug": "packages",
+      "title": "Packages"
+    },
+    {
+      "claims": 8,
+      "kinds": [
+        "boundaries"
+      ],
+      "markdown": "diagrams/system.md",
+      "slug": "system",
+      "title": "System"
+    }
+  ],
+  "diagrams_json": "json/diagrams.json",
   "markdown": true,
   "modules": [
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 1,
+        "skipped": 0,
+        "todo": 0,
+        "total": 1
+      },
+      "json": "json/architecture.json",
+      "markdown": "architecture.md",
+      "slug": "architecture",
+      "summary": "Multi-module acyclic package layers, strict dependency boundaries, and system context across root, surfaces, and cmd/uai.",
+      "title": "Workspace Architecture"
+    },
     {
       "counts": {
         "broken": 0,
@@ -80,8 +142,18 @@
     }
   ],
   "open_items": [],
-  "schema_version": 2,
+  "schema_version": 5,
   "tags": [
+    {
+      "counts": {
+        "broken": 0,
+        "implemented": 1,
+        "skipped": 0,
+        "todo": 0,
+        "total": 1
+      },
+      "tag": "architecture"
+    },
     {
       "counts": {
         "broken": 0,
@@ -95,10 +167,10 @@
     {
       "counts": {
         "broken": 0,
-        "implemented": 6,
+        "implemented": 7,
         "skipped": 0,
         "todo": 0,
-        "total": 6
+        "total": 7
       },
       "tag": "core"
     },
@@ -185,10 +257,10 @@
     {
       "counts": {
         "broken": 0,
-        "implemented": 10,
+        "implemented": 11,
         "skipped": 0,
         "todo": 0,
-        "total": 10
+        "total": 11
       },
       "tag": "security"
     },

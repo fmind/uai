@@ -7,10 +7,6 @@
           "reason": null,
           "records": [
             {
-              "key": "default_compact_json",
-              "value": true
-            },
-            {
               "key": "jsonl_items_streamed",
               "value": 3
             }
@@ -18,12 +14,14 @@
           "status": "implemented",
           "steps": [
             {
+              "children": [
+                {
+                  "status": "passed",
+                  "title": "accept: emits compact deterministic JSON and bounded NDJSON streams on stdout"
+                }
+              ],
               "status": "passed",
-              "title": "Emit compact deterministic JSON on stdout by default, plus --pretty and --format text"
-            },
-            {
-              "status": "passed",
-              "title": "Stream NDJSON with --jsonl --all-pages --max-pages and emit semantic error envelopes on stderr"
+              "title": "boundary: CLI"
             }
           ]
         }
@@ -49,12 +47,7 @@
         {
           "params": {},
           "reason": null,
-          "records": [
-            {
-              "key": "cli_safety_verified",
-              "value": true
-            }
-          ],
+          "records": [],
           "status": "implemented",
           "steps": [
             {
@@ -63,7 +56,37 @@
             },
             {
               "status": "passed",
-              "title": "Merge --input with flags, enforce destructive --yes/--dry-run, reject --secret-stdin + --input -, and ignore CWD config"
+              "title": "Merge --input JSON AST with explicit flags and hide irrelevant flags in --help"
+            },
+            {
+              "children": [
+                {
+                  "status": "passed",
+                  "title": "reject: blocks destructive writes without --yes, oversized/null --input, --secret-stdin with --input -, and YAML alias configs"
+                }
+              ],
+              "status": "passed",
+              "title": "boundary: CLI"
+            },
+            {
+              "children": [
+                {
+                  "status": "passed",
+                  "title": "accept: returns dry_run=true with planned actions"
+                }
+              ],
+              "status": "passed",
+              "title": "entity: DryRunResult"
+            },
+            {
+              "children": [
+                {
+                  "status": "passed",
+                  "title": "accept: describes destructive side effects safely before execution"
+                }
+              ],
+              "status": "passed",
+              "title": "entity: DryRunAction"
             }
           ]
         }
@@ -94,7 +117,7 @@
     "total": 2
   },
   "description": "Deterministic JSON stdout, NDJSON streaming, runtime schema introspection, input AST merging, dry-run safety, and non-hijackable config precedence.",
-  "schema_version": 2,
+  "schema_version": 5,
   "slug": "cli",
   "title": "Agent-First CLI Surface"
 }

@@ -1,0 +1,1204 @@
+{
+  "groups": [
+    {
+      "entities": [
+        {
+          "attributes": [
+            {
+              "name": "action",
+              "type": "string"
+            },
+            {
+              "name": "target",
+              "type": "string"
+            },
+            {
+              "name": "summary",
+              "type": "string"
+            },
+            {
+              "name": "impact",
+              "type": "string"
+            }
+          ],
+          "constraints": [
+            {
+              "fields": [
+                "action",
+                "target"
+              ],
+              "kind": "accept",
+              "label": "describes destructive side effects safely before execution"
+            }
+          ],
+          "description": "One planned side effect inside a dry-run preview",
+          "name": "DryRunAction",
+          "namespace": "github.com/fmind/uai",
+          "provenance": [
+            {
+              "claim_id": "CLI-SCHEMA-AND-INPUT",
+              "module_slug": "cli",
+              "source": {
+                "path": "claim_cli_test.go"
+              }
+            }
+          ]
+        },
+        {
+          "attributes": [
+            {
+              "name": "dry_run",
+              "type": "bool"
+            },
+            {
+              "name": "warnings",
+              "type": "string[]"
+            }
+          ],
+          "constraints": [
+            {
+              "fields": [
+                "dry_run"
+              ],
+              "kind": "accept",
+              "label": "returns dry_run=true with planned actions"
+            }
+          ],
+          "description": "Canonical dry-run preview envelope for mutating operations",
+          "name": "DryRunResult",
+          "namespace": "github.com/fmind/uai",
+          "provenance": [
+            {
+              "claim_id": "CLI-SCHEMA-AND-INPUT",
+              "module_slug": "cli",
+              "source": {
+                "path": "claim_cli_test.go"
+              }
+            }
+          ],
+          "relationships": [
+            {
+              "from": "DryRunResult",
+              "from_field": "planned_actions",
+              "label": "planned actions",
+              "many": true,
+              "to": "DryRunAction",
+              "to_namespace": "github.com/fmind/uai"
+            }
+          ]
+        },
+        {
+          "attributes": [
+            {
+              "name": "error_code",
+              "type": "string"
+            },
+            {
+              "name": "message",
+              "type": "string"
+            },
+            {
+              "name": "retryable",
+              "type": "bool"
+            },
+            {
+              "name": "hint",
+              "type": "string"
+            },
+            {
+              "name": "retry_after_ms",
+              "type": "int"
+            }
+          ],
+          "constraints": [
+            {
+              "fields": [
+                "error_code"
+              ],
+              "kind": "reject",
+              "label": "unknown error codes fail closed to runtime_error"
+            }
+          ],
+          "description": "Canonical wire error envelope shared across CLI, MCP, and HTTP",
+          "name": "ErrorEnvelope",
+          "namespace": "github.com/fmind/uai",
+          "provenance": [
+            {
+              "claim_id": "CORE-ERR-TAXONOMY",
+              "module_slug": "core",
+              "source": {
+                "path": "claim_core_test.go"
+              }
+            }
+          ],
+          "relationships": [
+            {
+              "from": "ErrorEnvelope",
+              "from_field": "field_errors",
+              "label": "field errors",
+              "many": true,
+              "to": "FieldError",
+              "to_namespace": "github.com/fmind/uai"
+            }
+          ]
+        },
+        {
+          "attributes": [
+            {
+              "name": "pointer",
+              "type": "string"
+            },
+            {
+              "name": "message",
+              "type": "string"
+            }
+          ],
+          "constraints": [
+            {
+              "fields": [
+                "message",
+                "pointer"
+              ],
+              "kind": "accept",
+              "label": "captures structured pointer and safe message"
+            }
+          ],
+          "description": "JSON Pointer validation failure without echoing untrusted values",
+          "name": "FieldError",
+          "namespace": "github.com/fmind/uai",
+          "provenance": [
+            {
+              "claim_id": "CORE-ERR-TAXONOMY",
+              "module_slug": "core",
+              "source": {
+                "path": "claim_core_test.go"
+              }
+            }
+          ]
+        },
+        {
+          "attributes": [
+            {
+              "name": "items",
+              "type": "string[]"
+            },
+            {
+              "name": "limit",
+              "type": "int"
+            },
+            {
+              "name": "truncated",
+              "type": "bool"
+            },
+            {
+              "name": "total",
+              "nullable": true,
+              "type": "int"
+            },
+            {
+              "name": "next_cursor",
+              "type": "string"
+            },
+            {
+              "name": "warnings",
+              "type": "string[]"
+            }
+          ],
+          "constraints": [
+            {
+              "fields": [
+                "items",
+                "next_cursor",
+                "truncated"
+              ],
+              "kind": "accept",
+              "label": "trims items at byte budget and clears next_cursor on truncation"
+            }
+          ],
+          "description": "Canonical byte-bounded paginated list envelope",
+          "name": "Page",
+          "namespace": "github.com/fmind/uai",
+          "provenance": [
+            {
+              "claim_id": "CORE-BYTES-AND-FIELDS",
+              "module_slug": "core",
+              "source": {
+                "path": "claim_core_test.go"
+              }
+            }
+          ]
+        }
+      ],
+      "kinds": [
+        "entities"
+      ],
+      "slug": "core",
+      "title": "Core"
+    },
+    {
+      "kinds": [
+        "sequences"
+      ],
+      "sequences": [
+        {
+          "messages": [
+            {
+              "from": "Agent",
+              "kind": "call",
+              "label": "GET /health",
+              "to": "UAI HTTP"
+            },
+            {
+              "from": "UAI HTTP",
+              "kind": "return",
+              "label": "200 application/json",
+              "to": "Agent"
+            },
+            {
+              "from": "Agent",
+              "kind": "call",
+              "label": "GET /.well-known/mcp/server-card.json",
+              "to": "UAI HTTP"
+            },
+            {
+              "from": "UAI HTTP",
+              "kind": "return",
+              "label": "200 application/mcp-server-card+json",
+              "to": "Agent"
+            },
+            {
+              "from": "Agent",
+              "kind": "call",
+              "label": "GET /openapi.json",
+              "status": "failed",
+              "to": "UAI HTTP"
+            },
+            {
+              "from": "UAI HTTP",
+              "kind": "return",
+              "label": "401 application/problem+json",
+              "status": "failed",
+              "to": "Agent"
+            },
+            {
+              "from": "Agent",
+              "kind": "call",
+              "label": "GET /openapi.json",
+              "to": "UAI HTTP"
+            },
+            {
+              "from": "UAI HTTP",
+              "kind": "return",
+              "label": "200 application/openapi+json",
+              "to": "Agent"
+            },
+            {
+              "from": "Agent",
+              "kind": "call",
+              "label": "GET /v1/datasets",
+              "to": "UAI HTTP"
+            },
+            {
+              "from": "UAI HTTP",
+              "kind": "return",
+              "label": "200 application/json",
+              "to": "Agent"
+            }
+          ],
+          "provenance": [
+            {
+              "claim_id": "HTTP-AGENT-DISCOVERY",
+              "module_slug": "http",
+              "source": {
+                "path": "claim_http_test.go"
+              }
+            }
+          ],
+          "title": "Agent HTTP discovery and invocation"
+        }
+      ],
+      "slug": "http",
+      "title": "HTTP"
+    },
+    {
+      "kinds": [
+        "sequences"
+      ],
+      "sequences": [
+        {
+          "messages": [
+            {
+              "from": "MCP Client",
+              "kind": "call",
+              "label": "GET /mcp",
+              "status": "failed",
+              "to": "UAI MCP"
+            },
+            {
+              "from": "UAI MCP",
+              "kind": "return",
+              "label": "405 text/plain",
+              "status": "failed",
+              "to": "MCP Client"
+            },
+            {
+              "from": "MCP Client",
+              "kind": "call",
+              "label": "MCP server/discover",
+              "to": "UAI MCP"
+            },
+            {
+              "from": "UAI MCP",
+              "kind": "return",
+              "label": "200 application/json",
+              "to": "MCP Client"
+            },
+            {
+              "from": "MCP Client",
+              "kind": "call",
+              "label": "MCP tools/call",
+              "to": "UAI MCP"
+            },
+            {
+              "from": "UAI MCP",
+              "kind": "return",
+              "label": "200 application/json",
+              "to": "MCP Client"
+            }
+          ],
+          "provenance": [
+            {
+              "claim_id": "MCP-TRANSPORTS-AND-MODES",
+              "module_slug": "mcp",
+              "source": {
+                "path": "claim_mcp_test.go"
+              }
+            }
+          ],
+          "title": "Stateless MCP Streamable HTTP flow"
+        }
+      ],
+      "slug": "mcp",
+      "title": "MCP"
+    },
+    {
+      "kinds": [
+        "packages"
+      ],
+      "packages": [
+        {
+          "direct_edges": [
+            {
+              "from": "surfaces/examples/local",
+              "to": "."
+            },
+            {
+              "from": "surfaces/examples/local",
+              "to": "surfaces"
+            },
+            {
+              "from": "surfaces/examples/portal",
+              "to": "."
+            },
+            {
+              "from": "surfaces/examples/portal",
+              "to": "auth"
+            },
+            {
+              "from": "surfaces/examples/portal",
+              "to": "httpclient"
+            },
+            {
+              "from": "surfaces/examples/portal",
+              "to": "surfaces"
+            },
+            {
+              "from": "surfaces/examples/quickstart",
+              "to": "."
+            },
+            {
+              "from": "surfaces/examples/quickstart",
+              "to": "surfaces"
+            },
+            {
+              "from": "surfaces/uaitest",
+              "to": "."
+            },
+            {
+              "from": "surfaces/uaitest",
+              "to": "manifest"
+            },
+            {
+              "from": "surfaces/uaitest",
+              "to": "surfaces"
+            },
+            {
+              "from": "surfaces/uaitest",
+              "to": "surfaces/cli"
+            },
+            {
+              "from": "surfaces/uaitest",
+              "to": "surfaces/httpapi"
+            },
+            {
+              "from": "surfaces/uaitest",
+              "to": "surfaces/mcp"
+            },
+            {
+              "from": "cmd/uai",
+              "to": "."
+            },
+            {
+              "from": "cmd/uai",
+              "to": "httpclient"
+            },
+            {
+              "from": "cmd/uai",
+              "to": "internal/safefs"
+            },
+            {
+              "from": "cmd/uai",
+              "to": "internal/safeyaml"
+            },
+            {
+              "from": "cmd/uai",
+              "to": "manifest"
+            },
+            {
+              "from": "cmd/uai",
+              "to": "prompt"
+            },
+            {
+              "from": "cmd/uai",
+              "to": "skill"
+            },
+            {
+              "from": "cmd/uai",
+              "to": "surfaces/httpsec"
+            },
+            {
+              "from": "surfaces",
+              "to": "."
+            },
+            {
+              "from": "surfaces",
+              "to": "auth"
+            },
+            {
+              "from": "surfaces",
+              "to": "surfaces/cli"
+            },
+            {
+              "from": "surfaces",
+              "to": "surfaces/httpapi"
+            },
+            {
+              "from": "surfaces",
+              "to": "surfaces/httpsec"
+            },
+            {
+              "from": "surfaces",
+              "to": "surfaces/mcp"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "."
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "internal/safefs"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "internal/safeyaml"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "logx"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "manifest"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "prompt"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "secrets"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "skill"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "surfaces/httpsec"
+            },
+            {
+              "from": "surfaces/httpapi",
+              "to": "."
+            },
+            {
+              "from": "surfaces/httpapi",
+              "to": "logx"
+            },
+            {
+              "from": "surfaces/httpapi",
+              "to": "prompt"
+            },
+            {
+              "from": "surfaces/httpapi",
+              "to": "skill"
+            },
+            {
+              "from": "surfaces/httpapi",
+              "to": "surfaces/httpsec"
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "."
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "logx"
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "manifest"
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "prompt"
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "skill"
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "surfaces/httpsec"
+            },
+            {
+              "from": "auth",
+              "to": "."
+            },
+            {
+              "from": "auth",
+              "to": "httpclient"
+            },
+            {
+              "from": "auth",
+              "to": "internal/safefs"
+            },
+            {
+              "from": "auth",
+              "to": "logx"
+            },
+            {
+              "from": "skill",
+              "to": "."
+            },
+            {
+              "from": "skill",
+              "to": "internal/safefs"
+            },
+            {
+              "from": "skill",
+              "to": "internal/safeyaml"
+            },
+            {
+              "from": "surfaces/httpsec",
+              "to": "."
+            },
+            {
+              "from": "surfaces/httpsec",
+              "to": "httpclient"
+            },
+            {
+              "from": "httpclient",
+              "to": "."
+            },
+            {
+              "from": "internal/safefs",
+              "to": "."
+            },
+            {
+              "from": "manifest",
+              "to": "."
+            },
+            {
+              "from": "prompt",
+              "to": "."
+            },
+            {
+              "from": "prompt",
+              "to": "internal/safeyaml"
+            },
+            {
+              "from": "secrets",
+              "to": "."
+            },
+            {
+              "from": "secrets",
+              "to": "logx"
+            }
+          ],
+          "external_deps": [
+            {
+              "from": "surfaces/uaitest",
+              "to": "github.com/modelcontextprotocol/go-sdk/mcp"
+            },
+            {
+              "from": "cmd/uai",
+              "to": "github.com/modelcontextprotocol/go-sdk/mcp"
+            },
+            {
+              "from": "cmd/uai",
+              "to": "github.com/urfave/cli/v3"
+            },
+            {
+              "from": "surfaces",
+              "to": "github.com/urfave/cli/v3"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "github.com/google/jsonschema-go/jsonschema"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "github.com/urfave/cli/v3"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "golang.org/x/term"
+            },
+            {
+              "from": "surfaces/httpapi",
+              "to": "github.com/google/jsonschema-go/jsonschema"
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "github.com/google/jsonschema-go/jsonschema"
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "github.com/modelcontextprotocol/go-sdk/auth"
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "github.com/modelcontextprotocol/go-sdk/jsonrpc"
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "github.com/modelcontextprotocol/go-sdk/mcp"
+            },
+            {
+              "from": "surfaces/httpsec",
+              "to": "github.com/golang-jwt/jwt/v5"
+            },
+            {
+              "from": "prompt",
+              "to": "github.com/google/jsonschema-go/jsonschema"
+            },
+            {
+              "from": ".",
+              "to": "github.com/google/jsonschema-go/jsonschema"
+            },
+            {
+              "from": "internal/safeyaml",
+              "to": "go.yaml.in/yaml/v4"
+            },
+            {
+              "from": "internal/safeyaml",
+              "to": "go.yaml.in/yaml/v4/plugin/aliasdata"
+            },
+            {
+              "from": "internal/safeyaml",
+              "to": "go.yaml.in/yaml/v4/plugin/loaderlimits"
+            }
+          ],
+          "packages": [
+            {
+              "description": "Command local demonstrates a non-HTTP, closed-world UAI adapter wrapping a local os.Root-confined JSON note store with LocalReadOnly, LocalMutating, and DryRun preview (<tool>_dry_run in MCP).",
+              "layer": 5,
+              "layer_name": "Conformance & Examples",
+              "path": "surfaces/examples/local"
+            },
+            {
+              "description": "Command portal demonstrates a LocalOnly UAI adapter wrapping a private JSON web portal (modeled after an URSSAF-style declarations & attestations portal) without browser computer use: human authenticates once via `auth login --cookie-stdin`, sessions persist 0600 via os.Root, reads call private JSON XHR endpoints directly over SSRF-pinned httpclient with CookieJar, PDF attestations... [truncated]",
+              "layer": 5,
+              "layer_name": "Conformance & Examples",
+              "path": "surfaces/examples/portal"
+            },
+            {
+              "description": "Command quickstart is a minimal UAI adapter projecting one typed Go operation across CLI, MCP (stdio + stateless Streamable HTTP), curated HTTP api-agent (OpenAPI 3.1.0, /llms.txt, .well-known), and embedded Skills.",
+              "layer": 5,
+              "layer_name": "Conformance & Examples",
+              "path": "surfaces/examples/quickstart"
+            },
+            {
+              "description": "Package uaitest provides reusable black-box conformance helpers for downstream UAI repositories, verifying pure Go SDK isolation, CLI contracts, live MCP 2026-07-28 and 2025-11-25 client matrices, curated api-agent discovery, and zero-drift manifests with minimal test boilerplate.",
+              "layer": 5,
+              "layer_name": "Conformance & Examples",
+              "path": "surfaces/uaitest"
+            },
+            {
+              "description": "Command uai scaffolds ready-to-run Universal Agent Interface (UAI) projects targeting Go SDK, CLI, MCP, HTTP api-agent, HTTP api-native, UTCP, Agent Skills, Prompts, and Agent Plugins 1.1.0.",
+              "layer": 4,
+              "layer_name": "Composition & CLI Tool",
+              "path": "cmd/uai"
+            },
+            {
+              "description": "Package surfaces composes UAI's out-of-the-box surface stack (agent-first CLI, MCP stdio/stateless HTTP, curated HTTP api-agent, and optional local auth session management) while keeping core uai free of transport bloat.",
+              "layer": 4,
+              "layer_name": "Composition & CLI Tool",
+              "path": "surfaces"
+            },
+            {
+              "description": "Package cli owns the unified urfave/cli/v3 binary entrypoint, signal and semantic exit-code mapping, safe XDG configuration loading (never implicit CWD), the pluggable Surface registry with parent-group command merging, and the built-in agent-first CLI domain, schema, manifest, skill, and prompt groups.",
+              "layer": 3,
+              "layer_name": "Protocol Surfaces",
+              "path": "surfaces/cli"
+            },
+            {
+              "description": "Package httpapi implements UAI's curated agent HTTP surface directly on Go stdlib net/http.ServeMux and google/jsonschema-go (OpenAPI 3.1.0, RFC 9457 Problem Details, /llms.txt, .well-known discovery, and pluggable HTTPMount) with zero urfave/cli/v3 dependency.",
+              "layer": 3,
+              "layer_name": "Protocol Surfaces",
+              "path": "surfaces/httpapi"
+            },
+            {
+              "description": "Package mcp projects a uai.App into a standards-compliant Model Context Protocol (MCP) server using github.com/modelcontextprotocol/go-sdk, tracking MCP 2026-07-28 alongside 2025-11-25 negotiation across stdio and Streamable HTTP modes with zero urfave/cli/v3 dependency.",
+              "layer": 3,
+              "layer_name": "Protocol Surfaces",
+              "path": "surfaces/mcp"
+            },
+            {
+              "description": "Package auth provides SSRF-pinned outbound authentication primitives for UAI adapters: OAuth2 client_credentials, OAuth2 Authorization Code with PKCE S256 and refresh tokens, and os.Root-confined 0600 local session storage for both official OAuth2 APIs and single-user local web portal sessions.",
+              "layer": 2,
+              "layer_name": "Auth, Skills & HTTP Security",
+              "path": "auth"
+            },
+            {
+              "description": "Package skill loads, validates, serves, archives, and safely exports an embedded Agent Skills bundle (skills/<slug>/SKILL.md + references/assets/scripts) following agentskills.io and Agent Skills Discovery RFC v0.2.0.",
+              "layer": 2,
+              "layer_name": "Auth, Skills & HTTP Security",
+              "path": "skill"
+            },
+            {
+              "description": "Package httpsec provides shared fail-closed HTTP security middlewares, unified OAuth 2.1 JWT/JWKS authentication, and shared ServerConfig used across mcp, httpapi, and custom UAI protocol surfaces.",
+              "layer": 2,
+              "layer_name": "Auth, Skills & HTTP Security",
+              "path": "surfaces/httpsec"
+            },
+            {
+              "description": "Package httpclient provides an SSRF-hardened net/http client with explicit timeouts, Proxy: nil default, TLS 1.2+, connect-time IP pinning, manual same-origin redirect validation, bounded decompression, and capped retries.",
+              "layer": 1,
+              "layer_name": "Runtime & Manifest Primitives",
+              "path": "httpclient"
+            },
+            {
+              "description": "Package safefs provides shared os.Root-confined, symlink-safe atomic file writes and bounded reads used across UAI core, skill export, CLI manifests, and cmd/uai scaffolding/verification.",
+              "layer": 1,
+              "layer_name": "Runtime & Manifest Primitives",
+              "path": "internal/safefs"
+            },
+            {
+              "description": "Package manifest deterministically generates and validates Agent Plugins 1.1.0 (plugin.json, mcp.json) and MCP Registry (server.json) manifests directly from uai.App.",
+              "layer": 1,
+              "layer_name": "Runtime & Manifest Primitives",
+              "path": "manifest"
+            },
+            {
+              "description": "Package prompt loads, validates, and safely renders embedded prompts/*.md templates over map[string]string data with JSON Schema 2020-12 validation.",
+              "layer": 1,
+              "layer_name": "Runtime & Manifest Primitives",
+              "path": "prompt"
+            },
+            {
+              "description": "Package secrets resolves credentials safely from environment variables, TOCTOU-checked 0600 XDG secret files, pluggable SecretProvider hooks, or explicit opt-in stdin flags — never from CLI flags or implicit stdin.",
+              "layer": 1,
+              "layer_name": "Runtime & Manifest Primitives",
+              "path": "secrets"
+            },
+            {
+              "description": "Package uai provides the core contract primitives for Universal Agent Interfaces (UAI): a lean Go framework for wrapping external APIs and tools once and projecting them across a Go SDK, agent-first CLI, MCP server, dual HTTP API, Agent Skill, Prompt library, and Agent Plugin.",
+              "layer": 0,
+              "layer_name": "Core Contract",
+              "path": "."
+            },
+            {
+              "description": "Package safeyaml provides hardened go.yaml.in/yaml/v4 parsing enforcing depth limits, disabled aliases, single-document streams, unique mapping keys, and total node caps.",
+              "layer": 0,
+              "layer_name": "Core Contract",
+              "path": "internal/safeyaml"
+            },
+            {
+              "description": "Package logx provides stderr-only log/slog handlers with mandatory recursive redaction of sensitive attribute keys, URL credentials/queries, and registered secret values.",
+              "layer": 0,
+              "layer_name": "Core Contract",
+              "path": "logx"
+            }
+          ],
+          "policies": [
+            "forbid deps . -> go.yaml.in/yaml/v4/...",
+            "forbid external in logx",
+            "forbid surfaces/httpapi -> surfaces/mcp",
+            "scoped external dependencies",
+            "strict acyclic layers"
+          ],
+          "provenance": [
+            {
+              "claim_id": "ARCH-WORKSPACE-DAG",
+              "module_slug": "architecture",
+              "source": {
+                "path": "claim_architecture_test.go"
+              }
+            }
+          ],
+          "reduced_edges": [
+            {
+              "from": "surfaces/examples/local",
+              "to": "surfaces"
+            },
+            {
+              "from": "surfaces/examples/portal",
+              "to": "surfaces"
+            },
+            {
+              "from": "surfaces/examples/quickstart",
+              "to": "surfaces"
+            },
+            {
+              "from": "surfaces/uaitest",
+              "to": "surfaces"
+            },
+            {
+              "from": "cmd/uai",
+              "to": "manifest"
+            },
+            {
+              "from": "cmd/uai",
+              "to": "prompt"
+            },
+            {
+              "from": "cmd/uai",
+              "to": "skill"
+            },
+            {
+              "from": "cmd/uai",
+              "to": "surfaces/httpsec"
+            },
+            {
+              "from": "surfaces",
+              "to": "auth"
+            },
+            {
+              "from": "surfaces",
+              "to": "surfaces/cli"
+            },
+            {
+              "from": "surfaces",
+              "to": "surfaces/httpapi"
+            },
+            {
+              "from": "surfaces",
+              "to": "surfaces/mcp"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "manifest"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "prompt"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "secrets"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "skill"
+            },
+            {
+              "from": "surfaces/cli",
+              "to": "surfaces/httpsec"
+            },
+            {
+              "from": "surfaces/httpapi",
+              "to": "logx"
+            },
+            {
+              "from": "surfaces/httpapi",
+              "to": "prompt"
+            },
+            {
+              "from": "surfaces/httpapi",
+              "to": "skill"
+            },
+            {
+              "from": "surfaces/httpapi",
+              "to": "surfaces/httpsec"
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "logx"
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "manifest"
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "prompt"
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "skill"
+            },
+            {
+              "from": "surfaces/mcp",
+              "to": "surfaces/httpsec"
+            },
+            {
+              "from": "auth",
+              "to": "httpclient"
+            },
+            {
+              "from": "auth",
+              "to": "internal/safefs"
+            },
+            {
+              "from": "auth",
+              "to": "logx"
+            },
+            {
+              "from": "skill",
+              "to": "internal/safefs"
+            },
+            {
+              "from": "skill",
+              "to": "internal/safeyaml"
+            },
+            {
+              "from": "surfaces/httpsec",
+              "to": "httpclient"
+            },
+            {
+              "from": "httpclient",
+              "to": "."
+            },
+            {
+              "from": "internal/safefs",
+              "to": "."
+            },
+            {
+              "from": "manifest",
+              "to": "."
+            },
+            {
+              "from": "prompt",
+              "to": "."
+            },
+            {
+              "from": "prompt",
+              "to": "internal/safeyaml"
+            },
+            {
+              "from": "secrets",
+              "to": "."
+            },
+            {
+              "from": "secrets",
+              "to": "logx"
+            }
+          ],
+          "skipped_dirs": [
+            "tools"
+          ],
+          "title": "UAI Multi-Module Package Architecture"
+        }
+      ],
+      "slug": "packages",
+      "title": "Packages"
+    },
+    {
+      "boundaries": [
+        {
+          "kind": "inbound",
+          "name": "CLI",
+          "peer": "Agent / Shell",
+          "provenance": [
+            {
+              "claim_id": "CLI-JSON-AND-STREAMS",
+              "module_slug": "cli",
+              "source": {
+                "path": "claim_cli_test.go"
+              }
+            },
+            {
+              "claim_id": "CLI-SCHEMA-AND-INPUT",
+              "module_slug": "cli",
+              "source": {
+                "path": "claim_cli_test.go"
+              }
+            }
+          ],
+          "rules": [
+            {
+              "kind": "accept",
+              "label": "emits compact deterministic JSON and bounded NDJSON streams on stdout"
+            },
+            {
+              "kind": "reject",
+              "label": "blocks destructive writes without --yes, oversized/null --input, --secret-stdin with --input -, and YAML alias configs"
+            }
+          ],
+          "transport": "CLI"
+        },
+        {
+          "kind": "inbound",
+          "name": "Curated HTTP API",
+          "peer": "HTTP Agent / Client",
+          "provenance": [
+            {
+              "claim_id": "HTTP-AGENT-DISCOVERY",
+              "module_slug": "http",
+              "source": {
+                "path": "claim_http_test.go"
+              }
+            },
+            {
+              "claim_id": "HTTP-LOCAL-ONLY-AND-STATUS",
+              "module_slug": "http",
+              "source": {
+                "path": "claim_http_test.go"
+              }
+            }
+          ],
+          "rules": [
+            {
+              "kind": "accept",
+              "label": "serves OpenAPI 3.1.0, RFC 9727 catalog, and authenticated operations"
+            },
+            {
+              "kind": "reject",
+              "label": "refuses LocalOnly apps from exposing network HTTP surfaces"
+            },
+            {
+              "kind": "reject",
+              "label": "rejects unauthenticated discovery, invalid Content-Type, negative max_bytes, and mismatched idempotency with RFC 9457 errors"
+            }
+          ],
+          "transport": "HTTP / OpenAPI 3.1"
+        },
+        {
+          "kind": "inbound",
+          "name": "MCP Server",
+          "peer": "MCP Client",
+          "provenance": [
+            {
+              "claim_id": "MCP-SECURITY-AND-OUTPUT",
+              "module_slug": "mcp",
+              "source": {
+                "path": "claim_mcp_test.go"
+              }
+            },
+            {
+              "claim_id": "MCP-TRANSPORTS-AND-MODES",
+              "module_slug": "mcp",
+              "source": {
+                "path": "claim_mcp_test.go"
+              }
+            }
+          ],
+          "rules": [
+            {
+              "kind": "accept",
+              "label": "serves stateless-json and streamable-sse MCP (2026-07-28 and 2025-11-25)"
+            },
+            {
+              "kind": "reject",
+              "label": "enforces OAuth 2.1 RS checks, Host/Origin guards, and read-only mutation gates"
+            },
+            {
+              "kind": "reject",
+              "label": "rejects stateful mode and non-loopback LocalOnly HTTP binds"
+            }
+          ],
+          "transport": "stdio / Streamable HTTP"
+        },
+        {
+          "kind": "outbound",
+          "name": "Upstream API",
+          "peer": "External Service",
+          "provenance": [
+            {
+              "claim_id": "CORE-SECRETS-AND-HTTP",
+              "module_slug": "core",
+              "source": {
+                "path": "claim_core_test.go"
+              }
+            }
+          ],
+          "rules": [
+            {
+              "kind": "accept",
+              "label": "fetches bounded JSON from pinned upstream host"
+            },
+            {
+              "kind": "reject",
+              "label": "blocks private SSRF IPs, gzip decompression bombs, and long Retry-After waits"
+            }
+          ],
+          "transport": "HTTPS (SSRF-pinned)"
+        },
+        {
+          "kind": "store",
+          "name": "Secrets & Bundles",
+          "peer": "Local Filesystem",
+          "provenance": [
+            {
+              "claim_id": "SKILL-EMBED-AND-EXPORT",
+              "module_slug": "bundles",
+              "source": {
+                "path": "claim_skills_prompts_test.go"
+              }
+            },
+            {
+              "claim_id": "CORE-SECRETS-AND-HTTP",
+              "module_slug": "core",
+              "source": {
+                "path": "claim_core_test.go"
+              }
+            }
+          ],
+          "rules": [
+            {
+              "kind": "accept",
+              "label": "reads 0600 regular secret files without implicit stdin fallback"
+            },
+            {
+              "kind": "reject",
+              "label": "refuses path traversal and O_EXCL overwrite on skill exports"
+            },
+            {
+              "kind": "reject",
+              "label": "rejects wide-mode and symlinked secret files via O_NOFOLLOW"
+            }
+          ],
+          "transport": "os.Root / 0600"
+        }
+      ],
+      "kinds": [
+        "boundaries"
+      ],
+      "slug": "system",
+      "system": "uai",
+      "title": "System"
+    }
+  ],
+  "schema_version": 5
+}

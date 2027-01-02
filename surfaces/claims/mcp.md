@@ -8,10 +8,10 @@ Official modelcontextprotocol/go-sdk projection across stdio and Streamable HTTP
 
 ## Overview
 
-| Status        | ID                                                                                                                                                                            | Title                                                                                                                      | Source                                      |
-| ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
-| [implemented] | [MCP-SECURITY-AND-OUTPUT](#mcp-security-and-output-mcp-enforces-hostoriginget-guards-oauth-21-rs-checks-mutation-dispatch-gates-and-outputschema-validation)                  | MCP enforces Host/Origin/GET guards, OAuth 2.1 RS checks, mutation dispatch gates, and outputSchema validation             | [`claim_mcp_test.go`](../claim_mcp_test.go) |
-| [implemented] | [MCP-TRANSPORTS-AND-MODES](#mcp-transports-and-modes-mcp-supports-stdio-stateless-json-streamable-sse-and-opt-in-principal-bound-stateful-http-without-legacy-2024-11-05-sse) | MCP supports stdio, stateless-json, streamable-sse, and opt-in principal-bound stateful HTTP without legacy 2024-11-05 SSE | [`claim_mcp_test.go`](../claim_mcp_test.go) |
+| Status | ID | Title | Source |
+| --- | --- | --- | --- |
+| [implemented] | [MCP-SECURITY-AND-OUTPUT](#mcp-security-and-output-mcp-enforces-hostoriginget-guards-oauth-21-rs-checks-mutation-dispatch-gates-and-outputschema-validation) | MCP enforces Host/Origin/GET guards, OAuth 2.1 RS checks, mutation dispatch gates, and outputSchema validation | [`claim_mcp_test.go`](../claim_mcp_test.go) (`TestMCPSecurityAndStructuredOutputs`) |
+| [implemented] | [MCP-TRANSPORTS-AND-MODES](#mcp-transports-and-modes-mcp-supports-stdio-stateless-json-streamable-sse-and-opt-in-principal-bound-stateful-http-without-legacy-2024-11-05-sse) | MCP supports stdio, stateless-json, streamable-sse, and opt-in principal-bound stateful HTTP without legacy 2024-11-05 SSE | [`claim_mcp_test.go`](../claim_mcp_test.go) (`TestMCPTransportsAndHTTPModes`) |
 
 ## MCP-SECURITY-AND-OUTPUT: MCP enforces Host/Origin/GET guards, OAuth 2.1 RS checks, mutation dispatch gates, and outputSchema validation
 
@@ -20,13 +20,15 @@ Remote HTTP MCP enforces Host/Origin/Sec-Fetch-Site (including GET), pinned JWT 
 Steps:
 
 - [x] Verify read-only default blocks mutating tool in list and call, skill:// resources, prompts, and Server Card
-- [x] Enforce OAuth 2.1 RS alg/iss/aud/scope checks, non-loopback bind gate, and Host/Origin defense
+- [x] boundary: MCP Server
+  - [x] reject: enforces OAuth 2.1 RS checks, Host/Origin guards, and read-only mutation gates
 
-Records:
+Metadata:
 
-- `oauth_rs_and_guards_verified`: `true`
-
-Status: [implemented] | Source: [`claim_mcp_test.go`](../claim_mcp_test.go) | Tags: `mcp` `schema` `security`
+- Status: [implemented]
+- Source: [`claim_mcp_test.go`](../claim_mcp_test.go) (`TestMCPSecurityAndStructuredOutputs`)
+- Tags: `mcp` `schema` `security`
+- Diagrams: [System](diagrams/system.md)
 
 ## MCP-TRANSPORTS-AND-MODES: MCP supports stdio, stateless-json, streamable-sse, and opt-in principal-bound stateful HTTP without legacy 2024-11-05 SSE
 
@@ -34,14 +36,17 @@ Live client conformance tests verify 2026-07-28 (server/discover, Mcp-Method/Mcp
 
 Steps:
 
-- [x] Verify live MCP client over stateless-json HTTP (2026-07-28 & 2025-11-25) and 405 on GET
-- [x] Verify live MCP client over streamable-sse HTTP (2026-07-28 & 2025-11-25) with cleared short WriteTimeout
-- [x] Reject unsupported stateful mode and enforce LocalOnly non-loopback bind guard
+- [x] boundary: MCP Server
+  - [x] accept: serves stateless-json and streamable-sse MCP (2026-07-28 and 2025-11-25)
+  - [x] reject: rejects stateful mode and non-loopback LocalOnly HTTP binds
 
 Records:
 
 - `stateless_json_versions_verified`: `["2026-07-28","2025-11-25"]`
-- `streamable_sse_verified`: `true`
-- `stateless_only_and_local_guard`: `true`
 
-Status: [implemented] | Source: [`claim_mcp_test.go`](../claim_mcp_test.go) | Tags: `mcp` `protocol`
+Metadata:
+
+- Status: [implemented]
+- Source: [`claim_mcp_test.go`](../claim_mcp_test.go) (`TestMCPTransportsAndHTTPModes`)
+- Tags: `mcp` `protocol`
+- Diagrams: [MCP](diagrams/mcp.md), [System](diagrams/system.md)

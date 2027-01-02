@@ -1,6 +1,6 @@
 # Claims Context
 
-Context for `go-claims` living specifications (preserved across `generate` pruning).
+Universal Agent Interface (UAI) wraps external APIs and local tools once in typed Go and projects them across a pure Go SDK, agent-first CLI, stateless MCP server, curated HTTP API, Skills, Prompts, and Agent Plugins.
 
 Per-claim executable reports live in [README.md](README.md).
 

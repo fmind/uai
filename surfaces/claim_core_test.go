@@ -93,19 +93,29 @@ func TestCoreErrorTaxonomy(t *testing.T) {
 			c.Record("contract_version", uai.ContractVersion)
 		})
 
-		c.Step("Verify unknown error codes fail closed and private lookups hide existence", func() {
-			unknown := uai.ErrorCode("unknown_code")
-			if unknown.Valid() || unknown.ExitCode() != uai.ExitRuntime || unknown.HTTPStatus() != http.StatusInternalServerError || unknown.Retryable() {
-				c.Fatal("unknown code did not fail closed")
-			}
-			hidden := uai.NormalizePrivateLookup(uai.ForbiddenError("tenant B owns id-99"), true)
-			if hidden.Code != uai.CodeNotFound || strings.Contains(hidden.Message, "tenant B") {
-				c.Fatalf("expected non-enumerating not_found, got %+v", hidden)
-			}
-			if dl := uai.NormalizeError(context.DeadlineExceeded); dl.Code != uai.CodeTimeout {
-				c.Fatalf("expected timeout code, got %+v", dl)
-			}
-		})
+		entFieldError.Verify(c,
+			claims.Constrain(claims.Accept("captures structured pointer and safe message", func() {
+				err := uai.UsageError("invalid input", uai.FieldError{Pointer: "/q", Message: "required"})
+				if len(err.FieldErrors) != 1 || err.FieldErrors[0].Pointer != "/q" {
+					c.Fatalf("unexpected field errors: %+v", err.FieldErrors)
+				}
+			}), "pointer", "message"),
+		)
+		entErrorEnvelope.Verify(c,
+			claims.Constrain(claims.Reject("unknown error codes fail closed to runtime_error", func() {
+				unknown := uai.ErrorCode("unknown_code")
+				if unknown.Valid() || unknown.ExitCode() != uai.ExitRuntime || unknown.HTTPStatus() != http.StatusInternalServerError || unknown.Retryable() {
+					c.Fatal("unknown code did not fail closed")
+				}
+				hidden := uai.NormalizePrivateLookup(uai.ForbiddenError("tenant B owns id-99"), true)
+				if hidden.Code != uai.CodeNotFound || strings.Contains(hidden.Message, "tenant B") {
+					c.Fatalf("expected non-enumerating not_found, got %+v", hidden)
+				}
+				if dl := uai.NormalizeError(context.DeadlineExceeded); dl.Code != uai.CodeTimeout {
+					c.Fatalf("expected timeout code, got %+v", dl)
+				}
+			}), "error_code"),
+		)
 	})
 }
 
@@ -254,7 +264,7 @@ func TestCoreTriSchemaCompiler(t *testing.T) {
 				c.Fatal(err)
 			}
 			op, _ := app.Operation("records.get")
-			got, err := op.Invoke(t.Context(), map[string]any{"snowflake": exactSnowflake}, uai.InvokeOptions{MaxResponseBytes: 128 << 10})
+			got, err := op.Invoke(c.Context(), map[string]any{"snowflake": exactSnowflake}, uai.InvokeOptions{MaxResponseBytes: 128 << 10})
 			if err != nil {
 				c.Fatalf("expected raised max_bytes=128KiB and defaults to succeed, got %v", err)
 			}
@@ -266,7 +276,7 @@ func TestCoreTriSchemaCompiler(t *testing.T) {
 				c.Fatalf("expected middleware, exact int64, and defaults applied: mw=%v raw=%s", mwRan, rawGot[:min(200, len(rawGot))])
 			}
 			// Requesting above hard MaxResponseBytesCeiling fails closed.
-			if _, err := op.Invoke(t.Context(), map[string]any{"snowflake": exactSnowflake}, uai.InvokeOptions{MaxResponseBytes: uai.MaxResponseBytesCeiling + 1}); err == nil {
+			if _, err := op.Invoke(c.Context(), map[string]any{"snowflake": exactSnowflake}, uai.InvokeOptions{MaxResponseBytes: uai.MaxResponseBytesCeiling + 1}); err == nil {
 				c.Fatal("expected max_bytes above hard ceiling to fail")
 			}
 
@@ -405,7 +415,7 @@ func TestCoreAppValidateFailClosed(t *testing.T) {
 				c.Fatalf("expected valid app, got regErr=%v valErr=%v", err, app.Validate())
 			}
 			op, _ := app.Operation("items.delete")
-			res, err := op.Invoke(t.Context(), map[string]any{"id": "item-1"}, uai.InvokeOptions{DryRun: true})
+			res, err := op.Invoke(c.Context(), map[string]any{"id": "item-1"}, uai.InvokeOptions{DryRun: true})
 			if err != nil {
 				c.Fatalf("DryRun invoke failed: %v", err)
 			}
@@ -414,7 +424,6 @@ func TestCoreAppValidateFailClosed(t *testing.T) {
 			if !ok || !dryRunFlag {
 				c.Fatalf("unexpected dry-run result: %#v", res.Value)
 			}
-			c.Record("dry_run_validated", true)
 		})
 	})
 }
@@ -463,7 +472,7 @@ func TestCoreResponseBoundsAndFields(t *testing.T) {
 			op, _ := app.Operation("items.list")
 
 			// Byte budget truncation + Unicode stripping.
-			res, err := op.Invoke(t.Context(), map[string]any{}, uai.InvokeOptions{})
+			res, err := op.Invoke(c.Context(), map[string]any{}, uai.InvokeOptions{})
 			if err != nil {
 				c.Fatalf("Invoke() error = %v", err)
 			}
@@ -487,7 +496,7 @@ func TestCoreResponseBoundsAndFields(t *testing.T) {
 			}
 
 			// Schema-safe --fields projection validates cleanly against OutputSchema!
-			proj, err := op.Invoke(t.Context(), map[string]any{}, uai.InvokeOptions{Fields: []string{"title"}, MaxResponseBytes: 4096})
+			proj, err := op.Invoke(c.Context(), map[string]any{}, uai.InvokeOptions{Fields: []string{"title"}, MaxResponseBytes: 4096})
 			if err != nil {
 				c.Fatalf("Invoke(fields) error = %v", err)
 			}
@@ -512,11 +521,10 @@ func TestCoreResponseBoundsAndFields(t *testing.T) {
 			if first["id"] == nil || first["title"] != "safetitle" {
 				c.Fatalf("unexpected projected item: %#v", first)
 			}
-			c.Record("projected_valid_against_output_schema", true)
 		})
 
 		c.Step("Write binary download safely via os.Root and emit JSON receipt", func() {
-			dir := t.TempDir()
+			dir := c.TempDir()
 			receipt, err := uai.WriteFileConfined(dir, "exports/data.csv", "text/csv", strings.NewReader("a,b\n1,2\n"), 1024, false)
 			if err != nil {
 				c.Fatalf("WriteFileConfined() error = %v", err)
@@ -533,6 +541,19 @@ func TestCoreResponseBoundsAndFields(t *testing.T) {
 			}
 			c.Record("download_bytes", receipt.Bytes)
 		})
+
+		entPage.Verify(c,
+			claims.Constrain(claims.Accept("trims items at byte budget and clears next_cursor on truncation", func() {
+				p, err := uai.EnforceByteBudget(uai.Page[string]{
+					Items:      []string{strings.Repeat("a", 80), strings.Repeat("b", 80)},
+					Limit:      2,
+					NextCursor: "cur-2",
+				}, 140)
+				if err != nil || !p.Truncated || p.NextCursor != "" || len(p.Items) >= 2 {
+					c.Fatalf("expected truncated page with cleared cursor, got %+v err=%v", p, err)
+				}
+			}), "items", "truncated", "next_cursor"),
+		)
 	})
 }
 
@@ -546,7 +567,7 @@ func TestCoreSecretsLogxAndHTTPClient(t *testing.T) {
 		Tags:        []string{"core", "security"},
 	}, func(c *claims.C) {
 		c.Step("Enforce 0600 + O_NOFOLLOW secret files and explicit-only stdin", func() {
-			dir := t.TempDir()
+			dir := c.TempDir()
 			good := filepath.Join(dir, "GOOD_KEY")
 			if err := os.WriteFile(good, []byte("super-secret-value-123\n"), 0o600); err != nil {
 				c.Fatal(err)
@@ -567,22 +588,27 @@ func TestCoreSecretsLogxAndHTTPClient(t *testing.T) {
 				Redactor:   redactor,
 				LookupEnv:  func(string) (string, bool) { return "", false },
 			}
-			val, ok, err := res.Get(t.Context(), "GOOD_KEY")
-			if err != nil || !ok || val != "super-secret-value-123" {
-				c.Fatalf("expected GOOD_KEY, got val=%q ok=%v err=%v", val, ok, err)
-			}
-			if runtime.GOOS != "windows" {
-				if _, _, err := res.Get(t.Context(), "WIDE_KEY"); err == nil {
-					c.Fatal("expected 0644 secret file to be rejected")
-				}
-			}
-			if _, _, err := res.Get(t.Context(), "LINK_KEY"); err == nil {
-				c.Fatal("expected symlink secret file to be rejected")
-			}
-			// Missing key must NOT implicitly consume stdin.
-			if _, ok, err := res.Get(t.Context(), "MISSING_KEY"); err != nil || ok {
-				c.Fatalf("expected missing key without opt-in stdin, got ok=%v err=%v", ok, err)
-			}
+			bndLocalFS.Verify(c,
+				claims.Accept("reads 0600 regular secret files without implicit stdin fallback", func() {
+					v, found, gerr := res.Get(c.Context(), "GOOD_KEY")
+					if gerr != nil || !found || v != "super-secret-value-123" {
+						c.Fatalf("expected GOOD_KEY, got %q %v %v", v, found, gerr)
+					}
+					if _, ok, merr := res.Get(c.Context(), "MISSING_KEY"); merr != nil || ok {
+						c.Fatalf("expected missing key without opt-in stdin, got ok=%v err=%v", ok, merr)
+					}
+				}),
+				claims.Reject("rejects wide-mode and symlinked secret files via O_NOFOLLOW", func() {
+					if runtime.GOOS != "windows" {
+						if _, _, werr := res.Get(c.Context(), "WIDE_KEY"); werr == nil {
+							c.Fatal("expected 0644 secret file to be rejected")
+						}
+					}
+					if _, _, lerr := res.Get(c.Context(), "LINK_KEY"); lerr == nil {
+						c.Fatal("expected symlink secret file to fail closed")
+					}
+				}),
+			)
 
 			// Verify recursive logx redaction on nested groups, *url.Error, and registered secret values.
 			var logBuf bytes.Buffer
@@ -601,20 +627,9 @@ func TestCoreSecretsLogxAndHTTPClient(t *testing.T) {
 					c.Fatalf("logx failed to redact %q in: %s", forbidden, logged)
 				}
 			}
-			c.Record("logx_redacted", true)
 		})
 
 		c.Step("Enforce SSRF IP blocklist, bounded gzip decompression, and Retry-After cap in httpclient", func() {
-			blockedIPs := []string{"127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1", "64:ff9b::1.2.3.4", "fd00:ec2::254", "::ffff:127.0.0.1"}
-			for _, raw := range blockedIPs {
-				if err := httpclient.ValidateIP(netip.MustParseAddr(raw), false); err == nil {
-					c.Fatalf("expected SSRF block for IP %s", raw)
-				}
-			}
-			if err := httpclient.ValidateIP(netip.MustParseAddr("1.1.1.1"), false); err != nil {
-				c.Fatalf("expected public IP 1.1.1.1 allowed, got %v", err)
-			}
-
 			// Spin up local httptest server for gzip bomb + long Retry-After fast-fail tests.
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
@@ -644,22 +659,37 @@ func TestCoreSecretsLogxAndHTTPClient(t *testing.T) {
 			if err != nil {
 				c.Fatal(err)
 			}
-			var out map[string]any
-			if _, err := hc.GetJSON(t.Context(), srv.URL+"/ok", nil, &out); err != nil {
-				c.Fatalf("expected /ok JSON success, got err=%v", err)
-			}
-			if okFlag, _ := out["ok"].(bool); !okFlag {
-				c.Fatalf("expected ok=true, got out=%v", out)
-			}
-			if _, err := hc.GetJSON(t.Context(), srv.URL+"/bomb", nil, &out); err == nil {
-				c.Fatal("expected gzip decompression bomb to fail closed")
-			}
-			_, rlErr := hc.GetJSON(t.Context(), srv.URL+"/slow-retry", nil, &out)
-			uerr, ok := errors.AsType[*uai.Error](rlErr)
-			if !ok || uerr.Code != uai.CodeRateLimited || uerr.RetryAfterMS < 86000000 {
-				c.Fatalf("expected fast-fail rate_limited with retry_after_ms, got %v", rlErr)
-			}
-			c.Record("ssrf_and_gzip_guarded", true)
+			bndUpstream.Verify(c,
+				claims.Accept("fetches bounded JSON from pinned upstream host", func() {
+					if err := httpclient.ValidateIP(netip.MustParseAddr("1.1.1.1"), false); err != nil {
+						c.Fatalf("expected public IP 1.1.1.1 allowed, got %v", err)
+					}
+					var res map[string]any
+					if _, gerr := hc.GetJSON(c.Context(), srv.URL+"/ok", nil, &res); gerr != nil {
+						c.Fatalf("expected /ok JSON success, got err=%v", gerr)
+					}
+					if okFlag, _ := res["ok"].(bool); !okFlag {
+						c.Fatalf("expected ok=true, got out=%v", res)
+					}
+				}),
+				claims.Reject("blocks private SSRF IPs, gzip decompression bombs, and long Retry-After waits", func() {
+					blockedIPs := []string{"127.0.0.1", "10.0.0.1", "169.254.169.254", "100.64.0.1", "64:ff9b::1.2.3.4", "fd00:ec2::254", "::ffff:127.0.0.1"}
+					for _, raw := range blockedIPs {
+						if err := httpclient.ValidateIP(netip.MustParseAddr(raw), false); err == nil {
+							c.Fatalf("expected SSRF block for IP %s", raw)
+						}
+					}
+					var res map[string]any
+					if _, berr := hc.GetJSON(c.Context(), srv.URL+"/bomb", nil, &res); berr == nil {
+						c.Fatal("expected gzip decompression bomb to fail closed")
+					}
+					_, rlErr := hc.GetJSON(c.Context(), srv.URL+"/slow-retry", nil, &res)
+					uerr, ok := errors.AsType[*uai.Error](rlErr)
+					if !ok || uerr.Code != uai.CodeRateLimited || uerr.RetryAfterMS < 86000000 {
+						c.Fatalf("expected fast-fail rate_limited with retry_after_ms, got %v", rlErr)
+					}
+				}),
+			)
 		})
 	})
 }

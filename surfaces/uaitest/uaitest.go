@@ -41,19 +41,19 @@ var forbiddenPureSDKDeps = []string{
 // if the pure Go SDK package pulls any UAI cli, surface, or transport dependencies.
 // The returned transitive dependency count varies by GOOS/GOARCH, so callers
 // should not record the raw count in cross-platform go-claims reports.
-func VerifyPureSDKIsolation(t *testing.T, pkgPattern string) int {
-	t.Helper()
+func VerifyPureSDKIsolation(tb testing.TB, pkgPattern string) int {
+	tb.Helper()
 	if strings.TrimSpace(pkgPattern) == "" {
 		pkgPattern = "."
 	}
-	out, err := exec.CommandContext(t.Context(), "go", "list", "-f", "{{range .Deps}}{{println .}}{{end}}", pkgPattern).Output() //nolint:gosec // invokes local go toolchain on caller test package pattern
+	out, err := exec.CommandContext(tb.Context(), "go", "list", "-f", "{{range .Deps}}{{println .}}{{end}}", pkgPattern).Output() //nolint:gosec // invokes local go toolchain on caller test package pattern
 	if err != nil {
-		t.Fatalf("uaitest: go list -deps %q failed: %v", pkgPattern, err)
+		tb.Fatalf("uaitest: go list -deps %q failed: %v", pkgPattern, err)
 	}
 	deps := strings.Split(strings.TrimSpace(string(out)), "\n")
 	for _, forbidden := range forbiddenPureSDKDeps {
 		if slices.Contains(deps, forbidden) {
-			t.Fatalf("uaitest: pure SDK package %q pulled forbidden transport dependency %q", pkgPattern, forbidden)
+			tb.Fatalf("uaitest: pure SDK package %q pulled forbidden transport dependency %q", pkgPattern, forbidden)
 		}
 	}
 	return len(deps)
@@ -70,13 +70,13 @@ type CLIOptions struct {
 // VerifyCLI verifies UAI's CLI contract across schema introspection,
 // unknown-command exit 2, optional embedded skill/prompt checks, and a
 // caller-provided sample invocation.
-func VerifyCLI(t *testing.T, app *uai.App, opts CLIOptions) {
-	t.Helper()
-	cfgDir := t.TempDir()
+func VerifyCLI(tb testing.TB, app *uai.App, opts CLIOptions) {
+	tb.Helper()
+	cfgDir := tb.TempDir()
 	run := func(args ...string) (int, string, string) {
 		var out, errBuf bytes.Buffer
 		argv := append([]string{app.Name}, args...)
-		code := surfaces.Execute(t.Context(), app, argv, cli.IO{
+		code := surfaces.Execute(tb.Context(), app, argv, cli.IO{
 			Stdin:     strings.NewReader(""),
 			Stdout:    &out,
 			Stderr:    &errBuf,
@@ -86,33 +86,33 @@ func VerifyCLI(t *testing.T, app *uai.App, opts CLIOptions) {
 	}
 
 	if code, out, errOut := run("schema"); code != uai.ExitOK || !strings.Contains(out, `"operations"`) {
-		t.Fatalf("uaitest: cli schema failed: code=%d out=%s err=%s", code, out, errOut)
+		tb.Fatalf("uaitest: cli schema failed: code=%d out=%s err=%s", code, out, errOut)
 	}
 	if opts.SchemaOpID != "" {
 		if code, out, errOut := run("schema", opts.SchemaOpID); code != uai.ExitOK || !strings.Contains(out, `"input_schema"`) {
-			t.Fatalf("uaitest: cli schema %s failed: code=%d out=%s err=%s", opts.SchemaOpID, code, out, errOut)
+			tb.Fatalf("uaitest: cli schema %s failed: code=%d out=%s err=%s", opts.SchemaOpID, code, out, errOut)
 		}
 	}
 	if code, _, errOut := run("nonexistent-command-xyz"); code != uai.ExitUsage || !strings.Contains(errOut, `"usage_error"`) {
-		t.Fatalf("uaitest: unknown command expected exit 2 + usage_error, got code=%d err=%s", code, errOut)
+		tb.Fatalf("uaitest: unknown command expected exit 2 + usage_error, got code=%d err=%s", code, errOut)
 	}
 	if app.SkillFS != nil {
 		if code, _, errOut := run("skill", "check"); code != uai.ExitOK {
-			t.Fatalf("uaitest: skill check failed: code=%d err=%s", code, errOut)
+			tb.Fatalf("uaitest: skill check failed: code=%d err=%s", code, errOut)
 		}
 	}
 	if app.PromptFS != nil {
 		if code, _, errOut := run("prompt", "check"); code != uai.ExitOK {
-			t.Fatalf("uaitest: prompt check failed: code=%d err=%s", code, errOut)
+			tb.Fatalf("uaitest: prompt check failed: code=%d err=%s", code, errOut)
 		}
 	}
 	if len(opts.SampleArgs) > 0 {
 		code, out, errOut := run(opts.SampleArgs...)
 		if code != uai.ExitOK {
-			t.Fatalf("uaitest: sample cli %v failed: code=%d err=%s", opts.SampleArgs, code, errOut)
+			tb.Fatalf("uaitest: sample cli %v failed: code=%d err=%s", opts.SampleArgs, code, errOut)
 		}
 		if opts.ExpectOutputText != "" && !strings.Contains(out, opts.ExpectOutputText) {
-			t.Fatalf("uaitest: sample cli output missing %q: %s", opts.ExpectOutputText, out)
+			tb.Fatalf("uaitest: sample cli output missing %q: %s", opts.ExpectOutputText, out)
 		}
 	}
 }
@@ -133,8 +133,8 @@ type MCPMatrixOptions struct {
 // VerifyMCPMatrix spins up live Streamable HTTP MCP servers in stateless-json
 // and streamable-sse modes (with short WriteTimeout) and validates a real
 // sdkmcp.Client across both 2026-07-28 and 2025-11-25.
-func VerifyMCPMatrix(t *testing.T, app *uai.App, opts MCPMatrixOptions) {
-	t.Helper()
+func VerifyMCPMatrix(tb testing.TB, app *uai.App, opts MCPMatrixOptions) {
+	tb.Helper()
 	pub := opts.PublicURL
 	if pub == "" {
 		pub = "https://mcp.example.com"
@@ -144,60 +144,60 @@ func VerifyMCPMatrix(t *testing.T, app *uai.App, opts MCPMatrixOptions) {
 		PublicURL:      pub,
 	})
 	if err != nil {
-		t.Fatalf("uaitest: mcp.NewServer: %v", err)
+		tb.Fatalf("uaitest: mcp.NewServer: %v", err)
 	}
 	for _, mode := range []uaimcp.HTTPMode{uaimcp.ModeStatelessJSON, uaimcp.ModeStreamableSSE} {
 		h, err := srv.NewHTTPHandler(uaimcp.HTTPConfig{Mode: mode})
 		if err != nil {
-			t.Fatalf("uaitest: mcp.NewHTTPHandler(%s): %v", mode, err)
+			tb.Fatalf("uaitest: mcp.NewHTTPHandler(%s): %v", mode, err)
 		}
 		ts := httptest.NewUnstartedServer(h)
 		if mode == uaimcp.ModeStreamableSSE {
 			ts.Config.WriteTimeout = 40 * time.Millisecond
 		}
 		ts.Start()
-		t.Cleanup(ts.Close)
+		tb.Cleanup(ts.Close)
 
 		for _, ver := range []string{"2026-07-28", "2025-11-25"} {
-			verifyMCPSession(t, ts.URL, mode, ver, opts)
+			verifyMCPSession(tb, ts.URL, mode, ver, opts)
 		}
 	}
 }
 
-func verifyMCPSession(t *testing.T, endpoint string, mode uaimcp.HTTPMode, ver string, opts MCPMatrixOptions) {
-	t.Helper()
+func verifyMCPSession(tb testing.TB, endpoint string, mode uaimcp.HTTPMode, ver string, opts MCPMatrixOptions) {
+	tb.Helper()
 	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "uaitest-client", Version: "1.0"}, nil)
-	session, err := client.Connect(t.Context(), &sdkmcp.StreamableClientTransport{Endpoint: endpoint}, &sdkmcp.ClientSessionOptions{ProtocolVersion: ver})
+	session, err := client.Connect(tb.Context(), &sdkmcp.StreamableClientTransport{Endpoint: endpoint}, &sdkmcp.ClientSessionOptions{ProtocolVersion: ver})
 	if err != nil {
-		t.Fatalf("uaitest: mcp connect(%s, %s): %v", mode, ver, err)
+		tb.Fatalf("uaitest: mcp connect(%s, %s): %v", mode, ver, err)
 	}
 	defer func() { _ = session.Close() }()
 
 	if opts.ToolName != "" {
-		res, err := session.CallTool(t.Context(), &sdkmcp.CallToolParams{
+		res, err := session.CallTool(tb.Context(), &sdkmcp.CallToolParams{
 			Name:      opts.ToolName,
 			Arguments: opts.ToolArgs,
 		})
 		if err != nil || res.IsError {
-			t.Fatalf("uaitest: CallTool(%s, %s, %s) failed: res=%+v err=%v", mode, ver, opts.ToolName, res, err)
+			tb.Fatalf("uaitest: CallTool(%s, %s, %s) failed: res=%+v err=%v", mode, ver, opts.ToolName, res, err)
 		}
 		if opts.ExpectOutputText != "" {
 			raw, mErr := json.Marshal(res.StructuredContent)
 			if mErr != nil || !strings.Contains(string(raw), opts.ExpectOutputText) {
-				t.Fatalf("uaitest: structuredContent missing %q: %s (err=%v)", opts.ExpectOutputText, raw, mErr)
+				tb.Fatalf("uaitest: structuredContent missing %q: %s (err=%v)", opts.ExpectOutputText, raw, mErr)
 			}
 		}
 	}
 	if opts.SkillResourceURI != "" {
-		r, err := session.ReadResource(t.Context(), &sdkmcp.ReadResourceParams{URI: opts.SkillResourceURI})
+		r, err := session.ReadResource(tb.Context(), &sdkmcp.ReadResourceParams{URI: opts.SkillResourceURI})
 		if err != nil || len(r.Contents) == 0 {
-			t.Fatalf("uaitest: ReadResource(%s): %v", opts.SkillResourceURI, err)
+			tb.Fatalf("uaitest: ReadResource(%s): %v", opts.SkillResourceURI, err)
 		}
 	}
 	if opts.PromptName != "" {
-		p, err := session.GetPrompt(t.Context(), &sdkmcp.GetPromptParams{Name: opts.PromptName, Arguments: opts.PromptArgs})
+		p, err := session.GetPrompt(tb.Context(), &sdkmcp.GetPromptParams{Name: opts.PromptName, Arguments: opts.PromptArgs})
 		if err != nil || len(p.Messages) == 0 {
-			t.Fatalf("uaitest: GetPrompt(%s): %v", opts.PromptName, err)
+			tb.Fatalf("uaitest: GetPrompt(%s): %v", opts.PromptName, err)
 		}
 	}
 }
@@ -214,8 +214,8 @@ type AgentHTTPOptions struct {
 // VerifyAgentHTTP verifies OpenAPI 3.1.0, RFC 9727 api-catalog, /llms.txt,
 // optional Agent Skills discovery, baseline security headers, negative
 // max_bytes rejection, and all caller ProbePaths.
-func VerifyAgentHTTP(t *testing.T, app *uai.App, opts AgentHTTPOptions) {
-	t.Helper()
+func VerifyAgentHTTP(tb testing.TB, app *uai.App, opts AgentHTTPOptions) {
+	tb.Helper()
 	pub := opts.PublicURL
 	if pub == "" {
 		pub = "https://api.example.com"
@@ -224,7 +224,7 @@ func VerifyAgentHTTP(t *testing.T, app *uai.App, opts AgentHTTPOptions) {
 		PublicURL: pub,
 	})
 	if err != nil {
-		t.Fatalf("uaitest: httpapi.NewHandler: %v", err)
+		tb.Fatalf("uaitest: httpapi.NewHandler: %v", err)
 	}
 
 	paths := []string{"/", "/health", "/openapi.json", "/schemas/error.json", "/llms.txt", "/.well-known/api-catalog"}
@@ -237,34 +237,34 @@ func VerifyAgentHTTP(t *testing.T, app *uai.App, opts AgentHTTPOptions) {
 	paths = append(paths, opts.ProbePaths...)
 
 	for _, p := range paths {
-		rec := doLoopbackGet(t, h, p)
+		rec := doLoopbackGet(tb, h, p)
 		if rec.Code != http.StatusOK {
-			t.Fatalf("uaitest: api-agent GET %s = %d, want 200 (body=%s)", p, rec.Code, rec.Body.String())
+			tb.Fatalf("uaitest: api-agent GET %s = %d, want 200 (body=%s)", p, rec.Code, rec.Body.String())
 		}
 		if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("X-Frame-Options") != "DENY" {
-			t.Fatalf("uaitest: api-agent GET %s missing baseline headers: %v", p, rec.Header())
+			tb.Fatalf("uaitest: api-agent GET %s missing baseline headers: %v", p, rec.Header())
 		}
 	}
-	mdReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:8080/", http.NoBody)
+	mdReq := httptest.NewRequestWithContext(tb.Context(), http.MethodGet, "http://127.0.0.1:8080/", http.NoBody)
 	mdReq.Host = "127.0.0.1:8080"
 	mdReq.Header.Set("Accept", "text/markdown")
 	mdRec := httptest.NewRecorder()
 	h.ServeHTTP(mdRec, mdReq)
 	if mdRec.Code != http.StatusOK || !strings.Contains(mdRec.Header().Get("Content-Type"), "text/markdown") {
-		t.Fatalf("uaitest: GET / Accept: text/markdown expected 200 markdown, got %d ct=%q", mdRec.Code, mdRec.Header().Get("Content-Type"))
+		tb.Fatalf("uaitest: GET / Accept: text/markdown expected 200 markdown, got %d ct=%q", mdRec.Code, mdRec.Header().Get("Content-Type"))
 	}
-	nfRec := doLoopbackGet(t, h, "/does-not-exist-404")
+	nfRec := doLoopbackGet(tb, h, "/does-not-exist-404")
 	if nfRec.Code != http.StatusNotFound || !strings.Contains(nfRec.Header().Get("Content-Type"), "application/problem+json") {
-		t.Fatalf("uaitest: 404 expected application/problem+json, got %d ct=%q", nfRec.Code, nfRec.Header().Get("Content-Type"))
+		tb.Fatalf("uaitest: 404 expected application/problem+json, got %d ct=%q", nfRec.Code, nfRec.Header().Get("Content-Type"))
 	}
 	if opts.RejectPath != "" {
 		sep := "?"
 		if strings.Contains(opts.RejectPath, "?") {
 			sep = "&"
 		}
-		rec := doLoopbackGet(t, h, opts.RejectPath+sep+"max_bytes=-1")
+		rec := doLoopbackGet(tb, h, opts.RejectPath+sep+"max_bytes=-1")
 		if rec.Code != http.StatusUnprocessableEntity {
-			t.Fatalf("uaitest: api-agent negative max_bytes expected 422, got %d", rec.Code)
+			tb.Fatalf("uaitest: api-agent negative max_bytes expected 422, got %d", rec.Code)
 		}
 	}
 }
@@ -279,19 +279,19 @@ type ManifestOptions struct {
 
 // VerifyManifests checks committed plugin.json, mcp.json, and optional
 // server.json in dir against uai/manifest output and security invariants.
-func VerifyManifests(t *testing.T, app *uai.App, dir string, opts ManifestOptions) {
-	t.Helper()
+func VerifyManifests(tb testing.TB, app *uai.App, dir string, opts ManifestOptions) {
+	tb.Helper()
 	bin := opts.BinaryName
 	if bin == "" {
 		bin = app.Name
 	}
 	wantPlugin, err := manifest.GeneratePluginJSON(app)
 	if err != nil {
-		t.Fatalf("uaitest: GeneratePluginJSON: %v", err)
+		tb.Fatalf("uaitest: GeneratePluginJSON: %v", err)
 	}
 	wantMCP, err := manifest.GenerateMCPJSON(app, bin)
 	if err != nil {
-		t.Fatalf("uaitest: GenerateMCPJSON: %v", err)
+		tb.Fatalf("uaitest: GenerateMCPJSON: %v", err)
 	}
 	checks := []struct {
 		name string
@@ -311,7 +311,7 @@ func VerifyManifests(t *testing.T, app *uai.App, dir string, opts ManifestOption
 			PublicMCPURL: opts.PublicMCPURL,
 		})
 		if err != nil {
-			t.Fatalf("uaitest: GenerateServerJSON: %v", err)
+			tb.Fatalf("uaitest: GenerateServerJSON: %v", err)
 		}
 		checks = append(checks, struct {
 			name string
@@ -321,17 +321,17 @@ func VerifyManifests(t *testing.T, app *uai.App, dir string, opts ManifestOption
 	for _, tc := range checks {
 		committed, err := os.ReadFile(filepath.Join(dir, tc.name)) //nolint:gosec // test helper reads fixed manifest filenames in caller repo dir
 		if err != nil {
-			t.Fatalf("uaitest: read %s: %v", tc.name, err)
+			tb.Fatalf("uaitest: read %s: %v", tc.name, err)
 		}
 		if err := manifest.VerifyNoDrift(tc.want, committed, tc.name); err != nil {
-			t.Fatalf("uaitest: %v", err)
+			tb.Fatalf("uaitest: %v", err)
 		}
 	}
 }
 
-func doLoopbackGet(t *testing.T, h http.Handler, path string) *httptest.ResponseRecorder {
-	t.Helper()
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:8080"+path, http.NoBody)
+func doLoopbackGet(tb testing.TB, h http.Handler, path string) *httptest.ResponseRecorder {
+	tb.Helper()
+	req := httptest.NewRequestWithContext(tb.Context(), http.MethodGet, "http://127.0.0.1:8080"+path, http.NoBody)
 	req.Host = "127.0.0.1:8080"
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)

@@ -5,12 +5,7 @@
         {
           "params": {},
           "reason": null,
-          "records": [
-            {
-              "key": "oauth_rs_and_guards_verified",
-              "value": true
-            }
-          ],
+          "records": [],
           "status": "implemented",
           "steps": [
             {
@@ -18,8 +13,14 @@
               "title": "Verify read-only default blocks mutating tool in list and call, skill:// resources, prompts, and Server Card"
             },
             {
+              "children": [
+                {
+                  "status": "passed",
+                  "title": "reject: enforces OAuth 2.1 RS checks, Host/Origin guards, and read-only mutation gates"
+                }
+              ],
               "status": "passed",
-              "title": "Enforce OAuth 2.1 RS alg/iss/aud/scope checks, non-loopback bind gate, and Host/Origin defense"
+              "title": "boundary: MCP Server"
             }
           ]
         }
@@ -53,29 +54,23 @@
                 "2026-07-28",
                 "2025-11-25"
               ]
-            },
-            {
-              "key": "streamable_sse_verified",
-              "value": true
-            },
-            {
-              "key": "stateless_only_and_local_guard",
-              "value": true
             }
           ],
           "status": "implemented",
           "steps": [
             {
+              "children": [
+                {
+                  "status": "passed",
+                  "title": "accept: serves stateless-json and streamable-sse MCP (2026-07-28 and 2025-11-25)"
+                },
+                {
+                  "status": "passed",
+                  "title": "reject: rejects stateful mode and non-loopback LocalOnly HTTP binds"
+                }
+              ],
               "status": "passed",
-              "title": "Verify live MCP client over stateless-json HTTP (2026-07-28 & 2025-11-25) and 405 on GET"
-            },
-            {
-              "status": "passed",
-              "title": "Verify live MCP client over streamable-sse HTTP (2026-07-28 & 2025-11-25) with cleared short WriteTimeout"
-            },
-            {
-              "status": "passed",
-              "title": "Reject unsupported stateful mode and enforce LocalOnly non-loopback bind guard"
+              "title": "boundary: MCP Server"
             }
           ]
         }
@@ -105,7 +100,7 @@
     "total": 2
   },
   "description": "Official modelcontextprotocol/go-sdk projection across stdio and Streamable HTTP modes with OAuth 2.1 RS security and validated structuredContent.",
-  "schema_version": 2,
+  "schema_version": 5,
   "slug": "mcp",
   "title": "MCP Surface (2026-07-28 & 2025-11-25)"
 }

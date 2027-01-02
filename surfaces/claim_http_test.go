@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/fmind/go-claims"
+	"github.com/fmind/go-claims/httpseq"
 
 	"github.com/fmind/uai"
 	"github.com/fmind/uai/surfaces/httpapi"
@@ -137,144 +138,148 @@ func TestHTTPAgentDiscoveryAndHardening(t *testing.T) {
 			c.Fatal(err)
 		}
 
-		c.Step("Verify pre-auth /health & Server Card vs auth-gated discovery (/openapi.json, RFC 9727, /llms.txt, v0.2.0 archive)", func() {
-			// /health and pre-auth Server Card succeed without auth; /openapi.json requires auth.
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/health", ""))
-			if rec.Code != http.StatusOK {
-				c.Fatalf("/health expected 200, got %d", rec.Code)
-			}
-			rec = httptest.NewRecorder()
-			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/.well-known/mcp/server-card.json", ""))
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), uaimcp.ServerCardSchema) {
-				c.Fatalf("pre-auth server card failed: %d", rec.Code)
-			}
-			rec = httptest.NewRecorder()
-			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/openapi.json", ""))
-			if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Header().Get("WWW-Authenticate"), "https://api.example.com/.well-known/oauth-protected-resource") {
-				c.Fatalf("expected auth-gated /openapi.json 401, got %d", rec.Code)
-			}
+		seq := c.Sequence(claims.SequenceSpec{Group: "http", Title: "Agent HTTP discovery and invocation"})
+		traced := httpseq.WrapHandler(seq, "Agent", "UAI HTTP", h)
 
-			// Authenticated OpenAPI 3.1.0, baseline security headers, /schemas/*, RFC 9727 with profile, /llms.txt, skill archive, and prompts.
-			req := newLoopbackReq(t, http.MethodGet, "/openapi.json", "Bearer tok-a")
-			rec = httptest.NewRecorder()
-			h.ServeHTTP(rec, req)
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"openapi": "3.1.0"`) || rec.Header().Get("Cache-Control") != "private, no-store" {
-				c.Fatalf("unexpected /openapi.json: %d headers=%v body=%s", rec.Code, rec.Header(), rec.Body.String())
-			}
-			if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("X-Frame-Options") != "DENY" || rec.Header().Get("Cross-Origin-Opener-Policy") != "same-origin" {
-				c.Fatalf("missing baseline security headers: %v", rec.Header())
-			}
+		bndHTTP.Verify(c,
+			claims.Accept("serves OpenAPI 3.1.0, RFC 9727 catalog, and authenticated operations", func() {
+				// /health and pre-auth Server Card succeed without auth.
+				rec := httptest.NewRecorder()
+				traced.ServeHTTP(rec, newLoopbackReq(c, http.MethodGet, "/health", ""))
+				if rec.Code != http.StatusOK {
+					c.Fatalf("/health expected 200, got %d", rec.Code)
+				}
+				rec = httptest.NewRecorder()
+				traced.ServeHTTP(rec, newLoopbackReq(c, http.MethodGet, "/.well-known/mcp/server-card.json", ""))
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), uaimcp.ServerCardSchema) {
+					c.Fatalf("pre-auth server card failed: %d", rec.Code)
+				}
+				rec = httptest.NewRecorder()
+				traced.ServeHTTP(rec, newLoopbackReq(c, http.MethodGet, "/openapi.json", ""))
+				if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Header().Get("WWW-Authenticate"), "https://api.example.com/.well-known/oauth-protected-resource") {
+					c.Fatalf("expected auth-gated /openapi.json 401, got %d", rec.Code)
+				}
 
-			rec = httptest.NewRecorder()
-			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/schemas/datasets.search.json", "Bearer tok-a"))
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"input_schema"`) {
-				c.Fatalf("unexpected /schemas/datasets.search.json: %d %s", rec.Code, rec.Body.String())
-			}
+				// Authenticated OpenAPI 3.1.0, baseline security headers, /schemas/*, RFC 9727 with profile, /llms.txt, skill archive, and prompts.
+				req := newLoopbackReq(c, http.MethodGet, "/openapi.json", "Bearer tok-a")
+				rec = httptest.NewRecorder()
+				traced.ServeHTTP(rec, req)
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"openapi": "3.1.0"`) || rec.Header().Get("Cache-Control") != "private, no-store" {
+					c.Fatalf("unexpected /openapi.json: %d headers=%v body=%s", rec.Code, rec.Header(), rec.Body.String())
+				}
+				if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("X-Frame-Options") != "DENY" || rec.Header().Get("Cross-Origin-Opener-Policy") != "same-origin" {
+					c.Fatalf("missing baseline security headers: %v", rec.Header())
+				}
 
-			rec = httptest.NewRecorder()
-			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/v1/prompts/audit", "Bearer tok-a"))
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Audit {{.id}}") {
-				c.Fatalf("unexpected GET /v1/prompts/audit: %d %s", rec.Code, rec.Body.String())
-			}
+				rec = httptest.NewRecorder()
+				traced.ServeHTTP(rec, newLoopbackReq(c, http.MethodGet, "/v1/datasets?q=dvf&filters%5Bdept%5D=57&ids=1&ids=2", "Bearer tok-a"))
+				if rec.Code != http.StatusOK {
+					c.Fatalf("expected object & typed array query params to succeed, got %d %s", rec.Code, rec.Body.String())
+				}
+				seq.Stop()
 
-			rec = httptest.NewRecorder()
-			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/.well-known/api-catalog", "Bearer tok-a"))
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), `profile="https://www.rfc-editor.org/info/rfc9727"`) {
-				c.Fatalf("unexpected api-catalog: code=%d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
-			}
+				rec = httptest.NewRecorder()
+				h.ServeHTTP(rec, newLoopbackReq(c, http.MethodGet, "/schemas/datasets.search.json", "Bearer tok-a"))
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"input_schema"`) {
+					c.Fatalf("unexpected /schemas/datasets.search.json: %d %s", rec.Code, rec.Body.String())
+				}
 
-			rec = httptest.NewRecorder()
-			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/.well-known/agent-skills/index.json", "Bearer tok-a"))
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"type": "archive"`) {
-				c.Fatalf("unexpected skills index: %d %s", rec.Code, rec.Body.String())
-			}
+				rec = httptest.NewRecorder()
+				h.ServeHTTP(rec, newLoopbackReq(c, http.MethodGet, "/v1/prompts/audit", "Bearer tok-a"))
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Audit {{.id}}") {
+					c.Fatalf("unexpected GET /v1/prompts/audit: %d %s", rec.Code, rec.Body.String())
+				}
 
-			rec = httptest.NewRecorder()
-			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/llms.txt", "Bearer tok-a"))
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "datasets.search") {
-				c.Fatalf("unexpected /llms.txt: %d %s", rec.Code, rec.Body.String())
-			}
+				rec = httptest.NewRecorder()
+				h.ServeHTTP(rec, newLoopbackReq(c, http.MethodGet, "/.well-known/api-catalog", "Bearer tok-a"))
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), `profile="https://www.rfc-editor.org/info/rfc9727"`) {
+					c.Fatalf("unexpected api-catalog: code=%d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+				}
 
-			// Verify pre-auth /.well-known/oauth-protected-resource, GET / Markdown for Agents + Link headers, and RFC 9457 404.
-			rec = httptest.NewRecorder()
-			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/.well-known/oauth-protected-resource", ""))
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "https://idp.example.com") {
-				c.Fatalf("expected RFC 9728 metadata, got %d %s", rec.Code, rec.Body.String())
-			}
-			mdReq := newLoopbackReq(t, http.MethodGet, "/", "Bearer tok-a")
-			mdReq.Header.Set("Accept", "text/markdown")
-			rec = httptest.NewRecorder()
-			h.ServeHTTP(rec, mdReq)
-			if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/markdown") || rec.Header().Get("Link") == "" {
-				c.Fatalf("expected Markdown for Agents on GET /, got %d hdr=%v", rec.Code, rec.Header())
-			}
-			rec = httptest.NewRecorder()
-			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/no-such-route", "Bearer tok-a"))
-			if rec.Code != http.StatusNotFound || !strings.Contains(rec.Header().Get("Content-Type"), "application/problem+json") {
-				c.Fatalf("expected RFC 9457 404, got %d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
-			}
-			// Object & typed-integer query param coercion succeeds on GET /v1/datasets.
-			rec = httptest.NewRecorder()
-			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/v1/datasets?q=dvf&filters%5Bdept%5D=57&ids=1&ids=2", "Bearer tok-a"))
-			if rec.Code != http.StatusOK {
-				c.Fatalf("expected object & typed array query params to succeed, got %d %s", rec.Code, rec.Body.String())
-			}
-		})
+				rec = httptest.NewRecorder()
+				h.ServeHTTP(rec, newLoopbackReq(c, http.MethodGet, "/.well-known/agent-skills/index.json", "Bearer tok-a"))
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"type": "archive"`) {
+					c.Fatalf("unexpected skills index: %d %s", rec.Code, rec.Body.String())
+				}
 
-		c.Step("Verify field masks, RateLimit headers, principal-scoped Idempotency-Key, and Content-Type 415", func() {
-			rec := httptest.NewRecorder()
-			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/v1/datasets?q=dvf&fields=title", "Bearer tok-a"))
-			if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"body"`) || rec.Header().Get("Ratelimit") == "" {
-				c.Fatalf("unexpected GET /v1/datasets: code=%d hdr=%v body=%s", rec.Code, rec.Header(), rec.Body.String())
-			}
-			// Negative ?max_bytes=-1 fails closed (never disables byte ceiling).
-			rec = httptest.NewRecorder()
-			h.ServeHTTP(rec, newLoopbackReq(t, http.MethodGet, "/v1/datasets?q=dvf&max_bytes=-1", "Bearer tok-a"))
-			if rec.Code != http.StatusUnprocessableEntity {
-				c.Fatalf("expected 422 on negative max_bytes, got %d", rec.Code)
-			}
+				rec = httptest.NewRecorder()
+				h.ServeHTTP(rec, newLoopbackReq(c, http.MethodGet, "/llms.txt", "Bearer tok-a"))
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "datasets.search") {
+					c.Fatalf("unexpected /llms.txt: %d %s", rec.Code, rec.Body.String())
+				}
 
-			// POST without application/json Content-Type fails with 415 Problem Details.
-			badCT := newLoopbackReq(t, http.MethodPost, "/v1/datasets", "Bearer tok-a")
-			badCT.Header.Set("Idempotency-Key", "k-ct")
-			badCT.Header.Set("Content-Type", "text/plain")
-			badCT.Body = http.NoBody
-			rec = httptest.NewRecorder()
-			h.ServeHTTP(rec, badCT)
-			if rec.Code != http.StatusUnsupportedMediaType || !strings.Contains(rec.Header().Get("Content-Type"), "application/problem+json") {
-				c.Fatalf("expected 415 problem+json, got %d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
-			}
+				// Verify pre-auth /.well-known/oauth-protected-resource and GET / Markdown for Agents + Link headers.
+				rec = httptest.NewRecorder()
+				h.ServeHTTP(rec, newLoopbackReq(c, http.MethodGet, "/.well-known/oauth-protected-resource", ""))
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "https://idp.example.com") {
+					c.Fatalf("expected RFC 9728 metadata, got %d %s", rec.Code, rec.Body.String())
+				}
+				mdReq := newLoopbackReq(c, http.MethodGet, "/", "Bearer tok-a")
+				mdReq.Header.Set("Accept", "text/markdown")
+				rec = httptest.NewRecorder()
+				h.ServeHTTP(rec, mdReq)
+				if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/markdown") || rec.Header().Get("Link") == "" {
+					c.Fatalf("expected Markdown for Agents on GET /, got %d hdr=%v", rec.Code, rec.Header())
+				}
+			}),
+			claims.Reject("rejects unauthenticated discovery, invalid Content-Type, negative max_bytes, and mismatched idempotency with RFC 9457 errors", func() {
+				rec := httptest.NewRecorder()
+				h.ServeHTTP(rec, newLoopbackReq(c, http.MethodGet, "/no-such-route", "Bearer tok-a"))
+				if rec.Code != http.StatusNotFound || !strings.Contains(rec.Header().Get("Content-Type"), "application/problem+json") {
+					c.Fatalf("expected RFC 9457 404, got %d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+				}
+				rec = httptest.NewRecorder()
+				h.ServeHTTP(rec, newLoopbackReq(c, http.MethodGet, "/v1/datasets?q=dvf&fields=title", "Bearer tok-a"))
+				if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"body"`) || rec.Header().Get("Ratelimit") == "" {
+					c.Fatalf("unexpected GET /v1/datasets: code=%d hdr=%v body=%s", rec.Code, rec.Header(), rec.Body.String())
+				}
+				// Negative ?max_bytes=-1 fails closed (never disables byte ceiling).
+				rec = httptest.NewRecorder()
+				h.ServeHTTP(rec, newLoopbackReq(c, http.MethodGet, "/v1/datasets?q=dvf&max_bytes=-1", "Bearer tok-a"))
+				if rec.Code != http.StatusUnprocessableEntity {
+					c.Fatalf("expected 422 on negative max_bytes, got %d", rec.Code)
+				}
 
-			// Idempotent POST replays for user-a, returns 409 on payload mismatch, and isolates user-b!
-			post := func(tok, key, body string) *httptest.ResponseRecorder {
-				r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:8080/v1/datasets", bytes.NewBufferString(body))
-				r.Host = "127.0.0.1:8080"
-				r.Header.Set("Authorization", tok)
-				r.Header.Set("Content-Type", "application/json")
-				r.Header.Set("Idempotency-Key", key)
-				w := httptest.NewRecorder()
-				h.ServeHTTP(w, r)
-				return w
-			}
-			r1 := post("Bearer tok-a", "idem-1", `{"name":"a"}`)
-			r2 := post("Bearer tok-a", "idem-1", `{"name":"a"}`)
-			r3 := post("Bearer tok-a", "idem-1", `{"name":"different"}`)
-			r4 := post("Bearer tok-b", "idem-1", `{"name":"b"}`)
-			if r1.Code != http.StatusOK || r2.Code != http.StatusOK || r1.Body.String() != r2.Body.String() {
-				c.Fatalf("idempotency replay failed: r1=%d/%s r2=%d/%s", r1.Code, r1.Body.String(), r2.Code, r2.Body.String())
-			}
-			if r3.Code != http.StatusConflict {
-				c.Fatalf("expected 409 on mismatched idempotency body, got %d", r3.Code)
-			}
-			if r4.Code != http.StatusOK || !strings.Contains(r4.Body.String(), `"created":"b"`) {
-				c.Fatalf("expected principal isolation for user-b, got %d %s", r4.Code, r4.Body.String())
-			}
-			if createCalls.Load() != 2 {
-				c.Fatalf("expected exactly 2 executions (1 for user-a, 1 for user-b), got %d", createCalls.Load())
-			}
-			c.Record("idempotency_principal_isolated", true)
-		})
+				// POST without application/json Content-Type fails with 415 Problem Details.
+				badCT := newLoopbackReq(c, http.MethodPost, "/v1/datasets", "Bearer tok-a")
+				badCT.Header.Set("Idempotency-Key", "k-ct")
+				badCT.Header.Set("Content-Type", "text/plain")
+				badCT.Body = http.NoBody
+				rec = httptest.NewRecorder()
+				h.ServeHTTP(rec, badCT)
+				if rec.Code != http.StatusUnsupportedMediaType || !strings.Contains(rec.Header().Get("Content-Type"), "application/problem+json") {
+					c.Fatalf("expected 415 problem+json, got %d ct=%q", rec.Code, rec.Header().Get("Content-Type"))
+				}
+
+				// Idempotent POST replays for user-a, returns 409 on payload mismatch, and isolates user-b!
+				post := func(tok, key, body string) *httptest.ResponseRecorder {
+					r := httptest.NewRequestWithContext(c.Context(), http.MethodPost, "http://127.0.0.1:8080/v1/datasets", bytes.NewBufferString(body))
+					r.Host = "127.0.0.1:8080"
+					r.Header.Set("Authorization", tok)
+					r.Header.Set("Content-Type", "application/json")
+					r.Header.Set("Idempotency-Key", key)
+					w := httptest.NewRecorder()
+					h.ServeHTTP(w, r)
+					return w
+				}
+				r1 := post("Bearer tok-a", "idem-1", `{"name":"a"}`)
+				r2 := post("Bearer tok-a", "idem-1", `{"name":"a"}`)
+				r3 := post("Bearer tok-a", "idem-1", `{"name":"different"}`)
+				r4 := post("Bearer tok-b", "idem-1", `{"name":"b"}`)
+				if r1.Code != http.StatusOK || r2.Code != http.StatusOK || r1.Body.String() != r2.Body.String() {
+					c.Fatalf("idempotency replay failed: r1=%d/%s r2=%d/%s", r1.Code, r1.Body.String(), r2.Code, r2.Body.String())
+				}
+				if r3.Code != http.StatusConflict {
+					c.Fatalf("expected 409 on mismatched idempotency body, got %d", r3.Code)
+				}
+				if r4.Code != http.StatusOK || !strings.Contains(r4.Body.String(), `"created":"b"`) {
+					c.Fatalf("expected principal isolation for user-b, got %d %s", r4.Code, r4.Body.String())
+				}
+				if createCalls.Load() != 2 {
+					c.Fatalf("expected exactly 2 executions (1 for user-a, 1 for user-b), got %d", createCalls.Load())
+				}
+			}),
+		)
 	})
 }
 
@@ -287,13 +292,15 @@ func TestHTTPLocalOnlyAndCustomStatusCode(t *testing.T) {
 		Description: "Prevents accidental HTTP exposure of single-user LocalOnly session adapters, keeps outbound secret specs from emitting false OpenAPI bearerAuth, and supports 201/202/204 status codes via ResponseMeta.",
 		Tags:        []string{"http", "security"},
 	}, func(c *claims.C) {
-		c.Step("Refuse api-agent handler construction for LocalOnly apps", func() {
-			localApp := uai.NewApp("portal-local", "0.2.0", "Local portal")
-			localApp.LocalOnly = true
-			if _, err := httpapi.NewHandler(localApp, httpapi.Config{}); err == nil {
-				c.Fatal("expected LocalOnly app to fail closed in httpapi.NewHandler")
-			}
-		})
+		bndHTTP.Verify(c,
+			claims.Reject("refuses LocalOnly apps from exposing network HTTP surfaces", func() {
+				localApp := uai.NewApp("portal-local", "0.2.0", "Local portal")
+				localApp.LocalOnly = true
+				if _, err := httpapi.NewHandler(localApp, httpapi.Config{}); err == nil {
+					c.Fatal("expected LocalOnly app to fail closed in httpapi.NewHandler")
+				}
+			}),
+		)
 
 		c.Step("Verify ResponseMeta.StatusCode 201 Created and inbound-only OpenAPI bearerAuth", func() {
 			type createIn struct {
@@ -319,11 +326,11 @@ func TestHTTPLocalOnlyAndCustomStatusCode(t *testing.T) {
 				c.Fatal(err)
 			}
 			oaRec := httptest.NewRecorder()
-			h.ServeHTTP(oaRec, newLoopbackReq(t, http.MethodGet, "/openapi.json", ""))
+			h.ServeHTTP(oaRec, newLoopbackReq(c, http.MethodGet, "/openapi.json", ""))
 			if oaRec.Code != http.StatusOK || strings.Contains(oaRec.Body.String(), `"bearerAuth"`) {
 				c.Fatalf("expected no bearerAuth when inbound AuthVerifier is nil: code=%d body=%s", oaRec.Code, oaRec.Body.String())
 			}
-			postReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:8080/v1/items", strings.NewReader(`{"name":"n1"}`))
+			postReq := httptest.NewRequestWithContext(c.Context(), http.MethodPost, "http://127.0.0.1:8080/v1/items", strings.NewReader(`{"name":"n1"}`))
 			postReq.Host = "127.0.0.1:8080"
 			postReq.Header.Set("Content-Type", "application/json")
 			rec := httptest.NewRecorder()
@@ -331,14 +338,13 @@ func TestHTTPLocalOnlyAndCustomStatusCode(t *testing.T) {
 			if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"id":"n1"`) {
 				c.Fatalf("expected 201 Created from ResponseMeta.StatusCode, got %d %s", rec.Code, rec.Body.String())
 			}
-			c.Record("local_only_and_status_verified", true)
 		})
 	})
 }
 
-func newLoopbackReq(t *testing.T, method, path, authHdr string) *http.Request {
-	t.Helper()
-	req := httptest.NewRequestWithContext(t.Context(), method, "http://127.0.0.1:8080"+path, http.NoBody)
+func newLoopbackReq(c *claims.C, method, path, authHdr string) *http.Request {
+	c.Helper()
+	req := httptest.NewRequestWithContext(c.Context(), method, "http://127.0.0.1:8080"+path, http.NoBody)
 	req.Host = "127.0.0.1:8080"
 	if authHdr != "" {
 		req.Header.Set("Authorization", authHdr)
