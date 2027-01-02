@@ -3,7 +3,7 @@ module github.com/fmind/uai/surfaces
 go 1.27
 
 require (
-	github.com/fmind/go-claims v0.11.0
+	github.com/fmind/go-claims v0.11.2
 	github.com/fmind/uai v0.2.0
 	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/google/jsonschema-go v0.4.4
