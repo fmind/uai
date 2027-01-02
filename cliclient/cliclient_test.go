@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -97,12 +99,35 @@ func TestRunAndRunJSON(t *testing.T) {
 		t.Fatalf("expected CodeNotFound for missing bin, got %v", err)
 	}
 
-	// Real subprocess execution with temp executable in PATH.
+	// Real subprocess execution with a compiled cross-platform helper binary in PATH.
 	binDir := t.TempDir()
-	scriptPath := filepath.Join(binDir, "fake-uai")
-	script := "#!/bin/sh\nif [ \"$1\" = \"fail\" ]; then\n  echo '{\"error_code\":\"rate_limited\",\"message\":\"slow\",\"retry_after_ms\":500}' >&2\n  exit 7\nfi\necho '{\"ok\":7}'\n"
-	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+	srcDir := t.TempDir()
+	helperSrc := `package main
+
+import (
+	"fmt"
+	"os"
+)
+
+func main() {
+	if len(os.Args) > 1 && os.Args[1] == "fail" {
+		fmt.Fprintln(os.Stderr, "{\"error_code\":\"rate_limited\",\"message\":\"slow\",\"retry_after_ms\":500}")
+		os.Exit(7)
+	}
+	fmt.Println("{\"ok\":7}")
+}
+`
+	srcFile := filepath.Join(srcDir, "main.go")
+	if err := os.WriteFile(srcFile, []byte(helperSrc), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	binName := "fake-uai"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	buildCmd := exec.CommandContext(t.Context(), "go", "build", "-o", filepath.Join(binDir, binName), srcFile)
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("build helper binary failed: %v\n%s", err, out)
 	}
 	envPath := binDir + string(os.PathListSeparator) + os.Getenv("PATH")
 	res, err := cliclient.RunJSON[payload](t.Context(), "fake-uai", []string{"ok"}, cliclient.Options{

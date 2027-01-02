@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"syscall"
@@ -231,17 +232,23 @@ func resolveBinInPath(bin, pathEnv string) (string, error) {
 	if pathEnv == "" {
 		return exec.LookPath(bin)
 	}
+	names := []string{bin}
+	if runtime.GOOS == "windows" {
+		names = []string{bin + ".exe", bin + ".cmd", bin + ".bat", bin}
+	}
 	for _, dir := range filepath.SplitList(pathEnv) {
 		if dir == "" {
 			continue
 		}
-		candidate := filepath.Join(dir, bin)
-		info, err := os.Stat(candidate)
-		if err != nil || info.IsDir() {
-			continue
-		}
-		if info.Mode()&0o111 != 0 {
-			return candidate, nil
+		for _, name := range names {
+			candidate := filepath.Join(dir, name)
+			info, err := os.Stat(candidate)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			if runtime.GOOS == "windows" || info.Mode()&0o111 != 0 {
+				return candidate, nil
+			}
 		}
 	}
 	return "", exec.ErrNotFound
