@@ -10,9 +10,11 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -112,6 +114,7 @@ type ClientCredentialsConfig struct {
 	ScopeSeparator    string
 	UseBasicAuth      bool
 	ExtraParams       map[string]string
+	TokenEnvelopeKey  string
 	RefreshSkew       time.Duration
 	AllowLoopback     bool
 	AllowInsecureHTTP bool
@@ -191,7 +194,7 @@ func (s *ClientCredentialsSource) Token(ctx context.Context) (Token, error) {
 			form.Set("client_secret", clientSecret)
 		}
 	}
-	tok, err := postTokenForm(ctx, s.client, s.cfg.TokenURL, form, headers, now)
+	tok, err := postTokenForm(ctx, s.client, s.cfg.TokenURL, form, headers, s.cfg.TokenEnvelopeKey, now)
 	if err != nil {
 		return Token{}, err
 	}
@@ -241,6 +244,7 @@ type OAuth2Provider struct {
 	UseBasicAuth      bool
 	ExtraAuthParams   map[string]string
 	ExtraTokenParams  map[string]string
+	TokenEnvelopeKey  string
 	AllowLoopback     bool
 	AllowInsecureHTTP bool
 	AllowedHTTPSPorts []int
@@ -356,7 +360,7 @@ func (p OAuth2Provider) ExchangeCode(ctx context.Context, clientID, clientSecret
 			form.Set("client_secret", clientSecret)
 		}
 	}
-	return postTokenForm(ctx, client, p.TokenURL, form, headers, p.now())
+	return postTokenForm(ctx, client, p.TokenURL, form, headers, p.TokenEnvelopeKey, p.now())
 }
 
 // Refresh exchanges a refresh token for a fresh Token over an SSRF-pinned client.
@@ -388,7 +392,7 @@ func (p OAuth2Provider) Refresh(ctx context.Context, clientID, clientSecret, ref
 			form.Set("client_secret", clientSecret)
 		}
 	}
-	tok, err := postTokenForm(ctx, client, p.TokenURL, form, headers, p.now())
+	tok, err := postTokenForm(ctx, client, p.TokenURL, form, headers, p.TokenEnvelopeKey, p.now())
 	if err != nil {
 		return Token{}, err
 	}
@@ -546,14 +550,14 @@ func (cb *LoopbackCallback) Close(ctx context.Context) error {
 }
 
 type tokenWire struct {
-	AccessToken  string `json:"access_token"`
-	TokenType    string `json:"token_type"`
-	RefreshToken string `json:"refresh_token"`
-	Scope        string `json:"scope"`
-	ExpiresIn    int64  `json:"expires_in"`
+	AccessToken  string  `json:"access_token"`
+	TokenType    string  `json:"token_type"`
+	RefreshToken string  `json:"refresh_token"`
+	Scope        string  `json:"scope"`
+	ExpiresIn    float64 `json:"expires_in"`
 }
 
-func postTokenForm(ctx context.Context, client *httpclient.Client, tokenURL string, form url.Values, headers map[string]string, now time.Time) (Token, error) {
+func postTokenForm(ctx context.Context, client *httpclient.Client, tokenURL string, form url.Values, headers map[string]string, envelopeKey string, now time.Time) (Token, error) {
 	encoded := form.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, tokenURL, strings.NewReader(encoded))
 	if err != nil {
@@ -572,16 +576,28 @@ func postTokenForm(ctx context.Context, client *httpclient.Client, tokenURL stri
 	if resp.StatusCode >= 400 {
 		return Token{}, uai.UpstreamError(fmt.Sprintf("OAuth2 token endpoint returned HTTP %d", resp.StatusCode), nil)
 	}
+	payload := resp.Body
+	if key := strings.TrimSpace(envelopeKey); key != "" {
+		var outer map[string]jsontext.Value
+		if err := json.Unmarshal(payload, &outer); err != nil {
+			return Token{}, uai.UpstreamError("decode OAuth2 token envelope", err)
+		}
+		inner, ok := outer[key]
+		if !ok || len(inner) == 0 || string(inner) == "null" {
+			return Token{}, uai.UpstreamError("OAuth2 token response missing envelope key "+key, nil)
+		}
+		payload = inner
+	}
 	var wire tokenWire
-	if err := json.Unmarshal(resp.Body, &wire); err != nil {
+	if err := json.Unmarshal(payload, &wire); err != nil {
 		return Token{}, uai.UpstreamError("decode OAuth2 token response", err)
 	}
 	if strings.TrimSpace(wire.AccessToken) == "" {
 		return Token{}, uai.UpstreamError("OAuth2 token response missing access_token", nil)
 	}
 	var exp time.Time
-	if wire.ExpiresIn > 0 {
-		exp = now.Add(time.Duration(wire.ExpiresIn) * time.Second).UTC()
+	if wire.ExpiresIn > 0 && !math.IsNaN(wire.ExpiresIn) && !math.IsInf(wire.ExpiresIn, 0) {
+		exp = now.Add(time.Duration(int64(wire.ExpiresIn)) * time.Second).UTC()
 	}
 	return Token{
 		AccessToken:  strings.TrimSpace(wire.AccessToken),

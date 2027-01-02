@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -564,5 +565,147 @@ func TestOAuth2ConfigSecretsFallbackAndSessionRefreshSecretNames(t *testing.T) {
 	pkceReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.example.com/v1/me", http.NoBody)
 	if err := pkceAuth.Authenticate(t.Context(), pkceReq); err != nil {
 		t.Fatalf("expected PKCE refresh without optional ClientSecretName to succeed, got %v", err)
+	}
+}
+
+func TestOAuth2TokenEnvelopeKeyAndCrossInstanceLockRefresh(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2027, 1, 2, 15, 0, 0, 0, time.UTC)
+	var refreshCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/missing-body":
+			_, _ = w.Write([]byte(`{"status":503,"error":"invalid_grant"}`))
+		case "/withings":
+			if r.Form.Get("grant_type") == "refresh_token" {
+				if r.Form.Get("refresh_token") != "rt-1" {
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				n := refreshCalls.Add(1)
+				if n > 1 {
+					// Single-use refresh token rejects any concurrent second exchange.
+					w.WriteHeader(http.StatusUnauthorized)
+					return
+				}
+				time.Sleep(40 * time.Millisecond)
+				_, _ = w.Write([]byte(`{"status":0,"body":{"access_token":"at-2","refresh_token":"rt-2","expires_in":10800,"token_type":"Bearer"}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"status":0,"body":{"access_token":"at-cc","expires_in":3600,"token_type":"Bearer"}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	// 1. Nested envelope works on ClientCredentialsSource and fails closed when envelope key is absent.
+	ccSrc, err := auth.NewClientCredentialsSource(auth.ClientCredentialsConfig{
+		TokenURL:          srv.URL + "/withings",
+		ClientID:          "cid",
+		ClientSecret:      "csec",
+		TokenEnvelopeKey:  "body",
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		Now:               func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ccTok, err := ccSrc.Token(t.Context())
+	if err != nil || ccTok.AccessToken != "at-cc" {
+		t.Fatalf("envelope ClientCredentialsSource failed: tok=%+v err=%v", ccTok, err)
+	}
+	badProv := auth.OAuth2Provider{
+		TokenURL:          srv.URL + "/missing-body",
+		TokenEnvelopeKey:  "body",
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		Now:               func() time.Time { return now },
+	}
+	if _, err := badProv.Refresh(t.Context(), "cid", "csec", "rt-1"); err == nil {
+		t.Fatal("expected missing envelope key to fail closed")
+	}
+
+	// 2. Two independent SessionAuthenticator instances sharing one directory
+	// serialize single-use refresh token rotation via flock + double-checked load.
+	storeDir := t.TempDir()
+	store1 := &auth.SessionStore{Dir: storeDir, Now: func() time.Time { return now }}
+	store2 := &auth.SessionStore{Dir: storeDir, Now: func() time.Time { return now }}
+	if err := store1.Save("withings", auth.SessionRecord{
+		Kind:      auth.KindOAuth2,
+		Token:     auth.Token{AccessToken: "at-1", RefreshToken: "rt-1", ExpiresAt: now.Add(-time.Minute)},
+		ExpiresAt: now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	makeAuth := func(st *auth.SessionStore) httpclient.Authenticator {
+		a, err := auth.NewSessionAuthenticator(auth.SessionAuthenticatorConfig{
+			Store:        st,
+			Profile:      "withings",
+			AllowedHosts: []string{"wbsapi.withings.net"},
+			ClientID:     "cid",
+			ClientSecret: "csec",
+			Now:          func() time.Time { return now },
+			OAuth2: &auth.OAuth2Provider{
+				TokenURL:          srv.URL + "/withings",
+				ExtraTokenParams:  map[string]string{"action": "requesttoken"},
+				TokenEnvelopeKey:  "body",
+				AllowLoopback:     true,
+				AllowInsecureHTTP: true,
+				Now:               func() time.Time { return now },
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	a1 := makeAuth(store1)
+	a2 := makeAuth(store2)
+
+	const workers = 6
+	errs := make(chan error, workers)
+	auths := make(chan string, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		idx := i
+		wg.Go(func() {
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://wbsapi.withings.net/measure", http.NoBody)
+			target := a1
+			if idx%2 == 1 {
+				target = a2
+			}
+			if err := target.Authenticate(t.Context(), req); err != nil {
+				errs <- err
+				return
+			}
+			auths <- req.Header.Get("Authorization")
+		})
+	}
+	wg.Wait()
+	close(errs)
+	close(auths)
+
+	for err := range errs {
+		t.Fatalf("concurrent locked refresh failed: %v", err)
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 upstream refresh under flock, got %d", got)
+	}
+	for hdr := range auths {
+		if hdr != "Bearer at-2" {
+			t.Fatalf("expected Bearer at-2 on every caller, got %q", hdr)
+		}
+	}
+	saved, ok, err := store2.Load("withings")
+	if err != nil || !ok || saved.Token.RefreshToken != "rt-2" {
+		t.Fatalf("expected persisted rotated refresh token rt-2, got ok=%v rec=%+v err=%v", ok, saved, err)
 	}
 }

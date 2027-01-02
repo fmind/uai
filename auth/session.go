@@ -121,8 +121,44 @@ func (s *SessionStore) ResolveDir() (string, error) {
 	return filepath.Join(home, ".local", "state", app, "sessions"), nil
 }
 
-// Save writes rec atomically with 0600 permissions inside the 0700 session root.
+// WithLock executes fn while holding an exclusive cross-process file lock
+// (flock on Unix) for the given session profile inside the confined store root.
+func (s *SessionStore) WithLock(name string, fn func() error) error {
+	rel, err := sessionFileName(name)
+	if err != nil {
+		return err
+	}
+	dir, err := s.ResolveDir()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return uai.IOError("create session directory", err)
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return uai.IOError("open session store root", err)
+	}
+	defer func() { _ = root.Close() }()
+
+	lockName := strings.TrimSuffix(rel, ".json") + ".lock"
+	unlock, err := lockSessionFile(root, lockName)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
+}
+
+// Save writes rec atomically with 0600 permissions inside the 0700 session root
+// while holding the per-profile cross-process lock.
 func (s *SessionStore) Save(name string, rec SessionRecord) error {
+	return s.WithLock(name, func() error {
+		return s.saveUnlocked(name, rec)
+	})
+}
+
+func (s *SessionStore) saveUnlocked(name string, rec SessionRecord) error {
 	rel, err := sessionFileName(name)
 	if err != nil {
 		return err
@@ -428,23 +464,46 @@ func (a *sessionAuthenticator) Authenticate(ctx context.Context, req *http.Reque
 		if !canRefresh {
 			return uai.AuthError("session expired", hint)
 		}
-		prov := *a.cfg.OAuth2
-		if prov.Now == nil {
-			prov.Now = a.cfg.Now
-		}
-		clientID, clientSecret, cErr := a.resolveOAuthClientCreds(ctx)
-		if cErr != nil {
-			return cErr
-		}
-		refreshed, rErr := prov.Refresh(ctx, clientID, clientSecret, rec.Token.RefreshToken)
-		if rErr != nil {
-			return uai.AuthError("session refresh failed", hint).WithCause(rErr)
-		}
-		rec.Token = refreshed
-		rec.ExpiresAt = refreshed.ExpiresAt
-		rec.UpdatedAt = now.UTC()
-		if sErr := a.cfg.Store.Save(a.cfg.Profile, rec); sErr != nil {
-			return sErr
+		if err := a.cfg.Store.WithLock(a.cfg.Profile, func() error {
+			// Re-load inside the cross-process lock so concurrent callers
+			// reuse a token already rotated by another process.
+			latest, exists, lErr := a.cfg.Store.Load(a.cfg.Profile)
+			if lErr != nil {
+				return lErr
+			}
+			if !exists {
+				return uai.AuthError("no active session", hint)
+			}
+			nowLocked := a.cfg.Now()
+			if !latest.IsExpired(nowLocked, skew) && strings.TrimSpace(latest.Token.AccessToken) != "" {
+				rec = latest
+				return nil
+			}
+			if latest.Kind != KindOAuth2 || latest.Token.RefreshToken == "" {
+				return uai.AuthError("session expired", hint)
+			}
+			prov := *a.cfg.OAuth2
+			if prov.Now == nil {
+				prov.Now = a.cfg.Now
+			}
+			clientID, clientSecret, cErr := a.resolveOAuthClientCreds(ctx)
+			if cErr != nil {
+				return cErr
+			}
+			refreshed, rErr := prov.Refresh(ctx, clientID, clientSecret, latest.Token.RefreshToken)
+			if rErr != nil {
+				return uai.AuthError("session refresh failed", hint).WithCause(rErr)
+			}
+			latest.Token = refreshed
+			latest.ExpiresAt = refreshed.ExpiresAt
+			latest.UpdatedAt = nowLocked.UTC()
+			if sErr := a.cfg.Store.saveUnlocked(a.cfg.Profile, latest); sErr != nil {
+				return sErr
+			}
+			rec = latest
+			return nil
+		}); err != nil {
+			return err
 		}
 	}
 

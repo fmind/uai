@@ -5,9 +5,12 @@ package auth
 import (
 	"io/fs"
 	"os"
+	"sync"
 
 	"github.com/fmind/uai"
 )
+
+var nonUnixSessionLocks sync.Map
 
 func openSessionNoFollow(root *os.Root, relName string) (*os.File, error) {
 	info, err := root.Lstat(relName)
@@ -22,4 +25,11 @@ func openSessionNoFollow(root *os.Root, relName string) (*os.File, error) {
 
 func checkSessionFileOwnershipAndPerm(_ fs.FileInfo) error {
 	return nil
+}
+
+func lockSessionFile(_ *os.Root, lockName string) (func(), error) {
+	actual, _ := nonUnixSessionLocks.LoadOrStore(lockName, &sync.Mutex{})
+	mu, _ := actual.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock, nil
 }
