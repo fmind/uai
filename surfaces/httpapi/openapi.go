@@ -114,7 +114,7 @@ func buildOpenAPI310(app *uai.App, cfg Config, hasPrompts bool) ([]byte, error) 
 	needsBearer := cfg.AuthVerifier != nil
 	for _, op := range app.Operations() {
 		httpPath := op.HTTPPath()
-		if httpPath == "" || (!op.Annotations().ReadOnly && !cfg.AllowMutations) {
+		if httpPath == "" || op.LocalOnly() || (!op.Annotations().ReadOnly && !cfg.AllowMutations) {
 			continue
 		}
 		opDoc := buildOpenAPIOperation(op, components, cfg.IdempotencyStore != nil, needsBearer)
@@ -376,7 +376,7 @@ func partitionInputSchema(op *uai.Operation, inputSchema *jsonschema.Schema, ide
 			Schema:   ps,
 		})
 	}
-	if method := op.HTTPMethod(); method == http.MethodGet || method == http.MethodHead {
+	if method := op.HTTPMethod(); method == http.MethodGet || method == http.MethodHead || method == http.MethodDelete {
 		propNames := make([]string, 0, len(inputSchema.Properties))
 		for name := range inputSchema.Properties {
 			if _, isPath := pathSet[name]; !isPath {

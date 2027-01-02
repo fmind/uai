@@ -123,7 +123,7 @@ func acceptsMarkdown(accept string) bool {
 func (s *server) handleOpSchema(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSuffix(r.PathValue("op"), ".json")
 	op, ok := s.app.Operation(id)
-	if !ok || (!op.Annotations().ReadOnly && !s.cfg.AllowMutations) {
+	if !ok || op.HTTPPath() == "" || op.LocalOnly() || (!op.Annotations().ReadOnly && !s.cfg.AllowMutations) {
 		s.writeProblem(w, uai.NotFoundError("operation schema not found"))
 		return
 	}
@@ -157,7 +157,7 @@ func (s *server) handleLLMsTxt(w http.ResponseWriter, _ *http.Request) {
 	}
 	fmt.Fprintf(&b, "\n## Operations\n\n")
 	for _, op := range s.app.Operations() {
-		if op.HTTPPath() == "" || (!op.Annotations().ReadOnly && !s.cfg.AllowMutations) {
+		if op.HTTPPath() == "" || op.LocalOnly() || (!op.Annotations().ReadOnly && !s.cfg.AllowMutations) {
 			continue
 		}
 		fmt.Fprintf(&b, "- `%s %s` (`%s`): %s\n", op.HTTPMethod(), op.HTTPPath(), op.ID(), op.Summary())

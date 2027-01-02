@@ -464,6 +464,15 @@ func collectAppSecretEnvVars(app *uai.App) []ServerEnvVar {
 				required[orig.SecretName] = true
 			}
 		}
+		for _, sec := range orig.Secrets {
+			if sec == "" {
+				continue
+			}
+			seen[sec] = struct{}{}
+			if orig.SecretRequired {
+				required[sec] = true
+			}
+		}
 	}
 	for _, op := range app.Operations() {
 		authSpec := op.Auth()

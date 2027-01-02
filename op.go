@@ -162,13 +162,13 @@ type AuthSpec struct {
 
 // Origin declares a pinned upstream API origin with per-origin credential scope.
 type Origin struct {
-	Name           string `json:"name"`
-	BaseURL        string `json:"base_url"`
-	MountPrefix    string `json:"mount_prefix,omitzero"`
-	SecretName     string `json:"secret_name,omitzero"`
-	SecretRequired bool   `json:"secret_required,omitzero"`
-	AuthHeader     string `json:"auth_header,omitzero"`
-	AuthPrefix     string `json:"auth_prefix,omitzero"`
+	Name           string   `json:"name"`
+	BaseURL        string   `json:"base_url"`
+	SecretName     string   `json:"secret_name,omitzero"`
+	Secrets        []string `json:"secrets,omitempty"`
+	SecretRequired bool     `json:"secret_required,omitzero"`
+	AuthHeader     string   `json:"auth_header,omitzero"`
+	AuthPrefix     string   `json:"auth_prefix,omitzero"`
 }
 
 // Example records one typed input/output example compiled into schema introspection and OpenAPI.
@@ -240,6 +240,52 @@ func SetResponseMeta(ctx context.Context, meta ResponseMeta) {
 	}
 }
 
+// MarkAuthenticated records that outbound credentials were attached during this
+// operation invocation so HTTP surfaces emit private, no-store headers instead
+// of public cache headers.
+func MarkAuthenticated(ctx context.Context) {
+	if slot, ok := ctx.Value(responseMetaKey{}).(*responseMetaSlot); ok && slot != nil {
+		slot.markAuthenticated()
+	}
+}
+
+// ResolveSecret resolves a named secret from ctx first and falls back to
+// fallback when ctx has no lookup or does not define name. Whenever a non-empty
+// secret is found, MarkAuthenticated(ctx) is recorded automatically.
+func ResolveSecret(ctx context.Context, fallback SecretLookup, name string, required bool) (string, bool, error) {
+	cleanName := strings.TrimSpace(name)
+	if cleanName == "" {
+		return "", false, nil
+	}
+	if ctxLookup := SecretsFromContext(ctx); ctxLookup != nil {
+		val, ok, err := ctxLookup.Get(ctx, cleanName)
+		if err != nil {
+			return "", false, err
+		}
+		if ok && strings.TrimSpace(val) != "" {
+			MarkAuthenticated(ctx)
+			return strings.TrimSpace(val), true, nil
+		}
+	}
+	if fallback != nil {
+		val, ok, err := fallback.Get(ctx, cleanName)
+		if err != nil {
+			return "", false, err
+		}
+		if ok && strings.TrimSpace(val) != "" {
+			MarkAuthenticated(ctx)
+			return strings.TrimSpace(val), true, nil
+		}
+	}
+	if required {
+		return "", false, AuthError(
+			fmt.Sprintf("credential %s is not configured", cleanName),
+			fmt.Sprintf("Set %s in environment or store it in a 0600 secret file", cleanName),
+		)
+	}
+	return "", false, nil
+}
+
 type trackingSecretLookup struct {
 	inner SecretLookup
 	slot  *responseMetaSlot
@@ -273,6 +319,7 @@ type OpSpec[In, Out any] struct {
 	Auth              AuthSpec
 	Timeout           time.Duration
 	DryRun            DryRunHandler[In]
+	LocalOnly         bool
 	SupportsFields    bool
 	KeepRequired      []string
 	CursorParam       string
@@ -305,6 +352,7 @@ type Operation struct {
 	auth             AuthSpec
 	timeout          time.Duration
 	hasDryRun        bool
+	localOnly        bool
 	isPaged          bool
 	supportsFields   bool
 	keepRequired     []string
@@ -363,6 +411,10 @@ func (op *Operation) Timeout() time.Duration { return op.timeout }
 
 // HasDryRun reports whether this operation defines a DryRun preview handler.
 func (op *Operation) HasDryRun() bool { return op.hasDryRun }
+
+// LocalOnly reports whether this operation interacts with caller-local state
+// (such as confined disk downloads) and must stay off remote HTTP/MCP servers.
+func (op *Operation) LocalOnly() bool { return op.localOnly }
 
 // IsPaged reports whether this operation returns a canonical uai.Page[T] envelope.
 func (op *Operation) IsPaged() bool { return op.isPaged }

@@ -91,7 +91,7 @@ func attachNestedCommand(roots map[string]*ufcli.Command, groupDescs map[string]
 		}
 		roots[path[0]] = parent
 	}
-	for _, seg := range path[1 : len(path)-1] {
+	for i, seg := range path[1 : len(path)-1] {
 		var next *ufcli.Command
 		for _, child := range parent.Commands {
 			if child.Name == seg {
@@ -100,8 +100,11 @@ func attachNestedCommand(roots map[string]*ufcli.Command, groupDescs map[string]
 			}
 		}
 		if next == nil {
+			dottedPrefix := strings.Join(path[:i+2], ".")
 			usage := seg + " operations"
-			if custom := strings.TrimSpace(groupDescs[seg]); custom != "" {
+			if custom := strings.TrimSpace(groupDescs[dottedPrefix]); custom != "" {
+				usage = custom
+			} else if custom := strings.TrimSpace(groupDescs[seg]); custom != "" {
 				usage = custom
 			}
 			next = &ufcli.Command{Name: seg, Usage: usage}
@@ -265,19 +268,33 @@ func runJSONLAction(ctx context.Context, rt *Runtime, op *uai.Operation, rawInpu
 
 func setNextCursorParam(rawInput map[string]any, op *uai.Operation, nextCursor string) error { //allow:dynamic-map schema-less JSON AST CLI input
 	field := resolveCursorField(op)
-	var prop *jsonschema.Schema
-	if inSchema := op.InputSchema(); inSchema != nil {
-		prop = inSchema.Properties[field]
+	segs := strings.Split(field, ".")
+	prop := op.InputSchema()
+	target := rawInput
+	for _, seg := range segs[:len(segs)-1] {
+		if prop != nil {
+			prop = prop.Properties[seg]
+		}
+		nextMap, ok := target[seg].(map[string]any) //allow:dynamic-map nested cursor container object
+		if !ok || nextMap == nil {
+			nextMap = map[string]any{} //allow:dynamic-map nested cursor container object
+			target[seg] = nextMap
+		}
+		target = nextMap
+	}
+	leaf := segs[len(segs)-1]
+	if prop != nil {
+		prop = prop.Properties[leaf]
 	}
 	if effectiveType(prop) == "integer" {
 		v, err := strconv.Atoi(nextCursor)
 		if err != nil {
 			return uai.UpstreamError("upstream pagination returned non-integer page cursor", err)
 		}
-		rawInput[field] = v
+		target[leaf] = v
 		return nil
 	}
-	rawInput[field] = nextCursor
+	target[leaf] = nextCursor
 	return nil
 }
 
@@ -499,7 +516,11 @@ func overlayFlagValue(dst map[string]any, propName string, prop *jsonschema.Sche
 			if err != nil {
 				return err
 			}
-			dst[propName] = parsed
+			if existing, ok := dst[propName].(map[string]any); ok && existing != nil { //allow:dynamic-map merge map flags onto --input map
+				maps.Copy(existing, parsed)
+			} else {
+				dst[propName] = parsed
+			}
 		} else {
 			obj, err := uai.DecodeExactJSONObject([]byte(c.String(flagName)))
 			if err != nil {

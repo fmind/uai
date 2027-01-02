@@ -1,6 +1,6 @@
-// Command uai scaffolds ready-to-run Universal Agent Interface (UAI)
-// projects targeting Go SDK, CLI, MCP, HTTP api-agent, HTTP api-native,
-// UTCP, Agent Skills, Prompts, and Agent Plugins 1.1.0.
+// Command uai scaffolds and verifies Universal Agent Interface (UAI)
+// projects targeting pure Go SDKs, agent-first CLIs, stateless MCP, curated
+// HTTP api-agent, Agent Skills, Prompts, and Agent Plugins 1.1.0.
 package main
 
 import (
@@ -17,7 +17,7 @@ import (
 	"github.com/fmind/uai"
 )
 
-var version = "0.2.0-dev"
+var version = "0.4.0-dev"
 
 func main() {
 	os.Exit(executeMain())
@@ -68,13 +68,15 @@ func buildCommand(stdout, stderr io.Writer) *ufcli.Command {
 func buildInitCommand(stdout io.Writer) *ufcli.Command {
 	return &ufcli.Command{
 		Name:      "init",
-		Usage:     "Create a runnable UAI project (minimal, sdk, local, or from an OpenAPI JSON spec)",
+		Usage:     "Create a runnable UAI project (minimal, sdk, local, portal, or from an OpenAPI 3.0/3.1 spec)",
 		ArgsUsage: "<name>",
 		Flags: []ufcli.Flag{
 			&ufcli.StringFlag{Name: "dir", Usage: "Target directory (defaults to ./<name>)"},
 			&ufcli.StringFlag{Name: "module", Usage: "Go module path (defaults to github.com/example/<name>)"},
 			&ufcli.StringFlag{Name: "template", Value: "minimal", Usage: "Project layout: minimal, sdk, local, or portal"},
 			&ufcli.StringFlag{Name: "from-openapi", Usage: "Optional local OpenAPI 3.0/3.1 JSON or YAML file to scaffold typed operations from"},
+			&ufcli.StringSliceFlag{Name: "tag", Usage: "Filter --from-openapi operations by OpenAPI tag (repeatable or comma-separated)"},
+			&ufcli.StringSliceFlag{Name: "include", Usage: "Filter --from-openapi operations by ID or path prefix (repeatable or comma-separated)"},
 			&ufcli.BoolFlag{Name: "force", Usage: "Overwrite existing files in target directory"},
 		},
 		Action: func(_ context.Context, c *ufcli.Command) error {
@@ -87,6 +89,8 @@ func buildInitCommand(stdout io.Writer) *ufcli.Command {
 				Module:      c.String("module"),
 				Template:    c.String("template"),
 				FromOpenAPI: c.String("from-openapi"),
+				Tags:        c.StringSlice("tag"),
+				Include:     c.StringSlice("include"),
 				Force:       c.Bool("force"),
 			}
 			res, err := scaffoldProject(opts)

@@ -158,3 +158,65 @@ func TestMCPHTTPPerPrincipalSSELimiterExternalAuthAndPublicGate(t *testing.T) {
 		t.Fatalf("expected alice to succeed after SSE stream release, got %d", rec.Code)
 	}
 }
+
+func TestMCPAllowedGroupsAndLocalOnlyIsolation(t *testing.T) {
+	t.Parallel()
+
+	type in struct {
+		ID string `json:"id"`
+	}
+	type out struct {
+		ID string `json:"id"`
+	}
+
+	app := uai.NewApp("filter-demo", "0.4.0", "MCP groups and LocalOnly test")
+	uai.MustHandleRead(app, uai.OpSpec[in, out]{ID: "datasets.get", Summary: "Get dataset"}, func(_ context.Context, v in) (out, error) { return out(v), nil })
+	uai.MustHandleRead(app, uai.OpSpec[in, out]{ID: "tabular.query", Summary: "Query tabular"}, func(_ context.Context, v in) (out, error) { return out(v), nil })
+	uai.MustHandleWrite(app, uai.OpSpec[in, out]{
+		ID:        "resources.download",
+		Summary:   "Download locally",
+		LocalOnly: true,
+	}, func(_ context.Context, v in) (out, error) { return out(v), nil })
+
+	// Unknown AllowedGroups and LocalOnly-only groups on HTTP MCP both fail closed.
+	if _, err := uaimcp.NewServer(app, uaimcp.ServerOptions{AllowedGroups: []string{"typo"}}); err == nil {
+		t.Fatal("expected unknown AllowedGroups to fail closed")
+	}
+	if _, err := uaimcp.NewServer(app, uaimcp.ServerOptions{AllowMutations: true, AllowedGroups: []string{"resources"}}); err == nil {
+		t.Fatal("expected LocalOnly-only AllowedGroups on HTTP MCP to fail closed")
+	}
+
+	// HTTP MCP exposes only allowed groups and never exposes LocalOnly operations.
+	httpSrv, err := uaimcp.NewServer(app, uaimcp.ServerOptions{
+		AllowMutations: true,
+		AllowedGroups:  []string{"datasets"},
+	})
+	if err != nil {
+		t.Fatalf("NewServer(AllowedGroups): %v", err)
+	}
+	h, err := httpSrv.NewHTTPHandler(uaimcp.HTTPConfig{Mode: uaimcp.ModeStatelessJSON})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:8080/mcp", bytes.NewBufferString(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}`))
+	req.Host = "127.0.0.1:8080"
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json, text/event-stream")
+	listRec := httptest.NewRecorder()
+	h.ServeHTTP(listRec, req)
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), "filter_demo_datasets_get") || strings.Contains(listRec.Body.String(), "tabular_query") || strings.Contains(listRec.Body.String(), "resources_download") {
+		t.Fatalf("expected only datasets tool on filtered HTTP MCP, got %d body=%s", listRec.Code, listRec.Body.String())
+	}
+
+	// LocalTransport server refuses HTTP exposure fail-closed.
+	localSrv, err := uaimcp.NewServer(app, uaimcp.ServerOptions{
+		AllowMutations: true,
+		LocalTransport: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := localSrv.NewHTTPHandler(uaimcp.HTTPConfig{Mode: uaimcp.ModeStatelessJSON}); err == nil {
+		t.Fatal("expected NewHTTPHandler to refuse LocalTransport server")
+	}
+}

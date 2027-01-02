@@ -52,6 +52,8 @@ func SupportedProtocolVersions() []string {
 // ServerOptions configures an MCP Server projected from a uai.App.
 type ServerOptions struct {
 	AllowMutations bool
+	LocalTransport bool
+	AllowedGroups  []string
 	PublicURL      string
 	ServerName     string
 	AuthEnabled    bool
@@ -66,6 +68,8 @@ type Server struct {
 	App            *uai.App
 	SDK            *sdkmcp.Server
 	AllowMutations bool
+	LocalTransport bool
+	AllowedGroups  []string
 	PublicURL      string
 	ServerName     string
 	AuthEnabled    bool
@@ -89,13 +93,17 @@ func NewServer(app *uai.App, opts ServerOptions) (*Server, error) {
 	if err := app.Validate(); err != nil {
 		return nil, err
 	}
+	allowedGroups, err := normalizeAndValidateGroups(app, opts.AllowedGroups, opts.LocalTransport)
+	if err != nil {
+		return nil, err
+	}
 	title := app.Title
 	if title == "" {
 		title = app.Name
 	}
 	instructions := fmt.Sprintf("Query %s tools cleanly with bounded limits and explicit fields.", title)
 	if app.SkillFS != nil {
-		instructions += fmt.Sprintf(" Read skill://%s/SKILL.md for workflows, auth rules, and domain quirks.", app.Name)
+		instructions += fmt.Sprintf(" Read skill://%s/SKILL.md for workflows, auth rules, and domain quirks.", app.EffectiveSkillSlug())
 	}
 
 	caps := &sdkmcp.ServerCapabilities{Tools: &sdkmcp.ToolCapabilities{}}
@@ -140,6 +148,8 @@ func NewServer(app *uai.App, opts ServerOptions) (*Server, error) {
 		App:            app,
 		SDK:            sdkSrv,
 		AllowMutations: opts.AllowMutations,
+		LocalTransport: opts.LocalTransport,
+		AllowedGroups:  allowedGroups,
 		PublicURL:      strings.TrimRight(strings.TrimSpace(opts.PublicURL), "/"),
 		ServerName:     srvName,
 		AuthEnabled:    opts.AuthEnabled,
@@ -260,6 +270,12 @@ func (s *Server) RenderServerCard(publicBaseURL string) ([]byte, error) {
 
 func (s *Server) registerTools() {
 	for _, op := range s.App.Operations() {
+		if op.LocalOnly() && !s.LocalTransport {
+			continue
+		}
+		if len(s.AllowedGroups) > 0 && !opMatchesAllowedGroups(op.ID(), s.AllowedGroups) {
+			continue
+		}
 		ann := op.Annotations()
 		toolName := formatToolName(s.App.Name, op.ID())
 		if ann.ReadOnly || s.AllowMutations {
@@ -374,7 +390,7 @@ func (s *Server) registerSkillResources() error {
 	if s.App.SkillFS == nil {
 		return nil
 	}
-	bundle, err := skill.Load(s.App.SkillFS, s.App.Name)
+	bundle, err := skill.Load(s.App.SkillFS, s.App.EffectiveSkillSlug())
 	if err != nil {
 		return err
 	}
@@ -675,6 +691,56 @@ func cloneInputSchemaForMCP(op *uai.Operation) *jsonschema.Schema {
 func formatToolName(service, opID string) string {
 	rep := strings.NewReplacer("-", "_", ".", "_", "/", "_", " ", "_")
 	return strings.ToLower(rep.Replace(service) + "_" + rep.Replace(opID))
+}
+
+func normalizeAndValidateGroups(app *uai.App, raw []string, localTransport bool) ([]string, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var groups []string
+	seen := make(map[string]struct{}, len(raw))
+	for _, entry := range raw {
+		for part := range strings.SplitSeq(entry, ",") {
+			clean := strings.Trim(strings.TrimSpace(part), ".")
+			if clean == "" {
+				continue
+			}
+			if _, dup := seen[clean]; dup {
+				continue
+			}
+			seen[clean] = struct{}{}
+			groups = append(groups, clean)
+		}
+	}
+	if len(groups) == 0 {
+		return nil, nil
+	}
+	ops := app.Operations()
+	for _, g := range groups {
+		matched := false
+		for _, op := range ops {
+			if op.LocalOnly() && !localTransport {
+				continue
+			}
+			if op.ID() == g || strings.HasPrefix(op.ID(), g+".") {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return nil, uai.UsageError(fmt.Sprintf("unknown MCP group %q", g))
+		}
+	}
+	return groups, nil
+}
+
+func opMatchesAllowedGroups(opID string, groups []string) bool {
+	for _, g := range groups {
+		if opID == g || strings.HasPrefix(opID, g+".") {
+			return true
+		}
+	}
+	return false
 }
 
 func extractStringSlice(v any) ([]string, error) {

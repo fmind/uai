@@ -129,6 +129,11 @@ func runConformanceChecks(ctx context.Context, opts checkOptions) (checkReport, 
 	if opts.Dir != "" {
 		checkRepoDir(opts.Dir, &report)
 	}
+	if opts.Bin != "" && opts.Dir != "" {
+		if resolved, err := exec.LookPath(opts.Bin); err == nil {
+			checkBinAgainstRepoDir(ctx, resolved, opts.Dir, &report)
+		}
+	}
 	if opts.URL != "" {
 		bearer, err := resolveBearerFromEnv(opts.BearerEnv)
 		if err != nil {
@@ -323,6 +328,44 @@ func checkRepoDir(dir string, report *checkReport) {
 	if found == 0 {
 		report.fail("dir.artifacts", "no UAI manifests (plugin.json/mcp.json/server.json), skills/, or prompts/ found in "+dir)
 	}
+}
+
+func checkBinAgainstRepoDir(ctx context.Context, bin, dir string, report *checkReport) {
+	hasPlugin := fileExistsInDir(dir, "plugin.json")
+	hasMCP := fileExistsInDir(dir, "mcp.json")
+	if hasPlugin || hasMCP {
+		if code, _, errOut := execBin(ctx, bin, "manifest", "check", "--dir", dir); code != 0 {
+			report.fail("bin.manifest_drift", fmt.Sprintf("manifest check --dir %s exited %d: %s", dir, code, compactLine(errOut)))
+		} else {
+			report.pass("bin.manifest_drift", "committed manifests match binary metadata with zero drift")
+		}
+	} else {
+		report.skip("bin.manifest_drift", "no plugin.json or mcp.json present in "+dir)
+	}
+	if dirExistsInDir(dir, "skills") {
+		if code, _, errOut := execBin(ctx, bin, "skill", "check"); code != 0 {
+			report.fail("bin.skill_check", fmt.Sprintf("skill check exited %d: %s", code, compactLine(errOut)))
+		} else {
+			report.pass("bin.skill_check", "embedded skill passes built-in check")
+		}
+	}
+	if dirExistsInDir(dir, "prompts") {
+		if code, _, errOut := execBin(ctx, bin, "prompt", "check"); code != 0 {
+			report.fail("bin.prompt_check", fmt.Sprintf("prompt check exited %d: %s", code, compactLine(errOut)))
+		} else {
+			report.pass("bin.prompt_check", "embedded prompts pass built-in check")
+		}
+	}
+}
+
+func fileExistsInDir(dir, name string) bool {
+	info, err := os.Lstat(filepath.Join(dir, name))
+	return err == nil && info.Mode().IsRegular()
+}
+
+func dirExistsInDir(dir, name string) bool {
+	info, err := os.Lstat(filepath.Join(dir, name))
+	return err == nil && info.IsDir()
 }
 
 func checkManifestFile(dir, filename, id string, verify func([]byte) error, report *checkReport) int {

@@ -76,7 +76,7 @@ func NewHandler(app *uai.App, cfg Config) (http.Handler, error) {
 	}
 	s := &server{app: app, cfg: cfg, inFlight: make(map[string]struct{})}
 	if app.SkillFS != nil {
-		b, err := skill.Load(app.SkillFS, app.Name)
+		b, err := skill.Load(app.SkillFS, app.EffectiveSkillSlug())
 		if err != nil {
 			return nil, err
 		}
@@ -191,7 +191,7 @@ func (s *server) registerRoutes(mux *http.ServeMux) error {
 		mux.Handle("POST /v1/prompts/{name}/render", s.gated(http.HandlerFunc(s.handlePromptRender)))
 	}
 	for _, op := range s.app.Operations() {
-		if op.HTTPPath() == "" {
+		if op.HTTPPath() == "" || op.LocalOnly() {
 			continue
 		}
 		if !op.Annotations().ReadOnly && !s.cfg.AllowMutations {
@@ -366,10 +366,10 @@ func (s *server) extractOpInput(w http.ResponseWriter, r *http.Request, op *uai.
 		}
 		in[p] = coerced
 	}
+	if err := bindQueryParams(in, r, op, pathSet); err != nil {
+		return nil, err
+	}
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		if err := bindQueryParams(in, r, op, pathSet); err != nil {
-			return nil, err
-		}
 		return in, nil
 	}
 	if err := requireJSONContentType(r, r.ContentLength != 0); err != nil {

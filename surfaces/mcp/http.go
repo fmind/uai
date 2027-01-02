@@ -77,6 +77,9 @@ func (s *Server) normalizeHTTPConfig(cfg HTTPConfig) (HTTPConfig, error) {
 	if cfg.Mode != ModeStatelessJSON && cfg.Mode != ModeStreamableSSE {
 		return HTTPConfig{}, uai.UsageError(fmt.Sprintf("unsupported MCP HTTP mode %q (expected stateless-json or streamable-sse)", cfg.Mode))
 	}
+	if s.LocalTransport {
+		return HTTPConfig{}, uai.ForbiddenError("local-transport MCP server cannot be exposed over HTTP")
+	}
 	if s.App.LocalOnly && cfg.ListenAddr != "" && !httpsec.IsLoopbackListen(cfg.ListenAddr) {
 		return HTTPConfig{}, uai.ForbiddenError("LocalOnly app cannot listen on non-loopback MCP HTTP addresses")
 	}

@@ -40,6 +40,9 @@ func TestInitMinimalSDKLocalAndOpenAPI(t *testing.T) {
 		if code := run(t.Context(), []string{"uai", "init", "demo-" + tmpl, "--dir", dir, "--template", tmpl, "--force"}, &out, &errBuf); code != uai.ExitOK {
 			t.Fatalf("expected --force overwrite exit 0, got %d (%s)", code, errBuf.String())
 		}
+		if tmpl == "sdk" || tmpl == "portal" {
+			verifyGeneratedProjectCompiles(t, dir)
+		}
 	}
 
 	// OpenAPI YAML scaffolding: verify $ref resolution (including $ref array items),
@@ -71,9 +74,13 @@ components:
       properties:
         name:
           type: string
+          minLength: 2
+          maxLength: 80
           description: Pet name
         age:
           type: integer
+          minimum: 0
+          maximum: 50
           description: Pet age
         tag_ids:
           type: array
@@ -84,12 +91,14 @@ components:
 paths:
   /v1/pets:
     delete:
+      tags: [pets]
       operationId: pets_purge
       summary: Purge pets
       responses:
         200:
           description: ok
     post:
+      tags: [pets]
       operationId: pets_create
       summary: Create a pet
       requestBody:
@@ -103,6 +112,7 @@ paths:
           description: created
   /v1/pets/get:
     get:
+      tags: [pets]
       summary: Trigger long-before-short prefix collision with /v1/pets/{id}
       responses:
         200:
@@ -115,7 +125,16 @@ paths:
           type: string
       - $ref: "#/components/parameters/PetID"
     get:
+      tags: [pets]
       summary: Get pet by ID
+      responses:
+        200:
+          description: ok
+  /v1/audit/events:
+    get:
+      tags: [audit]
+      operationId: audit_list
+      summary: List audit events
       responses:
         200:
           description: ok
@@ -125,20 +144,92 @@ paths:
 	}
 	oaSDKDir := filepath.Join(t.TempDir(), "petstore-sdk")
 	var out, errBuf bytes.Buffer
-	if code := run(t.Context(), []string{"uai", "init", "petstore-sdk", "--dir", oaSDKDir, "--template", "sdk", "--from-openapi", yamlSpecFile}, &out, &errBuf); code != uai.ExitOK {
-		t.Fatalf("init --template sdk --from-openapi YAML failed: code=%d err=%s", code, errBuf.String())
+	if code := run(t.Context(), []string{"uai", "init", "petstore-sdk", "--dir", oaSDKDir, "--template", "sdk", "--from-openapi", yamlSpecFile, "--tag", "pets"}, &out, &errBuf); code != uai.ExitOK {
+		t.Fatalf("init --template sdk --from-openapi YAML --tag pets failed: code=%d err=%s", code, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(oaSDKDir, "audit_ops.go")); !os.IsNotExist(err) {
+		t.Fatalf("expected --tag pets to exclude audit group file, got err=%v", err)
+	}
+	sdkGroupSrc, err := os.ReadFile(filepath.Join(oaSDKDir, "pets_ops.go"))
+	if err != nil {
+		t.Fatalf("missing grouped SDK file pets_ops.go: %v", err)
+	}
+	if !strings.Contains(string(sdkGroupSrc), "Age") || !strings.Contains(string(sdkGroupSrc), "Id int") || !strings.Contains(string(sdkGroupSrc), "TagIds []int") || !strings.Contains(string(sdkGroupSrc), "escapePathSegment(") || !strings.Contains(string(sdkGroupSrc), `reqBodyMap["name"]`) || !strings.Contains(string(sdkGroupSrc), "c.Call(") || !strings.Contains(string(sdkGroupSrc), `uai:"minlen=2;maxlen=80"`) || !strings.Contains(string(sdkGroupSrc), `uai:"min=0;max=50"`) {
+		t.Fatalf("OpenAPI grouped SDK pets_ops.go missing typed $ref/array/constraints/path-guard/body/httpclient wiring:\n%s", sdkGroupSrc)
+	}
+	if _, err := parser.ParseFile(token.NewFileSet(), "pets_ops.go", sdkGroupSrc, parser.AllErrors); err != nil {
+		t.Fatalf("generated OpenAPI SDK pets_ops.go failed Go parser: %v\n%s", err, sdkGroupSrc)
 	}
 	appSrc, err := os.ReadFile(filepath.Join(oaSDKDir, "internal", "app", "app.go"))
 	if err != nil {
 		t.Fatalf("missing internal/app/app.go for OpenAPI SDK: %v", err)
 	}
-	if !strings.Contains(string(appSrc), "Age") || !strings.Contains(string(appSrc), "Id int") || !strings.Contains(string(appSrc), "TagIds []int") || !strings.Contains(string(appSrc), "escapePathSegment(") || !strings.Contains(string(appSrc), `reqBodyMap["name"]`) || !strings.Contains(string(appSrc), "client.Call(") {
-		t.Fatalf("OpenAPI SDK missing typed $ref/array/path-guard/body/httpclient wiring:\n%s", appSrc)
+	if !strings.Contains(string(appSrc), "registerPetsOps(") {
+		t.Fatalf("OpenAPI SDK internal/app/app.go missing grouped registrar:\n%s", appSrc)
 	}
 	if _, err := parser.ParseFile(token.NewFileSet(), "app.go", appSrc, parser.AllErrors); err != nil {
 		t.Fatalf("generated OpenAPI SDK app.go failed Go parser: %v\n%s", err, appSrc)
 	}
 	verifyGeneratedProjectCompiles(t, oaSDKDir)
+
+	// Adversarial OpenAPI spec: newline injection in path fails closed, while newline in operationId,
+	// *_test / GOOS tag names, Client field name collisions ("origin"), invalid PCRE patterns, and nil enums
+	// still generate safe compilable Go code.
+	badPathSpec := filepath.Join(t.TempDir(), "bad-path.json")
+	if err := os.WriteFile(badPathSpec, []byte(`{"openapi":"3.1.0","paths":{"/v1/ok\nfunc init(){}":{"get":{"summary":"evil"}}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run(t.Context(), []string{"uai", "init", "evil-path", "--dir", filepath.Join(t.TempDir(), "evil"), "--template", "sdk", "--from-openapi", badPathSpec}, &out, &errBuf); code != uai.ExitUsage {
+		t.Fatalf("expected exit 2 for newline in OpenAPI path, got %d (%s)", code, errBuf.String())
+	}
+
+	edgeSpec := filepath.Join(t.TempDir(), "edge.yaml")
+	edgeYAML := `openapi: "3.1.0"
+servers:
+  - url: https://edge.example.com
+paths:
+  /v1/origin:
+    get:
+      tags: [smoke-test]
+      operationId: "origin"
+      summary: Collide with Client.Origin field
+      parameters:
+        - name: "bad,comma"
+          in: query
+          schema:
+            type: string
+            pattern: "(?<=pcre-lookbehind)"
+            enum: ["ok", null]
+      responses:
+        200:
+          description: ok
+  /v1/mobile:
+    get:
+      tags: [mobile-android]
+      operationId: "mobile\nfunc init(){}"
+      summary: Newline in operationId + GOOS suffix tag
+      responses:
+        200:
+          description: ok
+`
+	if err := os.WriteFile(edgeSpec, []byte(edgeYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	edgeDir := filepath.Join(t.TempDir(), "edge-sdk")
+	out.Reset()
+	errBuf.Reset()
+	if code := run(t.Context(), []string{"uai", "init", "edge-sdk", "--dir", edgeDir, "--template", "sdk", "--from-openapi", edgeSpec}, &out, &errBuf); code != uai.ExitOK {
+		t.Fatalf("init adversarial edge OpenAPI SDK failed: code=%d err=%s", code, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(edgeDir, "smoke_test_ops.go")); err != nil {
+		t.Fatalf("expected smoke_test_ops.go (not *_test.go), err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(edgeDir, "mobile_android_ops.go")); err != nil {
+		t.Fatalf("expected mobile_android_ops.go (not *_android.go), err=%v", err)
+	}
+	verifyGeneratedProjectCompiles(t, edgeDir)
 
 	// OpenAPI JSON scaffolding: verify backtick code-injection neutralization, duplicate opID resolution, httpclient wiring, and valid Go AST.
 	specFile := filepath.Join(t.TempDir(), "openapi.json")
@@ -229,8 +320,9 @@ func verifyGeneratedProjectCompiles(t *testing.T, projDir string) {
 	if resolvedRoot, sErr := filepath.EvalSymlinks(repoRoot); sErr == nil {
 		repoRoot = resolvedRoot
 	}
+	ver := resolveUAIModuleVersion()
 	workPath := filepath.Join(resolvedProj, "go.work")
-	workContent := "go 1.27\n\nuse (\n\t.\n\t" + filepath.ToSlash(repoRoot) + "\n\t" + filepath.ToSlash(filepath.Join(repoRoot, "surfaces")) + "\n)\n\nreplace (\n\tgithub.com/fmind/uai v0.2.0 => " + filepath.ToSlash(repoRoot) + "\n\tgithub.com/fmind/uai/surfaces v0.2.0 => " + filepath.ToSlash(filepath.Join(repoRoot, "surfaces")) + "\n)\n"
+	workContent := "go 1.27\n\nuse (\n\t.\n\t" + filepath.ToSlash(repoRoot) + "\n\t" + filepath.ToSlash(filepath.Join(repoRoot, "surfaces")) + "\n)\n\nreplace (\n\tgithub.com/fmind/uai " + ver + " => " + filepath.ToSlash(repoRoot) + "\n\tgithub.com/fmind/uai/surfaces " + ver + " => " + filepath.ToSlash(filepath.Join(repoRoot, "surfaces")) + "\n)\n"
 	if err := os.WriteFile(workPath, []byte(workContent), 0o600); err != nil {
 		t.Fatal(err)
 	}

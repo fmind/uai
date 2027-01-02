@@ -336,7 +336,8 @@ func (s *server) prepareIdempotencyRequest(w http.ResponseWriter, r *http.Reques
 	hasher := sha256.New()
 	_, _ = hasher.Write(rawBody)
 	q := r.URL.Query()
-	_, _ = hasher.Write([]byte("\x00fields=" + strings.TrimSpace(q.Get("fields")) + "\x00max_bytes=" + strings.TrimSpace(q.Get("max_bytes"))))
+	q.Del("dry_run")
+	_, _ = hasher.Write([]byte("\x00query=" + q.Encode()))
 	principalID := "anonymous"
 	if p, ok := httpsec.PrincipalFromContext(r.Context()); ok && p.ID != "" {
 		principalID = p.ID

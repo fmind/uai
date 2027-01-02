@@ -343,6 +343,9 @@ type SessionAuthenticatorConfig struct {
 	OAuth2              *OAuth2Provider
 	ClientID            string
 	ClientSecret        string
+	ClientIDSecret      string
+	ClientSecretName    string
+	Secrets             uai.SecretLookup
 	RefreshSkew         time.Duration
 	Now                 func() time.Time
 }
@@ -429,7 +432,11 @@ func (a *sessionAuthenticator) Authenticate(ctx context.Context, req *http.Reque
 		if prov.Now == nil {
 			prov.Now = a.cfg.Now
 		}
-		refreshed, rErr := prov.Refresh(ctx, a.cfg.ClientID, a.cfg.ClientSecret, rec.Token.RefreshToken)
+		clientID, clientSecret, cErr := a.resolveOAuthClientCreds(ctx)
+		if cErr != nil {
+			return cErr
+		}
+		refreshed, rErr := prov.Refresh(ctx, clientID, clientSecret, rec.Token.RefreshToken)
 		if rErr != nil {
 			return uai.AuthError("session refresh failed", hint).WithCause(rErr)
 		}
@@ -449,6 +456,7 @@ func (a *sessionAuthenticator) Authenticate(ctx context.Context, req *http.Reque
 		if req.Header.Get("Authorization") == "" {
 			req.Header.Set("Authorization", rec.Token.Scheme()+" "+rec.Token.AccessToken)
 		}
+		uai.MarkAuthenticated(ctx)
 	case KindWebSession:
 		if len(rec.Cookies) == 0 && len(rec.ExtraHeaders) == 0 {
 			return uai.AuthError("web session has no cookies or headers", hint)
@@ -456,10 +464,36 @@ func (a *sessionAuthenticator) Authenticate(ctx context.Context, req *http.Reque
 		if err := applyWebSession(req, host, rec, now, hint); err != nil {
 			return err
 		}
+		uai.MarkAuthenticated(ctx)
 	default:
 		return uai.AuthError("unsupported session kind", hint)
 	}
 	return nil
+}
+
+func (a *sessionAuthenticator) resolveOAuthClientCreds(ctx context.Context) (id, secret string, err error) {
+	id = strings.TrimSpace(a.cfg.ClientID)
+	secret = strings.TrimSpace(a.cfg.ClientSecret)
+	if id == "" && a.cfg.ClientIDSecret != "" {
+		id, _, err = uai.ResolveSecret(ctx, a.cfg.Secrets, a.cfg.ClientIDSecret, true)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	if secret == "" && a.cfg.ClientSecretName != "" {
+		secretRequired := a.cfg.OAuth2 == nil || !a.cfg.OAuth2.PKCE
+		secret, _, err = uai.ResolveSecret(ctx, a.cfg.Secrets, a.cfg.ClientSecretName, secretRequired)
+		if err != nil {
+			return "", "", err
+		}
+	}
+	if a.cfg.Store != nil && a.cfg.Store.Redactor != nil && secret != "" {
+		a.cfg.Store.Redactor.Add(secret)
+	}
+	if id == "" {
+		return "", "", uai.AuthError("OAuth2 client_id is not configured", "configure client credentials before refreshing this session")
+	}
+	return id, secret, nil
 }
 
 func applyWebSession(req *http.Request, host string, rec SessionRecord, now time.Time, hint string) error {

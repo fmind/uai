@@ -44,8 +44,28 @@ func TestCheckCommandBinaryDirAndURL(t *testing.T) {
 		t.Fatalf("uai check --bin --dir failed: code=%d out=%s err=%s", code, out.String(), errBuf.String())
 	}
 	var report checkReport
-	if err := json.Unmarshal(out.Bytes(), &report); err != nil || !report.OK || report.Failed != 0 || report.Passed < 10 {
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil || !report.OK || report.Failed != 0 || report.Passed < 12 {
 		t.Fatalf("unexpected conformance report: err=%v report=%+v", err, report)
+	}
+
+	// Drift in a syntactically valid plugin.json fails `uai check --bin --dir`.
+	driftDir := t.TempDir()
+	if rawOut, err := exec.CommandContext(t.Context(), binPath, "manifest", "generate", "--dir", driftDir).CombinedOutput(); err != nil {
+		t.Fatalf("manifest generate driftDir failed: %v\n%s", err, rawOut)
+	}
+	pluginPath := filepath.Join(driftDir, "plugin.json")
+	rawPlugin, err := os.ReadFile(pluginPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drifted := strings.Replace(string(rawPlugin), `"0.1.0"`, `"9.9.9"`, 1)
+	if err := os.WriteFile(pluginPath, []byte(drifted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run(t.Context(), []string{"uai", "check", "--bin", binPath, "--dir", driftDir}, &out, &errBuf); code == uai.ExitOK || !strings.Contains(out.String(), `"bin.manifest_drift"`) {
+		t.Fatalf("expected uai check --bin --dir to catch manifest drift, code=%d out=%s err=%s", code, out.String(), errBuf.String())
 	}
 
 	// Text format report succeeds on valid --dir.

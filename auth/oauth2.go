@@ -94,6 +94,7 @@ func BearerAuthenticator(src TokenSource, allowedHosts []string, redactor *logx.
 			redactor.Add(tok.AccessToken)
 		}
 		req.Header.Set("Authorization", tok.Scheme()+" "+tok.AccessToken)
+		uai.MarkAuthenticated(ctx)
 		return nil
 	}), nil
 }
@@ -106,6 +107,7 @@ type ClientCredentialsConfig struct {
 	ClientSecret      string
 	ClientIDSecret    string
 	ClientSecretName  string
+	Secrets           uai.SecretLookup
 	Scopes            []string
 	ScopeSeparator    string
 	UseBasicAuth      bool
@@ -206,24 +208,20 @@ func (s *ClientCredentialsSource) Token(ctx context.Context) (Token, error) {
 func (s *ClientCredentialsSource) resolveClientCreds(ctx context.Context) (id, secret string, err error) {
 	id = strings.TrimSpace(s.cfg.ClientID)
 	secret = strings.TrimSpace(s.cfg.ClientSecret)
-	lookup := uai.SecretsFromContext(ctx)
 	if id == "" && s.cfg.ClientIDSecret != "" {
-		if lookup == nil {
-			return "", "", uai.AuthError("credential "+s.cfg.ClientIDSecret+" is not configured", "set "+s.cfg.ClientIDSecret)
-		}
-		id, err = lookup.Require(ctx, s.cfg.ClientIDSecret)
+		id, _, err = uai.ResolveSecret(ctx, s.cfg.Secrets, s.cfg.ClientIDSecret, true)
 		if err != nil {
 			return "", "", err
 		}
 	}
 	if secret == "" && s.cfg.ClientSecretName != "" {
-		if lookup == nil {
-			return "", "", uai.AuthError("credential "+s.cfg.ClientSecretName+" is not configured", "set "+s.cfg.ClientSecretName)
-		}
-		secret, err = lookup.Require(ctx, s.cfg.ClientSecretName)
+		secret, _, err = uai.ResolveSecret(ctx, s.cfg.Secrets, s.cfg.ClientSecretName, true)
 		if err != nil {
 			return "", "", err
 		}
+	}
+	if s.cfg.Redactor != nil && secret != "" {
+		s.cfg.Redactor.Add(secret)
 	}
 	if id == "" {
 		return "", "", uai.AuthError("OAuth2 client_id is not configured", "configure client credentials before calling this API")

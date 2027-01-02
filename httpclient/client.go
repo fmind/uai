@@ -121,6 +121,7 @@ type Config struct {
 	EnableCookieJar     bool
 	CookieJar           http.CookieJar
 	Authenticator       Authenticator
+	Secrets             uai.SecretLookup
 	UserAgent           string
 	Logger              *slog.Logger
 }
@@ -156,8 +157,8 @@ func NewForOrigin(orig uai.Origin, customize ...func(*Config)) (*Client, error) 
 			fn(&cfg)
 		}
 	}
-	if cfg.AllowPublicHTTPS && orig.SecretName != "" {
-		return nil, uai.UsageError("AllowPublicHTTPS cannot be combined with an origin SecretName")
+	if cfg.AllowPublicHTTPS && (orig.SecretName != "" || len(orig.Secrets) > 0) {
+		return nil, uai.UsageError("AllowPublicHTTPS cannot be combined with origin secrets")
 	}
 	c, err := New(cfg)
 	if err != nil {
@@ -623,27 +624,10 @@ func (c *Client) injectOriginAuth(ctx context.Context, req *http.Request) error 
 		hdr = "Authorization"
 	}
 	if req.Header.Get(hdr) != "" {
+		uai.MarkAuthenticated(ctx)
 		return nil
 	}
-	lookup := uai.SecretsFromContext(ctx)
-	if lookup == nil {
-		if c.origin.SecretRequired {
-			return uai.AuthError(
-				fmt.Sprintf("credential %s is not configured", c.origin.SecretName),
-				fmt.Sprintf("Set %s in environment or store it in a 0600 secret file", c.origin.SecretName),
-			)
-		}
-		return nil
-	}
-	if c.origin.SecretRequired {
-		val, err := lookup.Require(ctx, c.origin.SecretName)
-		if err != nil {
-			return err
-		}
-		req.Header.Set(hdr, c.origin.AuthPrefix+val)
-		return nil
-	}
-	val, ok, err := lookup.Get(ctx, c.origin.SecretName)
+	val, ok, err := uai.ResolveSecret(ctx, c.cfg.Secrets, c.origin.SecretName, c.origin.SecretRequired)
 	if err != nil {
 		return err
 	}

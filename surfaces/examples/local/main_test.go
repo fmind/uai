@@ -17,7 +17,7 @@ func TestLocalNonHTTPAdapter(t *testing.T) {
 	dir := t.TempDir()
 	app := buildApp(dir)
 
-	// Verify closed-world annotations (OpenWorld: false) and UTCP CLI templates.
+	// Verify closed-world annotations (OpenWorld: false).
 	op, ok := app.Operation("notes.list")
 	if !ok || op.Annotations().OpenWorld {
 		t.Fatalf("expected closed-world OpenWorld=false annotation, got %+v", op)

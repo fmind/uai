@@ -7,6 +7,7 @@ package uaitest
 import (
 	"bytes"
 	"encoding/json/v2"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -65,6 +66,7 @@ type CLIOptions struct {
 	SampleArgs       []string
 	ExpectOutputText string
 	SchemaOpID       string
+	SurfaceOptions   []surfaces.Option
 }
 
 // VerifyCLI verifies UAI's CLI contract across schema introspection,
@@ -81,7 +83,7 @@ func VerifyCLI(tb testing.TB, app *uai.App, opts CLIOptions) {
 			Stdout:    &out,
 			Stderr:    &errBuf,
 			ConfigDir: cfgDir,
-		})
+		}, opts.SurfaceOptions...)
 		return code, out.String(), errBuf.String()
 	}
 
@@ -117,6 +119,52 @@ func VerifyCLI(tb testing.TB, app *uai.App, opts CLIOptions) {
 	}
 }
 
+// MCPStdioOptions configures in-process local MCP conformance verification
+// (suited for LocalOnly apps and LocalOnly operations exposed over mcp stdio).
+type MCPStdioOptions struct {
+	ToolName         string
+	ToolArgs         map[string]any //allow:dynamic-map caller-supplied MCP tool arguments for conformance tests
+	ExpectOutputText string
+	SkillResourceURI string
+	PromptName       string
+	PromptArgs       map[string]string
+	AllowMutations   bool
+	AllowedGroups    []string
+}
+
+// VerifyMCPStdio verifies a live local-transport MCP session over paired
+// in-memory transports, testing tool listing, optional tool invocation,
+// embedded skill:// resources, and embedded prompts without HTTP exposure.
+func VerifyMCPStdio(tb testing.TB, app *uai.App, opts MCPStdioOptions) {
+	tb.Helper()
+	srv, err := uaimcp.NewServer(app, uaimcp.ServerOptions{
+		AllowMutations: opts.AllowMutations,
+		LocalTransport: true,
+		AllowedGroups:  opts.AllowedGroups,
+	})
+	if err != nil {
+		tb.Fatalf("uaitest: mcp.NewServer(local): %v", err)
+	}
+	clientTransport, serverTransport := sdkmcp.NewInMemoryTransports()
+	srvSession, err := srv.SDK.Connect(tb.Context(), serverTransport, nil)
+	if err != nil {
+		tb.Fatalf("uaitest: mcp server connect: %v", err)
+	}
+	tb.Cleanup(func() { _ = srvSession.Close() })
+
+	client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "uaitest-local-client", Version: "1.0"}, nil)
+	session, err := client.Connect(tb.Context(), clientTransport, nil)
+	if err != nil {
+		tb.Fatalf("uaitest: mcp local client connect: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	if _, err := session.ListTools(tb.Context(), nil); err != nil {
+		tb.Fatalf("uaitest: mcp local ListTools: %v", err)
+	}
+	verifyMCPCalls(tb, session, "stdio", "local", opts.ToolName, opts.ToolArgs, opts.ExpectOutputText, opts.SkillResourceURI, opts.PromptName, opts.PromptArgs)
+}
+
 // MCPMatrixOptions configures live MCP client conformance verification across
 // stateless-json and streamable-sse on both MCP 2026-07-28 and 2025-11-25.
 type MCPMatrixOptions struct {
@@ -128,6 +176,7 @@ type MCPMatrixOptions struct {
 	PromptName       string
 	PromptArgs       map[string]string
 	AllowMutations   bool
+	AllowedGroups    []string
 }
 
 // VerifyMCPMatrix spins up live Streamable HTTP MCP servers in stateless-json
@@ -141,6 +190,7 @@ func VerifyMCPMatrix(tb testing.TB, app *uai.App, opts MCPMatrixOptions) {
 	}
 	srv, err := uaimcp.NewServer(app, uaimcp.ServerOptions{
 		AllowMutations: opts.AllowMutations,
+		AllowedGroups:  opts.AllowedGroups,
 		PublicURL:      pub,
 	})
 	if err != nil {
@@ -173,47 +223,66 @@ func verifyMCPSession(tb testing.TB, endpoint string, mode uaimcp.HTTPMode, ver 
 	}
 	defer func() { _ = session.Close() }()
 
-	if opts.ToolName != "" {
+	verifyMCPCalls(tb, session, string(mode), ver, opts.ToolName, opts.ToolArgs, opts.ExpectOutputText, opts.SkillResourceURI, opts.PromptName, opts.PromptArgs)
+}
+
+func verifyMCPCalls(tb testing.TB, session *sdkmcp.ClientSession, mode, ver, toolName string, toolArgs map[string]any, expectText, skillURI, promptName string, promptArgs map[string]string) { //allow:dynamic-map caller-supplied MCP tool arguments for conformance tests
+	tb.Helper()
+	if toolName != "" {
 		res, err := session.CallTool(tb.Context(), &sdkmcp.CallToolParams{
-			Name:      opts.ToolName,
-			Arguments: opts.ToolArgs,
+			Name:      toolName,
+			Arguments: toolArgs,
 		})
 		if err != nil || res.IsError {
-			tb.Fatalf("uaitest: CallTool(%s, %s, %s) failed: res=%+v err=%v", mode, ver, opts.ToolName, res, err)
+			tb.Fatalf("uaitest: CallTool(%s, %s, %s) failed: res=%+v err=%v", mode, ver, toolName, res, err)
 		}
-		if opts.ExpectOutputText != "" {
+		if expectText != "" {
 			raw, mErr := json.Marshal(res.StructuredContent)
-			if mErr != nil || !strings.Contains(string(raw), opts.ExpectOutputText) {
-				tb.Fatalf("uaitest: structuredContent missing %q: %s (err=%v)", opts.ExpectOutputText, raw, mErr)
+			if mErr != nil || !strings.Contains(string(raw), expectText) {
+				tb.Fatalf("uaitest: structuredContent missing %q: %s (err=%v)", expectText, raw, mErr)
 			}
 		}
 	}
-	if opts.SkillResourceURI != "" {
-		r, err := session.ReadResource(tb.Context(), &sdkmcp.ReadResourceParams{URI: opts.SkillResourceURI})
+	if skillURI != "" {
+		r, err := session.ReadResource(tb.Context(), &sdkmcp.ReadResourceParams{URI: skillURI})
 		if err != nil || len(r.Contents) == 0 {
-			tb.Fatalf("uaitest: ReadResource(%s): %v", opts.SkillResourceURI, err)
+			tb.Fatalf("uaitest: ReadResource(%s): %v", skillURI, err)
 		}
 	}
-	if opts.PromptName != "" {
-		p, err := session.GetPrompt(tb.Context(), &sdkmcp.GetPromptParams{Name: opts.PromptName, Arguments: opts.PromptArgs})
+	if promptName != "" {
+		p, err := session.GetPrompt(tb.Context(), &sdkmcp.GetPromptParams{Name: promptName, Arguments: promptArgs})
 		if err != nil || len(p.Messages) == 0 {
-			tb.Fatalf("uaitest: GetPrompt(%s): %v", opts.PromptName, err)
+			tb.Fatalf("uaitest: GetPrompt(%s): %v", promptName, err)
 		}
 	}
+}
+
+// HTTPProbe describes one typed HTTP request probed by VerifyAgentHTTP (supporting
+// GET, POST read-only searches, and custom status or substring assertions).
+type HTTPProbe struct {
+	Method       string
+	Path         string
+	Body         string
+	ContentType  string
+	ExpectStatus int
+	ExpectText   string
 }
 
 // AgentHTTPOptions configures api-agent discovery and endpoint probes.
 type AgentHTTPOptions struct {
-	PublicURL   string
-	ProbePaths  []string
-	OpSchemaID  string
-	RejectPath  string
-	ExpectSkill bool
+	PublicURL    string
+	ProbePaths   []string
+	Probes       []HTTPProbe
+	OpSchemaID   string
+	RejectPath   string
+	RejectMethod string
+	RejectBody   string
+	ExpectSkill  bool
 }
 
 // VerifyAgentHTTP verifies OpenAPI 3.1.0, RFC 9727 api-catalog, /llms.txt,
 // optional Agent Skills discovery, baseline security headers, negative
-// max_bytes rejection, and all caller ProbePaths.
+// max_bytes rejection, and all caller ProbePaths and Probes.
 func VerifyAgentHTTP(tb testing.TB, app *uai.App, opts AgentHTTPOptions) {
 	tb.Helper()
 	pub := opts.PublicURL
@@ -237,12 +306,32 @@ func VerifyAgentHTTP(tb testing.TB, app *uai.App, opts AgentHTTPOptions) {
 	paths = append(paths, opts.ProbePaths...)
 
 	for _, p := range paths {
-		rec := doLoopbackGet(tb, h, p)
+		rec := doLoopbackReq(tb, h, http.MethodGet, p, "", "")
 		if rec.Code != http.StatusOK {
 			tb.Fatalf("uaitest: api-agent GET %s = %d, want 200 (body=%s)", p, rec.Code, rec.Body.String())
 		}
 		if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("X-Frame-Options") != "DENY" {
 			tb.Fatalf("uaitest: api-agent GET %s missing baseline headers: %v", p, rec.Header())
+		}
+	}
+	for _, probe := range opts.Probes {
+		method := probe.Method
+		if method == "" {
+			method = http.MethodGet
+		}
+		wantStatus := probe.ExpectStatus
+		if wantStatus == 0 {
+			wantStatus = http.StatusOK
+		}
+		rec := doLoopbackReq(tb, h, method, probe.Path, probe.Body, probe.ContentType)
+		if rec.Code != wantStatus {
+			tb.Fatalf("uaitest: api-agent %s %s = %d, want %d (body=%s)", method, probe.Path, rec.Code, wantStatus, rec.Body.String())
+		}
+		if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("X-Frame-Options") != "DENY" {
+			tb.Fatalf("uaitest: api-agent %s %s missing baseline headers: %v", method, probe.Path, rec.Header())
+		}
+		if probe.ExpectText != "" && !strings.Contains(rec.Body.String(), probe.ExpectText) {
+			tb.Fatalf("uaitest: api-agent %s %s body missing %q: %s", method, probe.Path, probe.ExpectText, rec.Body.String())
 		}
 	}
 	mdReq := httptest.NewRequestWithContext(tb.Context(), http.MethodGet, "http://127.0.0.1:8080/", http.NoBody)
@@ -253,7 +342,7 @@ func VerifyAgentHTTP(tb testing.TB, app *uai.App, opts AgentHTTPOptions) {
 	if mdRec.Code != http.StatusOK || !strings.Contains(mdRec.Header().Get("Content-Type"), "text/markdown") {
 		tb.Fatalf("uaitest: GET / Accept: text/markdown expected 200 markdown, got %d ct=%q", mdRec.Code, mdRec.Header().Get("Content-Type"))
 	}
-	nfRec := doLoopbackGet(tb, h, "/does-not-exist-404")
+	nfRec := doLoopbackReq(tb, h, http.MethodGet, "/does-not-exist-404", "", "")
 	if nfRec.Code != http.StatusNotFound || !strings.Contains(nfRec.Header().Get("Content-Type"), "application/problem+json") {
 		tb.Fatalf("uaitest: 404 expected application/problem+json, got %d ct=%q", nfRec.Code, nfRec.Header().Get("Content-Type"))
 	}
@@ -262,9 +351,13 @@ func VerifyAgentHTTP(tb testing.TB, app *uai.App, opts AgentHTTPOptions) {
 		if strings.Contains(opts.RejectPath, "?") {
 			sep = "&"
 		}
-		rec := doLoopbackGet(tb, h, opts.RejectPath+sep+"max_bytes=-1")
+		rejectMethod := opts.RejectMethod
+		if rejectMethod == "" {
+			rejectMethod = http.MethodGet
+		}
+		rec := doLoopbackReq(tb, h, rejectMethod, opts.RejectPath+sep+"max_bytes=-1", opts.RejectBody, "")
 		if rec.Code != http.StatusUnprocessableEntity {
-			tb.Fatalf("uaitest: api-agent negative max_bytes expected 422, got %d", rec.Code)
+			tb.Fatalf("uaitest: api-agent negative max_bytes expected 422, got %d (body=%s)", rec.Code, rec.Body.String())
 		}
 	}
 }
@@ -329,10 +422,20 @@ func VerifyManifests(tb testing.TB, app *uai.App, dir string, opts ManifestOptio
 	}
 }
 
-func doLoopbackGet(tb testing.TB, h http.Handler, path string) *httptest.ResponseRecorder {
+func doLoopbackReq(tb testing.TB, h http.Handler, method, path, body, contentType string) *httptest.ResponseRecorder {
 	tb.Helper()
-	req := httptest.NewRequestWithContext(tb.Context(), http.MethodGet, "http://127.0.0.1:8080"+path, http.NoBody)
+	var rdr io.Reader = http.NoBody
+	if body != "" {
+		rdr = strings.NewReader(body)
+	}
+	req := httptest.NewRequestWithContext(tb.Context(), method, "http://127.0.0.1:8080"+path, rdr)
 	req.Host = "127.0.0.1:8080"
+	if body != "" {
+		if contentType == "" {
+			contentType = "application/json"
+		}
+		req.Header.Set("Content-Type", contentType)
+	}
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec

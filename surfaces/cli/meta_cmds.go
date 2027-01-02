@@ -100,11 +100,18 @@ func buildSchemaCommand(rt *Runtime) *ufcli.Command {
 		Name:      "schema",
 		Usage:     "Inspect JSON Schema 2020-12 operation contracts at runtime",
 		ArgsUsage: "[op-id]",
+		Flags: []ufcli.Flag{
+			&ufcli.StringFlag{Name: "group", Usage: "Filter catalog operations by dotted group prefix (e.g. datasets)"},
+		},
 		Action: func(_ context.Context, c *ufcli.Command) error {
 			if c.Args().Len() == 0 {
+				groupFilter := strings.Trim(strings.TrimSpace(c.String("group")), ".")
 				ops := rt.App.Operations()
 				list := make([]opSummaryDoc, 0, len(ops))
 				for _, op := range ops {
+					if groupFilter != "" && op.ID() != groupFilter && !strings.HasPrefix(op.ID(), groupFilter+".") {
+						continue
+					}
 					ann := op.Annotations()
 					list = append(list, opSummaryDoc{
 						ID:          op.ID(),
@@ -114,6 +121,9 @@ func buildSchemaCommand(rt *Runtime) *ufcli.Command {
 						Destructive: ann.Destructive,
 						Auth:        op.Auth(),
 					})
+				}
+				if groupFilter != "" && len(list) == 0 {
+					return uai.NotFoundError("unknown operation group " + strconv.Quote(groupFilter))
 				}
 				return WriteOutput(rt, c, schemaCatalogDoc{
 					Service:         rt.App.Name,
@@ -166,7 +176,7 @@ func buildSkillCommand(rt *Runtime) *ufcli.Command {
 					&ufcli.StringFlag{Name: "file", Value: "SKILL.md", Usage: "Relative file path inside the skill bundle"},
 				},
 				Action: func(_ context.Context, c *ufcli.Command) error {
-					b, err := skill.Load(rt.App.SkillFS, rt.App.Name)
+					b, err := skill.Load(rt.App.SkillFS, rt.App.EffectiveSkillSlug())
 					if err != nil {
 						return err
 					}
@@ -182,7 +192,7 @@ func buildSkillCommand(rt *Runtime) *ufcli.Command {
 				Name:  "list",
 				Usage: "List embedded skill files and SHA-256 digests",
 				Action: func(_ context.Context, c *ufcli.Command) error {
-					b, err := skill.Load(rt.App.SkillFS, rt.App.Name)
+					b, err := skill.Load(rt.App.SkillFS, rt.App.EffectiveSkillSlug())
 					if err != nil {
 						return err
 					}
@@ -201,7 +211,7 @@ func buildSkillCommand(rt *Runtime) *ufcli.Command {
 					&ufcli.BoolFlag{Name: "force", Usage: "Overwrite existing files"},
 				},
 				Action: func(_ context.Context, c *ufcli.Command) error {
-					b, err := skill.Load(rt.App.SkillFS, rt.App.Name)
+					b, err := skill.Load(rt.App.SkillFS, rt.App.EffectiveSkillSlug())
 					if err != nil {
 						return err
 					}
@@ -220,7 +230,7 @@ func buildSkillCommand(rt *Runtime) *ufcli.Command {
 				Name:  "check",
 				Usage: "Validate embedded skill frontmatter, budgets, links, and hygiene",
 				Action: func(_ context.Context, c *ufcli.Command) error {
-					b, err := skill.Load(rt.App.SkillFS, rt.App.Name)
+					b, err := skill.Load(rt.App.SkillFS, rt.App.EffectiveSkillSlug())
 					if err != nil {
 						return err
 					}
@@ -404,8 +414,13 @@ func buildManifestCommand(rt *Runtime) *ufcli.Command {
 			{
 				Name:  "check",
 				Usage: "Verify plugin.json, mcp.json, and optional server.json security rules and zero drift",
-				Flags: commonFlags,
+				Flags: append(append([]ufcli.Flag(nil), commonFlags...),
+					&ufcli.StringFlag{Name: "expect-version", Usage: "Fail if app.Version does not match this expected release version"},
+				),
 				Action: func(_ context.Context, c *ufcli.Command) error {
+					if wantVer := strings.TrimSpace(c.String("expect-version")); wantVer != "" && strings.TrimSpace(rt.App.Version) != wantVer {
+						return uai.ConflictError(fmt.Sprintf("app version %q does not match --expect-version %q", rt.App.Version, wantVer))
+					}
 					files, err := renderManifestFiles(rt.App, c)
 					if err != nil {
 						return err

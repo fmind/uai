@@ -745,7 +745,7 @@
               "path": "surfaces/uaitest"
             },
             {
-              "description": "Command uai scaffolds ready-to-run Universal Agent Interface (UAI) projects targeting Go SDK, CLI, MCP, HTTP api-agent, HTTP api-native, UTCP, Agent Skills, Prompts, and Agent Plugins 1.1.0.",
+              "description": "Command uai scaffolds and verifies Universal Agent Interface (UAI) projects targeting pure Go SDKs, agent-first CLIs, stateless MCP, curated HTTP api-agent, Agent Skills, Prompts, and Agent Plugins 1.1.0.",
               "layer": 4,
               "layer_name": "Composition & CLI Tool",
               "path": "cmd/uai"

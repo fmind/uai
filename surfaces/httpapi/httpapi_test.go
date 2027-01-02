@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -461,5 +462,122 @@ func TestHTTPAPIRequiredScopesIdempotencyQueryAndOpenAPIDefs(t *testing.T) {
 	}
 	if calls != 1 {
 		t.Fatalf("expected exactly 1 mutating execution, got %d", calls)
+	}
+}
+
+func TestHTTPAPIPostQueryBindingDeleteQueryParamsAndLocalOnlyOp(t *testing.T) {
+	t.Parallel()
+
+	type searchIn struct {
+		Query string `json:"q"`
+		Page  int    `json:"page,omitzero"`
+	}
+	type delIn struct {
+		ID    string `json:"id"`
+		Force bool   `json:"force,omitzero"`
+	}
+	type out struct {
+		Summary string `json:"summary"`
+	}
+
+	app := uai.NewApp("post-search", "0.4.0", "POST read-only and DELETE query params")
+	uai.MustHandleRead(app, uai.OpSpec[searchIn, out]{
+		ID:         "laws.search",
+		Summary:    "Search laws via POST with query + body",
+		HTTPMethod: http.MethodPost,
+		HTTPPath:   "/v1/search",
+	}, func(ctx context.Context, in searchIn) (out, error) {
+		uai.SetResponseMeta(ctx, uai.ResponseMeta{CacheMaxAge: 5 * time.Minute})
+		uai.MarkAuthenticated(ctx)
+		return out{Summary: in.Query + ":" + strconv.Itoa(in.Page)}, nil
+	})
+	uai.MustHandleWrite(app, uai.OpSpec[searchIn, out]{
+		ID:         "orders.create",
+		Summary:    "Create order with body and query",
+		HTTPMethod: http.MethodPost,
+		HTTPPath:   "/v1/orders",
+	}, func(_ context.Context, in searchIn) (out, error) {
+		return out{Summary: in.Query + ":" + strconv.Itoa(in.Page)}, nil
+	})
+	uai.MustHandleWrite(app, uai.OpSpec[delIn, out]{
+		ID:          "items.delete",
+		Summary:     "Delete item with query flag",
+		HTTPMethod:  http.MethodDelete,
+		HTTPPath:    "/v1/items/{id}",
+		Annotations: uai.Mutating().AsDestructive().AsIdempotent(),
+	}, func(_ context.Context, in delIn) (out, error) {
+		return out{Summary: in.ID + ":" + strconv.FormatBool(in.Force)}, nil
+	})
+	uai.MustHandleWrite(app, uai.OpSpec[delIn, out]{
+		ID:        "files.download",
+		Summary:   "Local disk download",
+		LocalOnly: true,
+	}, func(_ context.Context, in delIn) (out, error) {
+		return out{Summary: in.ID}, nil
+	})
+
+	h, err := NewHandler(app, Config{
+		PublicURL:        "https://api.example.com",
+		AllowMutations:   true,
+		IdempotencyStore: NewMemoryIdempotencyStore(64, time.Minute),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// POST binds query params (?page=2), overlays JSON body, and MarkAuthenticated forces private, no-store.
+	postReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:8080/v1/search?page=2", bytes.NewBufferString(`{"q":"code"}`))
+	postReq.Host = "127.0.0.1:8080"
+	postReq.Header.Set("Content-Type", "application/json")
+	postRec := httptest.NewRecorder()
+	h.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusOK || !strings.Contains(postRec.Body.String(), `"summary":"code:2"`) || postRec.Header().Get("Cache-Control") != "private, no-store" {
+		t.Fatalf("POST query+body bind or private cache failed: code=%d cc=%q body=%s", postRec.Code, postRec.Header().Get("Cache-Control"), postRec.Body.String())
+	}
+
+	// Mutating POST idempotency hashes query-bound params too (reusing key with ?page=1 vs ?page=2 -> 409).
+	ord1 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:8080/v1/orders?page=1", bytes.NewBufferString(`{"q":"item"}`))
+	ord1.Host = "127.0.0.1:8080"
+	ord1.Header.Set("Content-Type", "application/json")
+	ord1.Header.Set("Idempotency-Key", "k-query")
+	ord1Rec := httptest.NewRecorder()
+	h.ServeHTTP(ord1Rec, ord1)
+	if ord1Rec.Code != http.StatusOK {
+		t.Fatalf("first idempotent POST failed: %d %s", ord1Rec.Code, ord1Rec.Body.String())
+	}
+	ord2 := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://127.0.0.1:8080/v1/orders?page=2", bytes.NewBufferString(`{"q":"item"}`))
+	ord2.Host = "127.0.0.1:8080"
+	ord2.Header.Set("Content-Type", "application/json")
+	ord2.Header.Set("Idempotency-Key", "k-query")
+	ord2Rec := httptest.NewRecorder()
+	h.ServeHTTP(ord2Rec, ord2)
+	if ord2Rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict when query-bound param changes with same Idempotency-Key, got %d (%s)", ord2Rec.Code, ord2Rec.Body.String())
+	}
+
+	// LocalOnly op schema is never leaked via /schemas/{op}.json even when AllowMutations=true.
+	localSchemaReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:8080/schemas/files.download.json", http.NoBody)
+	localSchemaReq.Host = "127.0.0.1:8080"
+	localSchemaRec := httptest.NewRecorder()
+	h.ServeHTTP(localSchemaRec, localSchemaReq)
+	if localSchemaRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for LocalOnly /schemas/files.download.json, got %d", localSchemaRec.Code)
+	}
+
+	// DELETE accepts query params (?force=true) without requiring a JSON body, and OpenAPI documents it as query.
+	delReq := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "http://127.0.0.1:8080/v1/items/42?force=true", http.NoBody)
+	delReq.Host = "127.0.0.1:8080"
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK || !strings.Contains(delRec.Body.String(), `"summary":"42:true"`) {
+		t.Fatalf("DELETE query param bind failed: code=%d body=%s", delRec.Code, delRec.Body.String())
+	}
+
+	oaReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://127.0.0.1:8080/openapi.json", http.NoBody)
+	oaReq.Host = "127.0.0.1:8080"
+	oaRec := httptest.NewRecorder()
+	h.ServeHTTP(oaRec, oaReq)
+	if oaRec.Code != http.StatusOK || strings.Contains(oaRec.Body.String(), "files.download") || !strings.Contains(oaRec.Body.String(), `"name": "force"`) {
+		t.Fatalf("unexpected OpenAPI output: code=%d body=%s", oaRec.Code, oaRec.Body.String())
 	}
 }

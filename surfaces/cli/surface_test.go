@@ -275,3 +275,95 @@ func TestUntrustedCWDConfigIsIgnored(t *testing.T) {
 		t.Fatalf("expected CWD config.yaml to be ignored, got code=%d err=%s", code, errBuf.String())
 	}
 }
+
+func TestSchemaGroupFilterManifestExpectVersionNestedCursorAndMapMerge(t *testing.T) {
+	t.Parallel()
+
+	type nestedCursor struct {
+		Page int `json:"page,omitzero"`
+	}
+	type searchIn struct {
+		Filters map[string]string `json:"filters,omitempty"`
+		Paging  nestedCursor      `json:"paging,omitzero"`
+	}
+	type item struct {
+		ID string `json:"id"`
+	}
+
+	app := uai.NewApp("scale-cli", "0.4.0", "Scalable CLI tests")
+	org := app.Group("org", "Org ops")
+	orgMembers := org.Group("members", "Org member tools")
+	team := app.Group("team", "Team ops")
+	teamMembers := team.Group("members", "Team member tools")
+
+	var seenFilters map[string]string
+	if err := uai.HandleRead(orgMembers, uai.OpSpec[searchIn, uai.Page[item]]{
+		ID:          "list",
+		Summary:     "List org members",
+		CursorParam: "paging.page",
+	}, func(_ context.Context, in searchIn) (uai.Page[item], error) {
+		seenFilters = in.Filters
+		if in.Paging.Page < 2 {
+			return uai.Page[item]{Items: []item{{ID: "p1"}}, Limit: 1, NextCursor: "2"}, nil
+		}
+		return uai.Page[item]{Items: []item{{ID: "p2"}}, Limit: 1}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := uai.HandleRead(teamMembers, uai.OpSpec[searchIn, item]{
+		ID:      "list",
+		Summary: "List team members",
+	}, func(_ context.Context, _ searchIn) (item, error) {
+		return item{ID: "t1"}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := cli.Execute(t.Context(), app, append([]string{"scale-cli"}, args...), cli.IO{
+			Stdin:     strings.NewReader(""),
+			Stdout:    &out,
+			Stderr:    &errBuf,
+			ConfigDir: t.TempDir(),
+		}, cli.NewSurface())
+		return code, out.String(), errBuf.String()
+	}
+
+	// Dotted app.Groups keeps distinct help descriptions for org.members vs team.members.
+	if code, out, errOut := run("org", "--help"); code != uai.ExitOK || !strings.Contains(out, "Org member tools") {
+		t.Fatalf("expected org.members description in help, code=%d out=%s err=%s", code, out, errOut)
+	}
+	if code, out, errOut := run("team", "--help"); code != uai.ExitOK || !strings.Contains(out, "Team member tools") {
+		t.Fatalf("expected team.members description in help, code=%d out=%s err=%s", code, out, errOut)
+	}
+
+	// schema --group filters catalog and fails closed on unknown groups.
+	if code, out, errOut := run("schema", "--group", "org"); code != uai.ExitOK || !strings.Contains(out, "org.members.list") || strings.Contains(out, "team.members.list") {
+		t.Fatalf("schema --group org failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if code, _, _ := run("schema", "--group", "does-not-exist"); code != uai.ExitNotFound {
+		t.Fatalf("expected exit 5 for unknown schema --group, got %d", code)
+	}
+
+	// Dotted CursorParam ("paging.page") + --input merged with --filters k=v.
+	code, out, errOut := run("org", "members", "list", "--jsonl", "--all-pages", "--input", `{"filters":{"a":"1"}}`, "--filters", "b=2")
+	if code != uai.ExitOK || !strings.Contains(out, `"id":"p1"`) || !strings.Contains(out, `"id":"p2"`) {
+		t.Fatalf("dotted CursorParam --all-pages failed: code=%d out=%s err=%s", code, out, errOut)
+	}
+	if seenFilters["a"] != "1" || seenFilters["b"] != "2" {
+		t.Fatalf("expected --filters to merge onto --input map, got %v", seenFilters)
+	}
+
+	// manifest check --expect-version verifies exact version parity.
+	dir := t.TempDir()
+	if code, _, errOut := run("manifest", "generate", "--dir", dir); code != uai.ExitOK {
+		t.Fatalf("manifest generate failed: code=%d err=%s", code, errOut)
+	}
+	if code, _, errOut := run("manifest", "check", "--dir", dir, "--expect-version", "0.4.0"); code != uai.ExitOK {
+		t.Fatalf("manifest check --expect-version 0.4.0 failed: code=%d err=%s", code, errOut)
+	}
+	if code, _, _ := run("manifest", "check", "--dir", dir, "--expect-version", "9.9.9"); code != uai.ExitConflict {
+		t.Fatalf("expected exit 6 on --expect-version mismatch, got %d", code)
+	}
+}

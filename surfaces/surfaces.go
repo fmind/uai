@@ -227,10 +227,13 @@ func (s *mcpSurface) Commands(rt *cli.Runtime) ([]*ufcli.Command, error) {
 			Usage: "Run MCP server over stdin/stdout (stdout strictly protocol-only)",
 			Flags: []ufcli.Flag{
 				&ufcli.BoolFlag{Name: "allow-mutations", Usage: "Expose mutating operations over stdio MCP"},
+				&ufcli.StringSliceFlag{Name: "groups", Usage: "Expose only operations in these dotted group prefixes (repeatable or comma-separated)"},
 			},
 			Action: func(ctx context.Context, c *ufcli.Command) error {
 				srv, err := uaimcp.NewServer(rt.App, uaimcp.ServerOptions{
 					AllowMutations: c.Bool("allow-mutations"),
+					LocalTransport: true,
+					AllowedGroups:  c.StringSlice("groups"),
 					ServerName:     s.opts.ServerName,
 					Logger:         rt.Logger,
 					Redactor:       rt.Redactor,
@@ -251,6 +254,7 @@ func (s *mcpSurface) Commands(rt *cli.Runtime) ([]*ufcli.Command, error) {
 			&ufcli.StringFlag{Name: "public-url", Usage: "Explicit canonical external base URL"},
 			&ufcli.StringSliceFlag{Name: "allowed-host", Usage: "Allowed Host header values"},
 			&ufcli.BoolFlag{Name: "allow-mutations", Usage: "Expose mutating operations over HTTP MCP"},
+			&ufcli.StringSliceFlag{Name: "groups", Usage: "Expose only operations in these dotted group prefixes (repeatable or comma-separated)"},
 			&ufcli.BoolFlag{Name: "allow-unauthenticated", Usage: "Permit non-loopback unauthenticated MCP strictly for read-only zero-secret apps"},
 		}, serverAuthFlags()...)
 
@@ -287,6 +291,7 @@ func (s *mcpSurface) buildMCPHTTPMux(rt *cli.Runtime, c *ufcli.Command) (http.Ha
 	pub := strings.TrimSpace(c.String("public-url"))
 	srv, err := uaimcp.NewServer(rt.App, uaimcp.ServerOptions{
 		AllowMutations: c.Bool("allow-mutations"),
+		AllowedGroups:  c.StringSlice("groups"),
 		PublicURL:      pub,
 		ServerName:     s.opts.ServerName,
 		AuthEnabled:    resolved.verifier != nil || len(resolved.authServers) > 0,

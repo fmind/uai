@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"uuid"
 
@@ -124,6 +125,42 @@ func DryRunSchema() (*jsonschema.Schema, *jsonschema.Resolved, error) {
 	})
 }
 
+type cachedInputSchema struct {
+	schema   *jsonschema.Schema
+	resolved *jsonschema.Resolved
+}
+
+var inputSchemaCache sync.Map // map[reflect.Type]cachedInputSchema
+
+// ValidateInput validates a typed Go input struct against its compiled JSON
+// Schema 2020-12 and uai tag constraints, letting pure Go SDK methods enforce
+// the exact same input contract as CLI, MCP, and HTTP surfaces.
+func ValidateInput[T any](in T) error {
+	t := reflect.TypeFor[T]()
+	v := reflect.ValueOf(in)
+	if t.Kind() == reflect.Pointer && (!v.IsValid() || v.IsNil()) {
+		return UsageError("input must not be nil")
+	}
+	entry, ok := inputSchemaCache.Load(t)
+	if !ok {
+		schema, resolved, err := CompileInputSchema(t)
+		if err != nil {
+			return RuntimeError("compile input schema", err)
+		}
+		entry, _ = inputSchemaCache.LoadOrStore(t, cachedInputSchema{schema: schema, resolved: resolved})
+	}
+	cached, _ := entry.(cachedInputSchema)
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return UsageError("encode input struct")
+	}
+	decoded, err := DecodeExactJSON(raw)
+	if err != nil {
+		return UsageError("decode input struct")
+	}
+	return ValidateValue(cached.schema, cached.resolved, decoded)
+}
+
 // ValidateValue enforces JSON nesting depth (<= MaxJSONDepth), resolved JSON
 // Schema 2020-12 validation, and explicit UAI format checks, returning a
 // redacted *Error (CodeUsage) with JSON Pointer field errors.
@@ -168,7 +205,7 @@ func looksLikePageSchema(s *jsonschema.Schema) bool {
 	itemsProp, hasItems := s.Properties["items"]
 	_, hasLimit := s.Properties["limit"]
 	_, hasTrunc := s.Properties["truncated"]
-	return hasItems && hasLimit && hasTrunc && itemsProp != nil && itemsProp.Items != nil && len(itemsProp.Items.Properties) > 0
+	return hasItems && hasLimit && hasTrunc && itemsProp != nil && itemsProp.Items != nil && effectiveSchemaType(itemsProp.Items) == "object"
 }
 
 func projectionTargetSchema(s *jsonschema.Schema, isPaged bool) *jsonschema.Schema {
@@ -176,7 +213,7 @@ func projectionTargetSchema(s *jsonschema.Schema, isPaged bool) *jsonschema.Sche
 		return nil
 	}
 	if isPaged {
-		if itemsProp, ok := s.Properties["items"]; ok && itemsProp != nil && itemsProp.Items != nil && len(itemsProp.Items.Properties) > 0 {
+		if itemsProp, ok := s.Properties["items"]; ok && itemsProp != nil && itemsProp.Items != nil && effectiveSchemaType(itemsProp.Items) == "object" {
 			return itemsProp.Items
 		}
 	}

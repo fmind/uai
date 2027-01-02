@@ -593,3 +593,60 @@ func TestCookieJarRotationRetryAndPublicSuffixConfinement(t *testing.T) {
 		t.Fatalf("expected Download to send rotated cookie without stale duplicate, got %v", seenCookies)
 	}
 }
+
+func TestNewForOriginConfigSecretsFallbackAndMultiSecretGuard(t *testing.T) {
+	t.Parallel()
+
+	var sawHeader string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sawHeader = r.Header.Get("X-Api-Key")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	orig := uai.Origin{
+		Name:       "catalog",
+		BaseURL:    srv.URL + "/api/1",
+		SecretName: "TEST_API_KEY",
+		AuthHeader: "X-API-KEY",
+	}
+	hc, err := httpclient.NewForOrigin(orig, func(cfg *httpclient.Config) {
+		cfg.AllowLoopback = true
+		cfg.AllowInsecureHTTP = true
+		cfg.Secrets = staticSecrets{"TEST_API_KEY": "from-config"}
+	})
+	if err != nil {
+		t.Fatalf("NewForOrigin: %v", err)
+	}
+	var out map[string]any
+	metaCtx, meta := uai.WithResponseMeta(t.Context())
+	// Even when ctx carries a non-nil empty SecretLookup (as CLI/MCP/HTTP surfaces do),
+	// per-key fallback resolves Config.Secrets AND marks ResponseMeta.Authenticated.
+	metaCtx = uai.WithSecrets(metaCtx, staticSecrets{})
+	if _, err := hc.GetJSON(metaCtx, srv.URL+"/api/1/items", nil, &out); err != nil {
+		t.Fatalf("GetJSON with Config.Secrets fallback failed: %v", err)
+	}
+	if sawHeader != "from-config" || !meta.Authenticated {
+		t.Fatalf("expected X-API-KEY from Config.Secrets fallback and Authenticated=true, got header=%q auth=%v", sawHeader, meta.Authenticated)
+	}
+	// Context secrets take precedence over Config.Secrets fallback.
+	ctx := uai.WithSecrets(t.Context(), staticSecrets{"TEST_API_KEY": "from-ctx"})
+	if _, err := hc.GetJSON(ctx, srv.URL+"/api/1/items", nil, &out); err != nil {
+		t.Fatalf("GetJSON with ctx secrets failed: %v", err)
+	}
+	if sawHeader != "from-ctx" {
+		t.Fatalf("expected ctx secret to override Config.Secrets, got %q", sawHeader)
+	}
+
+	// AllowPublicHTTPS rejects Origin.Secrets as well as Origin.SecretName.
+	if _, err := httpclient.NewForOrigin(uai.Origin{
+		Name:    "oauth",
+		BaseURL: "https://api.example.com",
+		Secrets: []string{"CLIENT_ID", "CLIENT_SECRET"},
+	}, func(cfg *httpclient.Config) {
+		cfg.AllowPublicHTTPS = true
+	}); err == nil {
+		t.Fatal("expected AllowPublicHTTPS + Origin.Secrets to fail closed")
+	}
+}

@@ -49,10 +49,28 @@ func TestUAITestConformanceHelpers(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	uai.MustHandleRead(app, uai.OpSpec[pingIn, pingOut]{
+		ID:         "items.search",
+		Summary:    "Search items via POST",
+		HTTPMethod: http.MethodPost,
+		HTTPPath:   "/v1/search",
+	}, func(_ context.Context, in pingIn) (pingOut, error) {
+		return pingOut{ID: "2", Echo: "post:" + in.Q}, nil
+	})
+
 	uaitest.VerifyCLI(t, app, uaitest.CLIOptions{
 		SampleArgs:       []string{"items", "ping", "--q", "ok"},
 		ExpectOutputText: "hi:ok",
 		SchemaOpID:       "items.ping",
+	})
+
+	uaitest.VerifyMCPStdio(t, app, uaitest.MCPStdioOptions{
+		ToolName:         "harness_demo_items_ping",
+		ToolArgs:         map[string]any{"q": "ok"},
+		ExpectOutputText: "hi:ok",
+		SkillResourceURI: "skill://harness-demo/SKILL.md",
+		PromptName:       "check",
+		PromptArgs:       map[string]string{"id": "1"},
 	})
 
 	uaitest.VerifyMCPMatrix(t, app, uaitest.MCPMatrixOptions{
@@ -67,7 +85,15 @@ func TestUAITestConformanceHelpers(t *testing.T) {
 	uaitest.VerifyAgentHTTP(t, app, uaitest.AgentHTTPOptions{
 		OpSchemaID: "items.ping",
 		ProbePaths: []string{"/v1/ping?q=ok"},
-		RejectPath: "/v1/ping?q=ok",
+		Probes: []uaitest.HTTPProbe{{
+			Method:     http.MethodPost,
+			Path:       "/v1/search",
+			Body:       `{"q":"ok"}`,
+			ExpectText: "post:ok",
+		}},
+		RejectPath:   "/v1/search",
+		RejectMethod: http.MethodPost,
+		RejectBody:   `{"q":"ok"}`,
 	})
 
 	dir := t.TempDir()

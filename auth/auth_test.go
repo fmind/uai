@@ -1,6 +1,7 @@
 package auth_test
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -442,5 +443,126 @@ func TestSessionStoreIgnoresRelativeXDGStateHome(t *testing.T) {
 	}
 	if !filepath.IsAbs(dir) || strings.Contains(dir, "relative/state/dir") {
 		t.Fatalf("expected relative XDG_STATE_HOME to be ignored, got %q", dir)
+	}
+}
+
+type mapSecrets map[string]string
+
+func (m mapSecrets) Get(_ context.Context, name string) (string, bool, error) {
+	v, ok := m[name]
+	return v, ok, nil
+}
+
+func (m mapSecrets) Require(_ context.Context, name string) (string, error) {
+	if v, ok := m[name]; ok && v != "" {
+		return v, nil
+	}
+	return "", uai.AuthError("missing "+name, "")
+}
+
+func TestOAuth2ConfigSecretsFallbackAndSessionRefreshSecretNames(t *testing.T) {
+	t.Parallel()
+
+	var lastClientID, lastClientSecret string
+	tokSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		lastClientID = r.FormValue("client_id")
+		lastClientSecret = r.FormValue("client_secret")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"fresh-tok","token_type":"Bearer","expires_in":3600}`))
+	}))
+	t.Cleanup(tokSrv.Close)
+
+	sec := mapSecrets{"CID": "my-id", "CSEC": "my-secret"}
+	cc, err := auth.NewClientCredentialsSource(auth.ClientCredentialsConfig{
+		TokenURL:          tokSrv.URL + "/token",
+		ClientIDSecret:    "CID",
+		ClientSecretName:  "CSEC",
+		Secrets:           sec,
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, err := cc.Token(t.Context())
+	if err != nil || tok.AccessToken != "fresh-tok" || lastClientID != "my-id" || lastClientSecret != "my-secret" {
+		t.Fatalf("ClientCredentialsConfig.Secrets fallback failed: tok=%+v id=%q sec=%q err=%v", tok, lastClientID, lastClientSecret, err)
+	}
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	store := &auth.SessionStore{Dir: t.TempDir(), Now: func() time.Time { return now }}
+	if err := store.Save("default", auth.SessionRecord{
+		Kind: auth.KindOAuth2,
+		Token: auth.Token{
+			AccessToken:  "old-tok",
+			RefreshToken: "ref-1",
+			ExpiresAt:    now.Add(-time.Minute),
+		},
+		ExpiresAt: now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	lastClientID, lastClientSecret = "", ""
+	authn, err := auth.NewSessionAuthenticator(auth.SessionAuthenticatorConfig{
+		Store:            store,
+		AllowedHosts:     []string{"api.example.com"},
+		ClientIDSecret:   "CID",
+		ClientSecretName: "CSEC",
+		Secrets:          sec,
+		Now:              func() time.Time { return now },
+		OAuth2: &auth.OAuth2Provider{
+			TokenURL:          tokSrv.URL + "/token",
+			AllowLoopback:     true,
+			AllowInsecureHTTP: true,
+			Now:               func() time.Time { return now },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.example.com/v1/me", http.NoBody)
+	// Even with a non-nil empty ctx SecretLookup, fallback resolves Config.Secrets.
+	ctxWithEmpty := uai.WithSecrets(t.Context(), mapSecrets{})
+	if err := authn.Authenticate(ctxWithEmpty, req); err != nil {
+		t.Fatalf("session refresh with secret names failed: %v", err)
+	}
+	if req.Header.Get("Authorization") != "Bearer fresh-tok" || lastClientID != "my-id" || lastClientSecret != "my-secret" {
+		t.Fatalf("unexpected refreshed auth header=%q id=%q sec=%q", req.Header.Get("Authorization"), lastClientID, lastClientSecret)
+	}
+
+	// PKCE public client refresh succeeds when optional ClientSecretName is unset.
+	if err := store.Save("pkce", auth.SessionRecord{
+		Kind:      auth.KindOAuth2,
+		Token:     auth.Token{AccessToken: "old", RefreshToken: "ref-pkce", ExpiresAt: now.Add(-time.Minute)},
+		ExpiresAt: now.Add(-time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pkceAuth, err := auth.NewSessionAuthenticator(auth.SessionAuthenticatorConfig{
+		Store:            store,
+		Profile:          "pkce",
+		AllowedHosts:     []string{"api.example.com"},
+		ClientIDSecret:   "CID",
+		ClientSecretName: "UNSET_OPTIONAL_SECRET",
+		Secrets:          mapSecrets{"CID": "pkce-client"},
+		Now:              func() time.Time { return now },
+		OAuth2: &auth.OAuth2Provider{
+			TokenURL:          tokSrv.URL + "/token",
+			PKCE:              true,
+			AllowLoopback:     true,
+			AllowInsecureHTTP: true,
+			Now:               func() time.Time { return now },
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkceReq, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.example.com/v1/me", http.NoBody)
+	if err := pkceAuth.Authenticate(t.Context(), pkceReq); err != nil {
+		t.Fatalf("expected PKCE refresh without optional ClientSecretName to succeed, got %v", err)
 	}
 }

@@ -241,3 +241,129 @@ func TestSecretInputGuardAndCLIPrefixCollision(t *testing.T) {
 		t.Fatal("expected CLI path prefix collision between [items] and [items list] to fail registration")
 	}
 }
+
+func TestGroupRegistrarValidateInputOriginSecretsAndLocalOnlyOp(t *testing.T) {
+	t.Parallel()
+
+	type searchIn struct {
+		Query string `json:"q" uai:"minlen=2;maxlen=20"`
+		Limit int    `json:"limit,omitzero" uai:"min=1;max=50"`
+	}
+	type searchOut struct {
+		ID string `json:"id"`
+	}
+
+	// ValidateInput enforces struct tags identically for pure Go SDK callers.
+	if err := uai.ValidateInput(searchIn{Query: "ok", Limit: 10}); err != nil {
+		t.Fatalf("expected valid input to pass ValidateInput: %v", err)
+	}
+	if err := uai.ValidateInput(searchIn{Query: "x"}); err == nil {
+		t.Fatal("expected minlen=2 failure from ValidateInput")
+	}
+	if err := uai.ValidateInput(searchIn{Query: "ok", Limit: 999}); err == nil {
+		t.Fatal("expected max=50 failure from ValidateInput")
+	}
+
+	app := uai.NewApp("dgf", "0.4.0", "Group test")
+	app.SkillSlug = "data-gouv-fr"
+	if app.EffectiveSkillSlug() != "data-gouv-fr" {
+		t.Fatalf("unexpected EffectiveSkillSlug: %q", app.EffectiveSkillSlug())
+	}
+	app.Origins = []uai.Origin{{
+		Name:           "oauth",
+		BaseURL:        "https://api.example.com",
+		Secrets:        []string{"CLIENT_ID", "CLIENT_SECRET"},
+		SecretRequired: true,
+	}}
+	if !app.HasDeclaredSecrets() {
+		t.Fatal("expected Origin.Secrets to satisfy HasDeclaredSecrets")
+	}
+
+	g := app.Group("datasets", "Search datasets").
+		WithHTTPPrefix("/v1/datasets").
+		WithAuth(uai.AuthSpec{Mode: uai.AuthOptional, Secrets: []string{"API_KEY"}}).
+		WithResponseMeta(uai.ResponseMeta{CacheMaxAge: 5 * time.Minute})
+
+	if err := uai.HandleRead(g, uai.OpSpec[searchIn, searchOut]{
+		ID:       "search",
+		Summary:  "Search datasets",
+		HTTPPath: "/",
+	}, func(_ context.Context, in searchIn) (searchOut, error) {
+		return searchOut{ID: in.Query}, nil
+	}); err != nil {
+		t.Fatalf("HandleRead on group failed: %v", err)
+	}
+	sub := g.Group("extra", "Extra dataset tools")
+	if err := uai.HandleWrite(sub, uai.OpSpec[searchIn, searchOut]{
+		ID:        "download",
+		Summary:   "Download locally",
+		LocalOnly: true,
+	}, func(_ context.Context, in searchIn) (searchOut, error) {
+		return searchOut{ID: in.Query}, nil
+	}); err != nil {
+		t.Fatalf("HandleWrite LocalOnly on sub-group failed: %v", err)
+	}
+	// LocalOnly op with HTTPPath fails closed.
+	if err := uai.HandleWrite(g, uai.OpSpec[searchIn, searchOut]{
+		ID:        "bad_download",
+		Summary:   "Bad HTTP local op",
+		HTTPPath:  "/bad",
+		LocalOnly: true,
+	}, func(_ context.Context, in searchIn) (searchOut, error) {
+		return searchOut{ID: in.Query}, nil
+	}); err == nil {
+		t.Fatal("expected LocalOnly operation with HTTPPath to fail registration")
+	}
+
+	op, ok := app.Operation("datasets.search")
+	if !ok || op.HTTPPath() != "/v1/datasets" || op.Auth().Mode != uai.AuthOptional || len(op.Auth().Secrets) != 1 {
+		t.Fatalf("unexpected grouped op metadata: ok=%v path=%q auth=%+v", ok, op.HTTPPath(), op.Auth())
+	}
+	res, err := op.Invoke(t.Context(), map[string]any{"q": "dvf"}, uai.InvokeOptions{})
+	if err != nil || res.Meta.CacheMaxAge != 5*time.Minute {
+		t.Fatalf("expected group default ResponseMeta CacheMaxAge=5m, got meta=%+v err=%v", res.Meta, err)
+	}
+	dlOp, ok := app.Operation("datasets.extra.download")
+	if !ok || !dlOp.LocalOnly() || dlOp.HTTPPath() != "" {
+		t.Fatalf("expected nested LocalOnly op without HTTPPath, got ok=%v local=%v path=%q", ok, dlOp.LocalOnly(), dlOp.HTTPPath())
+	}
+
+	// Page[map[string]any] supports dynamic column projection via --fields.
+	if err := uai.HandleRead(app, uai.OpSpec[searchIn, uai.Page[map[string]any]]{
+		ID:             "rows.query",
+		Summary:        "Query dynamic tabular rows",
+		SupportsFields: true,
+	}, func(_ context.Context, _ searchIn) (uai.Page[map[string]any], error) {
+		return uai.Page[map[string]any]{
+			Items: []map[string]any{{"commune": "Paris", "code": "75056"}},
+			Limit: 1,
+		}, nil
+	}); err != nil {
+		t.Fatalf("HandleRead dynamic Page failed: %v", err)
+	}
+	rowsOp, _ := app.Operation("rows.query")
+	if allowed := uai.AllowedFieldSet(rowsOp.OutputSchema()); allowed != nil {
+		t.Fatalf("expected nil AllowedFieldSet for Page[map[string]any], got %v", allowed)
+	}
+	projRes, err := rowsOp.Invoke(t.Context(), map[string]any{"q": "ok"}, uai.InvokeOptions{Fields: []string{"commune"}})
+	if err != nil || !strings.Contains(string(projRes.JSON), `"commune":"Paris"`) || strings.Contains(string(projRes.JSON), `"code"`) {
+		t.Fatalf("expected dynamic Page --fields projection to keep only commune, got json=%s err=%v", projRes.JSON, err)
+	}
+
+	// Group partial auth override inherits Mode and Secrets when op adds only Scopes.
+	authGrp := app.Group("admin", "Admin ops").
+		WithHTTPPrefix("v1/admin").
+		WithAuth(uai.AuthSpec{Mode: uai.AuthRequired, Secrets: []string{"ADMIN_KEY"}})
+	if err := uai.HandleWrite(authGrp, uai.OpSpec[searchIn, searchOut]{
+		ID:       "rotate",
+		Summary:  "Rotate token",
+		HTTPPath: "/rotate",
+		Auth:     uai.AuthSpec{Scopes: []string{"admin:write"}},
+	}, func(_ context.Context, in searchIn) (searchOut, error) { return searchOut{ID: in.Query}, nil }); err != nil {
+		t.Fatalf("partial auth override on group failed: %v", err)
+	}
+	rotOp, _ := app.Operation("admin.rotate")
+	if rotOp.HTTPPath() != "/v1/admin/rotate" || rotOp.Auth().Mode != uai.AuthRequired || len(rotOp.Auth().Secrets) != 1 || len(rotOp.Auth().Scopes) != 1 {
+		t.Fatalf("expected normalized /v1/admin/rotate + inherited AuthRequired/Secrets + op Scopes, got path=%q auth=%+v", rotOp.HTTPPath(), rotOp.Auth())
+	}
+}

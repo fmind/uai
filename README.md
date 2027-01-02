@@ -100,8 +100,8 @@ Generate a runnable minimal, pure-SDK, closed-world local, `LocalOnly` web-porta
 go run github.com/fmind/uai/cmd/uai@latest init my-tool --module github.com/you/my-tool
 # Pure Go SDK + cmd/ layout:
 go run github.com/fmind/uai/cmd/uai@latest init my-tool --template sdk --module github.com/you/my-tool
-# Wired starter from an existing OpenAPI 3.0/3.1 JSON or YAML spec:
-go run github.com/fmind/uai/cmd/uai@latest init petstore --from-openapi openapi.yaml --template sdk
+# Wired starter from an existing OpenAPI 3.0/3.1 JSON or YAML spec (curated by --tag / --include):
+go run github.com/fmind/uai/cmd/uai@latest init petstore --from-openapi openapi.yaml --template sdk --tag pets
 # Closed-world local tool or LocalOnly web portal adapter:
 go run github.com/fmind/uai/cmd/uai@latest init notes --template local
 go run github.com/fmind/uai/cmd/uai@latest init my-portal --template portal

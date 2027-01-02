@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/format"
 	"go/token"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,6 +24,8 @@ type initOptions struct {
 	Module      string
 	Template    string
 	FromOpenAPI string
+	Tags        []string
+	Include     []string
 	Force       bool
 }
 
@@ -66,12 +69,14 @@ func scaffoldProject(opts initOptions) (initReceipt, error) {
 		if tmpl == "local" || tmpl == "portal" {
 			return initReceipt{}, uai.UsageError("--from-openapi can only be combined with --template minimal or sdk")
 		}
-		parsedURL, ops, err := parseOpenAPIFile(opts.FromOpenAPI)
+		parsedURL, ops, err := parseOpenAPIFile(opts.FromOpenAPI, opts.Tags, opts.Include)
 		if err != nil {
 			return initReceipt{}, err
 		}
 		baseURL = parsedURL
 		specOps = ops
+	} else if len(opts.Tags) > 0 || len(opts.Include) > 0 {
+		return initReceipt{}, uai.UsageError("--tag and --include require --from-openapi")
 	}
 
 	files, err := renderProjectFiles(name, mod, tmpl, baseURL, specOps)
@@ -121,11 +126,7 @@ func renderProjectFiles(name, mod, tmpl, baseURL string, specOps []openAPIOp) (m
 	}
 	switch {
 	case len(specOps) > 0 && tmpl == "sdk":
-		clientSrc, appSrc, mainSrc, testSrc := renderOpenAPISDK(name, mod, baseURL, specOps)
-		files["client.go"] = clientSrc
-		files["internal/app/app.go"] = appSrc
-		files["cmd/"+name+"/main.go"] = mainSrc
-		files["cmd/"+name+"/main_test.go"] = testSrc
+		maps.Copy(files, renderOpenAPISDK(name, mod, baseURL, specOps))
 	case len(specOps) > 0:
 		mainSrc, testSrc, err := renderOpenAPIMinimal(name, baseURL, specOps)
 		if err != nil {
@@ -141,7 +142,9 @@ func renderProjectFiles(name, mod, tmpl, baseURL string, specOps []openAPIOp) (m
 		files["main_test.go"] = renderPortalTest(name)
 	case tmpl == "sdk":
 		files["client.go"] = renderSDKClient(name)
+		files["records.go"] = renderSDKRecords(name)
 		files["internal/app/app.go"] = renderSDKApp(name, mod)
+		files["internal/app/records.go"] = renderSDKAppRecords(name, mod)
 		files["cmd/"+name+"/main.go"] = renderSDKMain(mod)
 		files["cmd/"+name+"/main_test.go"] = renderSDKTest(name, mod)
 	default:
@@ -168,7 +171,7 @@ func resolveUAIModuleVersion() string {
 			}
 		}
 	}
-	return "v0.2.0"
+	return "v0.4.0"
 }
 
 func renderGoMod(mod string) string {
@@ -376,10 +379,10 @@ func renderSDKClient(name string) string {
 	return fmt.Sprintf(`// Package %s provides a pure Go SDK free of CLI, MCP, or HTTP server dependencies.
 package %s
 
-import (
-	"context"
-	"embed"
-)
+import "embed"
+
+// Version is the single source of truth for the adapter and manifest version.
+const Version = "0.1.0"
 
 //go:embed skills
 var SkillFS embed.FS
@@ -387,9 +390,27 @@ var SkillFS embed.FS
 //go:embed prompts
 var PromptFS embed.FS
 
-// GetInput identifies a record to inspect.
-type GetInput struct {
-	ID string `+"`json:\"id\" jsonschema:\"Record identifier\"`"+`
+// Client executes typed domain calls.
+type Client struct{}
+
+// NewClient constructs a Client.
+func NewClient() *Client { return &Client{} }
+`, pkg, pkg)
+}
+
+func renderSDKRecords(name string) string {
+	pkg := sanitizeGoPackageName(name)
+	return fmt.Sprintf(`package %s
+
+import (
+	"context"
+
+	"github.com/fmind/uai"
+)
+
+// GetRecordInput identifies a record to inspect.
+type GetRecordInput struct {
+	ID string `+"`json:\"id\" jsonschema:\"Record identifier\" uai:\"minlen=1;maxlen=128\"`"+`
 }
 
 // Record models one domain entity.
@@ -398,17 +419,14 @@ type Record struct {
 	Title string `+"`json:\"title\"`"+`
 }
 
-// Client executes typed domain calls.
-type Client struct{}
-
-// NewClient constructs a Client.
-func NewClient() *Client { return &Client{} }
-
-// Get fetches one Record by ID.
-func (*Client) Get(_ context.Context, in GetInput) (Record, error) {
+// GetRecord fetches one Record by ID.
+func (*Client) GetRecord(_ context.Context, in GetRecordInput) (Record, error) {
+	if err := uai.ValidateInput(in); err != nil {
+		return Record{}, err
+	}
 	return Record{ID: in.ID, Title: "Record " + in.ID}, nil
 }
-`, pkg, pkg)
+`, pkg)
 }
 
 func renderSDKApp(name, mod string) string {
@@ -423,20 +441,13 @@ import (
 // New constructs and validates the wired uai.App.
 func New(version string) (*uai.App, error) {
 	if version == "" {
-		version = "0.0.0-dev"
+		version = sdk.Version
 	}
 	client := sdk.NewClient()
 	a := uai.NewApp(%q, version, "Universal Agent Interface for %s")
 	a.SkillFS = sdk.SkillFS
 	a.PromptFS = sdk.PromptFS
-	a.Groups = map[string]string{"records": "Inspect %s records"}
-	if err := uai.HandleRead(a, uai.OpSpec[sdk.GetInput, sdk.Record]{
-		ID:             "records.get",
-		Summary:        "Fetch one record by ID",
-		HTTPPath:       "/v1/records/{id}",
-		SupportsFields: true,
-		KeepRequired:   []string{"id"},
-	}, client.Get); err != nil {
+	if err := registerRecords(a, client); err != nil {
 		return nil, err
 	}
 	if err := a.Validate(); err != nil {
@@ -444,7 +455,32 @@ func New(version string) (*uai.App, error) {
 	}
 	return a, nil
 }
-`, mod, name, name, name)
+`, mod, name, name)
+}
+
+func renderSDKAppRecords(name, mod string) string {
+	return fmt.Sprintf(`package app
+
+import (
+	"errors"
+
+	sdk %q
+	"github.com/fmind/uai"
+)
+
+func registerRecords(a *uai.App, client *sdk.Client) error {
+	g := a.Group("records", "Inspect %s records").WithHTTPPrefix("/v1/records")
+	return errors.Join(
+		uai.HandleRead(g, uai.OpSpec[sdk.GetRecordInput, sdk.Record]{
+			ID:             "get",
+			Summary:        "Fetch one record by ID",
+			HTTPPath:       "/{id}",
+			SupportsFields: true,
+			KeepRequired:   []string{"id"},
+		}, client.GetRecord),
+	)
+}
+`, mod, name)
 }
 
 func renderSDKMain(mod string) string {
@@ -453,11 +489,12 @@ func renderSDKMain(mod string) string {
 import (
 	"os"
 
+	sdk %q
 	%q
 	"github.com/fmind/uai/surfaces"
 )
 
-var version = "0.0.0-dev"
+var version = sdk.Version
 
 func main() {
 	a, err := app.New(version)
@@ -467,7 +504,7 @@ func main() {
 	}
 	os.Exit(surfaces.Main(a))
 }
-`, mod+"/internal/app")
+`, mod, mod+"/internal/app")
 }
 
 func renderMinimalTest(name string) string {
@@ -542,6 +579,7 @@ func TestAllSurfaces(t *testing.T) {
 }
 
 func renderPortalTest(name string) string {
+	toolPrefix := strings.ReplaceAll(name, "-", "_")
 	return fmt.Sprintf(`package main
 
 import (
@@ -555,6 +593,7 @@ import (
 	"github.com/fmind/uai/auth"
 	"github.com/fmind/uai/surfaces"
 	"github.com/fmind/uai/surfaces/cli"
+	"github.com/fmind/uai/surfaces/uaitest"
 )
 
 func TestLocalPortalSessionFlow(t *testing.T) {
@@ -590,7 +629,7 @@ func TestLocalPortalSessionFlow(t *testing.T) {
 		t.Fatalf("expected exit 3 without session, got %%d (%%s)", code, errBuf.String())
 	}
 
-	// Import local session via stdin and invoke the portal JSON operation.
+	// Import local session via stdin and verify CLI + local MCP stdio via uaitest.
 	out.Reset()
 	errBuf.Reset()
 	if code := surfaces.Execute(t.Context(), app, []string{%q, "auth", "login", "--cookie-stdin", "--ttl", "1h"}, cli.IO{
@@ -599,15 +638,20 @@ func TestLocalPortalSessionFlow(t *testing.T) {
 		t.Fatalf("auth login failed: %%d (%%s)", code, errBuf.String())
 	}
 
-	out.Reset()
-	errBuf.Reset()
-	if code := surfaces.Execute(t.Context(), app, []string{%q, "account", "summary", "--fields", "status"}, cli.IO{
-		Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errBuf, ConfigDir: cfgDir,
-	}, authOpt); code != uai.ExitOK || !strings.Contains(out.String(), "up_to_date") {
-		t.Fatalf("account summary failed: code=%%d out=%%s err=%%s", code, out.String(), errBuf.String())
-	}
+	uaitest.VerifyCLI(t, app, uaitest.CLIOptions{
+		SampleArgs:       []string{"account", "summary", "--fields", "status"},
+		ExpectOutputText: "up_to_date",
+		SchemaOpID:       "account.summary",
+		SurfaceOptions:   []surfaces.Option{authOpt},
+	})
+	uaitest.VerifyMCPStdio(t, app, uaitest.MCPStdioOptions{
+		ToolName:         "%s_account_summary",
+		ToolArgs:         map[string]any{"fields": []string{"status"}},
+		ExpectOutputText: "up_to_date",
+		SkillResourceURI: "skill://%s/SKILL.md",
+	})
 }
-`, name, name, name, name)
+`, name, name, name, toolPrefix, name)
 }
 
 func renderSDKTest(name, mod string) string {
