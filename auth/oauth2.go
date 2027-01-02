@@ -74,6 +74,26 @@ type TokenInvalidator interface {
 	Invalidate(failedAccessToken string)
 }
 
+// ForceRefresh invalidates or rotates cached credentials on an auth-package
+// Authenticator (such as NewSessionAuthenticator or BearerAuthenticator) when
+// an upstream API signals token expiry inside an HTTP 200 application envelope.
+// It returns (true, nil) when a fresh credential is ready for retry.
+func ForceRefresh(ctx context.Context, authn httpclient.Authenticator) (bool, error) {
+	switch a := authn.(type) {
+	case *sessionAuthenticator:
+		return a.forceRefresh(ctx)
+	case *bearerAuthenticator:
+		inv, ok := a.src.(TokenInvalidator)
+		if !ok {
+			return false, nil
+		}
+		inv.Invalidate("")
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
 type bearerAuthenticator struct {
 	src      TokenSource
 	hostSet  map[string]struct{}

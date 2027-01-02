@@ -34,6 +34,7 @@ type AuthSurfaceOptions struct {
 	CallbackListen   string
 	CallbackPath     string
 	AllowWebSession  bool
+	CacheOnly        bool
 	DefaultTTL       time.Duration
 }
 
@@ -85,47 +86,50 @@ func (s *authSurface) Commands(rt *cli.Runtime) ([]*ufcli.Command, error) {
 		)
 	}
 
+	subcmds := []*ufcli.Command{
+		{
+			Name:  "status",
+			Usage: "Inspect local session metadata without exposing credentials",
+			Flags: []ufcli.Flag{profileFlag},
+			Action: func(_ context.Context, c *ufcli.Command) error {
+				store := s.resolveStore(rt)
+				st, err := store.Status(c.String("profile"))
+				if err != nil {
+					return err
+				}
+				return cli.WriteOutput(rt, c, st)
+			},
+		},
+		{
+			Name:  "logout",
+			Usage: "Delete the local 0600 session file",
+			Flags: []ufcli.Flag{profileFlag},
+			Action: func(_ context.Context, c *ufcli.Command) error {
+				store := s.resolveStore(rt)
+				prof := c.String("profile")
+				if err := store.Delete(prof); err != nil {
+					return err
+				}
+				return cli.WriteOutput(rt, c, map[string]any{"ok": true, "profile": prof}) //allow:dynamic-map logout receipt
+			},
+		},
+	}
+	if !s.opts.CacheOnly {
+		subcmds = append(subcmds, &ufcli.Command{
+			Name:  "login",
+			Usage: "Authenticate via OAuth2 PKCE loopback or bounded stdin session import",
+			Flags: loginFlags,
+			Action: func(ctx context.Context, c *ufcli.Command) error {
+				return s.runLogin(ctx, rt, c)
+			},
+		})
+	}
 	return []*ufcli.Command{
 		{
 			Name:     "auth",
 			Category: "Auth",
 			Usage:    "Manage local OAuth2 and single-user web portal sessions",
-			Commands: []*ufcli.Command{
-				{
-					Name:  "status",
-					Usage: "Inspect local session metadata without exposing credentials",
-					Flags: []ufcli.Flag{profileFlag},
-					Action: func(_ context.Context, c *ufcli.Command) error {
-						store := s.resolveStore(rt)
-						st, err := store.Status(c.String("profile"))
-						if err != nil {
-							return err
-						}
-						return cli.WriteOutput(rt, c, st)
-					},
-				},
-				{
-					Name:  "logout",
-					Usage: "Delete the local 0600 session file",
-					Flags: []ufcli.Flag{profileFlag},
-					Action: func(_ context.Context, c *ufcli.Command) error {
-						store := s.resolveStore(rt)
-						prof := c.String("profile")
-						if err := store.Delete(prof); err != nil {
-							return err
-						}
-						return cli.WriteOutput(rt, c, map[string]any{"ok": true, "profile": prof}) //allow:dynamic-map logout receipt
-					},
-				},
-				{
-					Name:  "login",
-					Usage: "Authenticate via OAuth2 PKCE loopback or bounded stdin session import",
-					Flags: loginFlags,
-					Action: func(ctx context.Context, c *ufcli.Command) error {
-						return s.runLogin(ctx, rt, c)
-					},
-				},
-			},
+			Commands: subcmds,
 		},
 	}, nil
 }
@@ -178,7 +182,7 @@ func (s *authSurface) importSession(rt *cli.Runtime, c *ufcli.Command, store *au
 	if ttl <= 0 {
 		ttl = DefaultWebSessionTTL
 	}
-	now := time.Now().UTC()
+	now := storeNow(store)
 	var rec auth.SessionRecord
 	if c.Bool("session-stdin") {
 		if err := json.Unmarshal(raw, &rec); err != nil {
@@ -344,7 +348,7 @@ func (s *authSurface) runOAuth2Login(ctx context.Context, rt *cli.Runtime, c *uf
 		Kind:      auth.KindOAuth2,
 		Provider:  s.providerName(rt),
 		Token:     tok,
-		UpdatedAt: time.Now().UTC(),
+		UpdatedAt: storeNow(store),
 		ExpiresAt: tok.ExpiresAt,
 	}
 	if err := store.Save(profile, rec); err != nil {
@@ -404,6 +408,13 @@ func (s *authSurface) providerName(rt *cli.Runtime) string {
 		return strings.TrimSpace(s.opts.OAuth2.Name)
 	}
 	return rt.App.Name
+}
+
+func storeNow(store *auth.SessionStore) time.Time {
+	if store != nil && store.Now != nil {
+		return store.Now().UTC()
+	}
+	return time.Now().UTC()
 }
 
 func sessionHasCredentials(rec auth.SessionRecord) bool {

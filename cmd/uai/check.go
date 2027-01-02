@@ -164,6 +164,7 @@ func checkBinarySurface(ctx context.Context, binPath string, report *checkReport
 	hasAPISurface := checkCLIBasics(ctx, resolved, report)
 	checkMCPStdio(ctx, resolved, report)
 	if !hasAPISurface {
+		checkCLILocalOnlyRefusesAPI(ctx, resolved, report)
 		report.skip("http.agent_local", "binary omits api surface (LocalOnly)")
 		return nil
 	}
@@ -179,6 +180,8 @@ func checkCLIBasics(ctx context.Context, bin string, report *checkReport) bool {
 	}
 
 	hasAPI := true
+	hasVersionCmd := false
+	hasAuthCmd := false
 	if code, out, errOut := execBin(ctx, bin, "--help"); code != 0 {
 		report.fail("cli.help", fmt.Sprintf("expected exit 0, got code=%d err=%s", code, compactLine(errOut)))
 	} else {
@@ -189,6 +192,15 @@ func checkCLIBasics(ctx context.Context, bin string, report *checkReport) bool {
 			report.pass("cli.help", "exposes schema, mcp, and manifest")
 		}
 		hasAPI = hasHelpCommand(out, "api")
+		hasVersionCmd = hasHelpCommand(out, "version")
+		hasAuthCmd = hasHelpCommand(out, "auth")
+	}
+
+	if hasVersionCmd {
+		checkCLIVersionJSON(ctx, bin, report)
+	}
+	if hasAuthCmd {
+		checkCLIAuthStatus(ctx, bin, report)
 	}
 
 	firstOpID := checkCLISchema(ctx, bin, report)
@@ -200,6 +212,68 @@ func checkCLIBasics(ctx context.Context, bin string, report *checkReport) bool {
 
 	checkCLIUnknownCommand(ctx, bin, report)
 	return hasAPI
+}
+
+func checkCLIVersionJSON(ctx context.Context, bin string, report *checkReport) {
+	code, out, errOut := execBin(ctx, bin, "version")
+	if code != 0 {
+		report.fail("cli.version_json", fmt.Sprintf("version exited %d: %s", code, compactLine(errOut)))
+		return
+	}
+	var doc struct {
+		Service         string `json:"service"`
+		Version         string `json:"version"`
+		ContractVersion string `json:"contract_version"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil || doc.Service == "" || doc.Version == "" || doc.ContractVersion == "" {
+		report.fail("cli.version_json", "version subcommand did not emit service, version, and contract_version JSON")
+		return
+	}
+	report.pass("cli.version_json", fmt.Sprintf("service=%s version=%s contract=%s", doc.Service, doc.Version, doc.ContractVersion))
+}
+
+func checkCLIAuthStatus(ctx context.Context, bin string, report *checkReport) {
+	isolatedDir, err := os.MkdirTemp("", "uai-check-state-*")
+	if err != nil {
+		report.fail("cli.auth_status", "create isolated state dir: "+err.Error())
+		return
+	}
+	defer func() { _ = os.RemoveAll(isolatedDir) }()
+
+	code, out, errOut := execBinWithEnv(ctx, bin, []string{"XDG_STATE_HOME=" + isolatedDir}, "auth", "status")
+	if code != 0 {
+		report.fail("cli.auth_status", fmt.Sprintf("auth status exited %d: %s", code, compactLine(errOut)))
+		return
+	}
+	var doc map[string]any //allow:dynamic-map verify non-secret auth status JSON object
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		report.fail("cli.auth_status", "auth status returned invalid JSON")
+		return
+	}
+	authVal, ok := doc["authenticated"].(bool)
+	if !ok || authVal {
+		report.fail("cli.auth_status", "expected authenticated=false in isolated empty state dir")
+		return
+	}
+	report.pass("cli.auth_status", "auth status returns non-secret JSON in isolated state dir")
+}
+
+func checkCLILocalOnlyRefusesAPI(ctx context.Context, bin string, report *checkReport) {
+	code, out, errOut := execBin(ctx, bin, "api", "agent")
+	if code != uai.ExitUsage {
+		report.fail("cli.local_only_no_api", fmt.Sprintf("expected exit 2 for api agent on LocalOnly binary, got %d", code))
+		return
+	}
+	if strings.TrimSpace(out) != "" {
+		report.fail("cli.local_only_no_api", "stdout must be empty when refusing api agent")
+		return
+	}
+	var env uai.ErrorEnvelope
+	if err := json.Unmarshal([]byte(strings.TrimSpace(errOut)), &env); err != nil || env.ErrorCode != uai.CodeUsage {
+		report.fail("cli.local_only_no_api", "stderr missing canonical usage_error JSON envelope")
+		return
+	}
+	report.pass("cli.local_only_no_api", "LocalOnly binary refuses api agent with exit 2 usage_error")
 }
 
 func hasHelpCommand(helpOutput, cmdName string) bool {
@@ -460,7 +534,14 @@ func checkRepoPrompts(dir string, report *checkReport) int {
 }
 
 func execBin(ctx context.Context, bin string, args ...string) (code int, stdout, stderr string) {
+	return execBinWithEnv(ctx, bin, nil, args...)
+}
+
+func execBinWithEnv(ctx context.Context, bin string, extraEnv []string, args ...string) (code int, stdout, stderr string) {
 	cmd := exec.CommandContext(ctx, bin, args...) //nolint:gosec // user-selected --bin executable for black-box conformance check
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
 	var out, errBuf bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errBuf

@@ -492,6 +492,9 @@ func (op *Operation) invokeCore(ctx context.Context, _ *Operation, rawInput any,
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	runCtx, metaSlot := withResponseMetaSlot(runCtx)
+	if SecretsFromContext(runCtx) == nil && op.app != nil && op.app.Secrets != nil {
+		runCtx = WithSecrets(runCtx, op.app.Secrets)
+	}
 	if sec := SecretsFromContext(runCtx); sec != nil {
 		runCtx = WithSecrets(runCtx, &trackingSecretLookup{inner: sec, slot: metaSlot})
 	}

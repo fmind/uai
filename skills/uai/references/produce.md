@@ -24,7 +24,7 @@ cd <tool> && go mod tidy && go test ./...
 ## Keep pure SDK isolated
 
 - **Root module boundary**: Keep `client.go` plus per-group `<group>.go` files importing only stdlib plus `github.com/fmind/uai` (`httpclient`, `auth`, `secrets`, `logx`) with zero `init()`, zero `os.Exit`, and zero `surfaces/` imports, validating SDK inputs with `uai.ValidateInput(in)` and keeping a single `const Version`.
-- **Grouped app wiring and thin `main.go`**: Keep `internal/app/app.go` slim and register each domain group in `internal/app/<group>.go` via `app.Group(...)` (sharing prefix, `AuthSpec`, and `ResponseMeta`), keeping `cmd/<tool>/main.go` to `var version = sdk.Version` and `surfaces.Main(a)` (or `surfaces.MainLocal`).
+- **Grouped app wiring and thin `main.go`**: Keep `internal/app/app.go` slim (setting `app.Secrets = opts.ClientOpts.Secrets` when injecting custom secret lookups) and register each domain group in `internal/app/<group>.go` via `app.Group(...)` (sharing prefix, `AuthSpec`, and `ResponseMeta`), keeping `cmd/<tool>/main.go` to `var version = sdk.Version` and `surfaces.Main(a)` (or `surfaces.MainLocal`).
 - **Safe embeds**: Embed bundles via `//go:embed skills` and `//go:embed prompts` (never `all:`), rejecting dotfiles, symlinks, invisible Unicode, and plugin lifecycle hooks, and keeping skills focused on domain quirks instead of duplicating `<tool> schema`.
 - **Upstream API reference in `AGENTS.md`**: Record the upstream API documentation and OpenAPI/Swagger specification URLs in each adapter's `AGENTS.md` so agents can verify endpoints, schemas, and auth quirks directly without hunting.
 
@@ -40,7 +40,7 @@ cd <tool> && go mod tidy && go test ./...
 ## Harden egress, auth, and LocalOnly
 
 - **SSRF-pinned egress**: Build outbound clients with `httpclient.New` or `httpclient.NewForOrigin` (`AllowedHosts`, `Proxy: nil`, TLS 1.2+, bounded redirects), never combining `AllowPublicHTTPS` with credentials, `Authenticator`, or `CookieJar`.
-- **Credential separation**: Never put secrets in CLI flags or `Op` input structs, using `secrets.Resolver` for API keys, `auth.NewClientCredentialsSource` or `auth.OAuth2Provider` plus `auth.StartLoopbackCallback` for OAuth2, and `logx` for redaction.
+- **Credential separation**: Never put secrets in CLI flags or `Op` input structs, using `secrets.Resolver` for API keys, `auth.NewClientCredentialsSource`, `auth.NewJWTTokenSource` (stdlib RS256/ES256), or `auth.OAuth2Provider` plus `auth.StartLoopbackCallback` for OAuth2/JWT, `auth.ForceRefresh` for application-level 401 envelopes, and `logx` for redaction.
 - **Single-user web portals**: Set `app.LocalOnly = true`, pair `auth.SessionStore` (`0600` via `os.Root`) with `auth.NewSessionAuthenticator` and `surfaces.MainLocal`, and never embed headless browsers or DOM scrapers.
 - **Self-hosted MCP and HTTP**: Pass explicit `--public-url`, `--jwks-url`, `--jwt-issuer`, and `--jwt-audience` on non-loopback `api agent` or `mcp http`, reserving `--allow-unauthenticated` strictly for read-only zero-secret public data.
 

@@ -28,7 +28,7 @@ Visual diagrams compiled from verified claims and requirement links.
 | [Core](diagrams/core.md)         | `entities`   | 5 entities, 5 constraints                             |      3 |
 | [HTTP](diagrams/http.md)         | `sequences`  | 1 sequence (10 messages)                              |      1 |
 | [MCP](diagrams/mcp.md)           | `sequences`  | 1 sequence (6 messages)                               |      1 |
-| [Packages](diagrams/packages.md) | `packages`   | 20 packages, 64 imports, 18 external deps, 5 policies |      1 |
+| [Packages](diagrams/packages.md) | `packages`   | 21 packages, 65 imports, 18 external deps, 5 policies |      1 |
 | [System](diagrams/system.md)     | `boundaries` | 5 boundaries                                          |      8 |
 
 ## Tags

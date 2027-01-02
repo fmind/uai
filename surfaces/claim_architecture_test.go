@@ -100,7 +100,7 @@ func TestWorkspaceArchitectureLayers(t *testing.T) {
 				{Level: 4, Name: "Composition & CLI Tool", Packages: []string{"surfaces", "cmd/uai"}},
 				{Level: 3, Name: "Protocol Surfaces", Packages: []string{"surfaces/cli", "surfaces/httpapi", "surfaces/mcp"}},
 				{Level: 2, Name: "Auth, Skills & HTTP Security", Packages: []string{"auth", "skill", "surfaces/httpsec"}},
-				{Level: 1, Name: "Runtime & Manifest Primitives", Packages: []string{"httpclient", "internal/safefs", "manifest", "prompt", "secrets"}},
+				{Level: 1, Name: "Runtime & Manifest Primitives", Packages: []string{"cliclient", "httpclient", "internal/safefs", "manifest", "prompt", "secrets"}},
 				{Level: 0, Name: "Core Contract", Packages: []string{".", "logx", "internal/safeyaml"}},
 			},
 		})

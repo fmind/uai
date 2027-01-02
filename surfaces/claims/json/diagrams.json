@@ -617,6 +617,10 @@
               "to": "httpclient"
             },
             {
+              "from": "cliclient",
+              "to": "."
+            },
+            {
               "from": "httpclient",
               "to": "."
             },
@@ -791,6 +795,12 @@
               "layer": 2,
               "layer_name": "Auth, Skills & HTTP Security",
               "path": "surfaces/httpsec"
+            },
+            {
+              "description": "Package cliclient executes Universal Agent Interface (UAI) CLI binaries from Go hosts with an allowlisted environment, bounded stdout/stderr reads, JSON decoding, and canonical UAI exit-code and ErrorEnvelope classification.",
+              "layer": 1,
+              "layer_name": "Runtime & Manifest Primitives",
+              "path": "cliclient"
             },
             {
               "description": "Package httpclient provides an SSRF-hardened net/http client with explicit timeouts, Proxy: nil default, TLS 1.2+, connect-time IP pinning, manual same-origin redirect validation, bounded decompression, and capped retries.",
@@ -985,6 +995,10 @@
             {
               "from": "surfaces/httpsec",
               "to": "httpclient"
+            },
+            {
+              "from": "cliclient",
+              "to": "."
             },
             {
               "from": "httpclient",

@@ -525,6 +525,26 @@ func TestNonLoopbackMountedMCPAuthRequiredAndPromptOverflow(t *testing.T) {
 	}, importAuth); code != uai.ExitUsage {
 		t.Fatalf("expected web_session rejected on OAuth2-only surface, got code=%d err=%s", code, impErr.String())
 	}
+
+	// 8. CacheOnly auth surface mounts status and logout while omitting login.
+	cacheStore := &auth.SessionStore{Dir: t.TempDir()}
+	cacheAuth := WithAuthSurface(AuthSurfaceOptions{
+		Store:     cacheStore,
+		CacheOnly: true,
+	})
+	var cacheOut, cacheErr bytes.Buffer
+	if code := Execute(t.Context(), app, []string{"auth-req", "auth", "status"}, cli.IO{
+		Stdin: strings.NewReader(""), Stdout: &cacheOut, Stderr: &cacheErr, ConfigDir: t.TempDir(),
+	}, cacheAuth); code != uai.ExitOK || !strings.Contains(cacheOut.String(), `"authenticated":false`) {
+		t.Fatalf("CacheOnly auth status failed: code=%d out=%s err=%s", code, cacheOut.String(), cacheErr.String())
+	}
+	cacheOut.Reset()
+	cacheErr.Reset()
+	if code := Execute(t.Context(), app, []string{"auth-req", "auth", "login"}, cli.IO{
+		Stdin: strings.NewReader(""), Stdout: &cacheOut, Stderr: &cacheErr, ConfigDir: t.TempDir(),
+	}, cacheAuth); code != uai.ExitUsage {
+		t.Fatalf("expected CacheOnly auth login to be omitted (exit 2), got code=%d err=%s", code, cacheErr.String())
+	}
 }
 
 type syncBuffer struct {

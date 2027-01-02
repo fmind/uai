@@ -31,6 +31,7 @@ type App struct {
 	Groups      map[string]string
 	Origins     []Origin
 	LocalOnly   bool
+	Secrets     SecretLookup
 	SkillFS     fs.FS
 	PromptFS    fs.FS
 

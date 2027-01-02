@@ -372,6 +372,40 @@ func (c *Client) DeleteJSON(ctx context.Context, rawURL string, headers map[stri
 	return c.DoJSON(ctx, http.MethodDelete, rawURL, headers, nil, dst)
 }
 
+// PostForm performs a bounded application/x-www-form-urlencoded POST request
+// with a replayable body (supporting 401 refresh-retry via Authenticator).
+func (c *Client) PostForm(ctx context.Context, rawURL string, headers map[string]string, form url.Values) (Response, error) {
+	encoded := form.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rawURL, strings.NewReader(encoded))
+	if err != nil {
+		return Response{}, uai.UsageError("construct HTTP form request")
+	}
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Accept", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	return c.Do(ctx, req)
+}
+
+// PostFormJSON performs a bounded form-encoded POST request, maps HTTP >= 400
+// responses to *StatusError, and decodes JSON into dst when dst is non-nil.
+func (c *Client) PostFormJSON(ctx context.Context, rawURL string, headers map[string]string, form url.Values, dst any) (http.Header, error) {
+	resp, err := c.PostForm(ctx, rawURL, headers, form)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		return resp.Headers, newStatusError(resp.StatusCode, resp.Headers, resp.Body)
+	}
+	if dst != nil && len(bytes.TrimSpace(resp.Body)) > 0 {
+		if err := json.Unmarshal(resp.Body, dst); err != nil {
+			return resp.Headers, uai.UpstreamError("decode upstream JSON response", err)
+		}
+	}
+	return resp.Headers, nil
+}
+
 // DoJSON performs a bounded HTTP JSON request with optional JSON body and decodes
 // any response body into dst when dst is non-nil.
 func (c *Client) DoJSON(ctx context.Context, method, rawURL string, headers map[string]string, body, dst any) (http.Header, error) {
@@ -430,6 +464,7 @@ func (c *Client) Download(ctx context.Context, rawURL string, headers map[string
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
+	hadCallerAuth := req.Header.Get("Authorization") != ""
 	if err := c.injectOriginAuth(ctx, req); err != nil {
 		return uai.DownloadReceipt{}, err
 	}
@@ -451,8 +486,10 @@ func (c *Client) Download(ctx context.Context, rawURL string, headers map[string
 		req.Header.Set("Accept-Encoding", "gzip")
 	}
 	attempts := 1 + c.cfg.MaxRetries
+	unauthHandler, hasUnauthHandler := c.cfg.Authenticator.(UnauthorizedHandler)
+	authRefreshed := false
 	var httpResp *http.Response
-	for attempt := range attempts {
+	for attempt := 0; attempt < attempts; attempt++ {
 		attemptReq := req.Clone(ctx)
 		if c.httpClient.Jar != nil {
 			dedupeRequestCookiesAgainstJar(attemptReq, c.httpClient.Jar)
@@ -467,6 +504,23 @@ func (c *Client) Download(ctx context.Context, rawURL string, headers map[string
 				return uai.DownloadReceipt{}, wErr
 			}
 			continue
+		}
+		if resp.StatusCode == http.StatusUnauthorized && !authRefreshed && !hadCallerAuth && hasUnauthHandler {
+			_ = resp.Body.Close()
+			retry, rErr := unauthHandler.OnUnauthorized(ctx, attemptReq)
+			if rErr != nil {
+				return uai.DownloadReceipt{}, rErr
+			}
+			if retry {
+				authRefreshed = true
+				req.Header.Del("Authorization")
+				if aErr := c.cfg.Authenticator.Authenticate(ctx, req); aErr != nil {
+					return uai.DownloadReceipt{}, aErr
+				}
+				attempts++
+				continue
+			}
+			return uai.DownloadReceipt{}, newStatusError(http.StatusUnauthorized, resp.Header, nil)
 		}
 		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 			wait := parseRetryAfter(resp.Header.Get("Retry-After"))

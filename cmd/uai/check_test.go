@@ -143,4 +143,9 @@ func TestCheckCommandBinaryDirAndURL(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &portalReport); err != nil || !portalReport.OK || portalReport.Skipped < 1 {
 		t.Fatalf("expected LocalOnly portal check to pass with http.agent_local skipped: err=%v report=%+v", err, portalReport)
 	}
+	for _, wantID := range []string{"cli.version_json", "cli.auth_status", "cli.local_only_no_api"} {
+		if !strings.Contains(out.String(), `"`+wantID+`"`) {
+			t.Fatalf("expected LocalOnly portal check report to include %s, got %s", wantID, out.String())
+		}
+	}
 }

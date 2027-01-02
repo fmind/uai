@@ -567,7 +567,17 @@ func (a *sessionAuthenticator) OnUnauthorized(ctx context.Context, req *http.Req
 	if failedToken == "" {
 		return false, nil
 	}
+	return a.refreshSession(ctx, failedToken)
+}
 
+func (a *sessionAuthenticator) forceRefresh(ctx context.Context) (bool, error) {
+	if a.cfg.OAuth2 == nil {
+		return false, nil
+	}
+	return a.refreshSession(ctx, "")
+}
+
+func (a *sessionAuthenticator) refreshSession(ctx context.Context, failedToken string) (bool, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -586,7 +596,8 @@ func (a *sessionAuthenticator) OnUnauthorized(ctx context.Context, req *http.Req
 		}
 		nowLocked := a.cfg.Now()
 		// Another process already rotated the token; retry with the fresh one.
-		if strings.TrimSpace(latest.Token.AccessToken) != "" &&
+		if failedToken != "" &&
+			strings.TrimSpace(latest.Token.AccessToken) != "" &&
 			latest.Token.AccessToken != failedToken &&
 			!latest.IsExpired(nowLocked, a.cfg.RefreshSkew) {
 			shouldRetry = true

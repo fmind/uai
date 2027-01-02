@@ -6,8 +6,8 @@ See [Claims](../README.md) and [CONTEXT.md](../CONTEXT.md).
 
 Metadata:
 
-- Packages: 20
-- Direct imports: 64 (39 shown after transitive reduction)
+- Packages: 21
+- Direct imports: 65 (40 shown after transitive reduction)
 - External deps: 18
 - Proven by: [ARCH-WORKSPACE-DAG](../architecture.md#arch-workspace-dag-root-surfaces-and-cmduai-form-one-strict-acyclic-layer-dag-with-isolated-third-party-dependencies) ([`claim_architecture_test.go`](../../claim_architecture_test.go))
 - Verified policies:
@@ -34,6 +34,7 @@ flowchart TB
   auth["L2: auth"]
   skill["L2: skill"]
   surfaces_httpsec["L2: surfaces/httpsec"]
+  cliclient["L1: cliclient"]
   httpclient["L1: httpclient"]
   internal_safefs["L1: internal/safefs"]
   manifest["L1: manifest"]
@@ -74,6 +75,7 @@ flowchart TB
   skill --> internal_safefs
   skill --> internal_safeyaml
   surfaces_httpsec --> httpclient
+  cliclient --> root_pkg
   httpclient --> root_pkg
   internal_safefs --> root_pkg
   manifest --> root_pkg
@@ -97,6 +99,7 @@ flowchart TB
 | L2 (Auth, Skills & HTTP Security) | `auth` | Package auth provides SSRF-pinned outbound authentication primitives for UAI adapters: OAuth2 client_credentials, OAuth2 Authorization Code with PKCE S256 and refresh tokens, and os.Root-confined 0600 local session storage for both official OAuth2 APIs and single-user local web portal sessions. |
 | L2 (Auth, Skills & HTTP Security) | `skill` | Package skill loads, validates, serves, archives, and safely exports an embedded Agent Skills bundle (skills/&lt;slug>/SKILL.md + references/assets/scripts) following agentskills.io and Agent Skills Discovery RFC v0.2.0. |
 | L2 (Auth, Skills & HTTP Security) | `surfaces/httpsec` | Package httpsec provides shared fail-closed HTTP security middlewares, unified OAuth 2.1 JWT/JWKS authentication, and shared ServerConfig used across mcp, httpapi, and custom UAI protocol surfaces. |
+| L1 (Runtime & Manifest Primitives) | `cliclient` | Package cliclient executes Universal Agent Interface (UAI) CLI binaries from Go hosts with an allowlisted environment, bounded stdout/stderr reads, JSON decoding, and canonical UAI exit-code and ErrorEnvelope classification. |
 | L1 (Runtime & Manifest Primitives) | `httpclient` | Package httpclient provides an SSRF-hardened net/http client with explicit timeouts, Proxy: nil default, TLS 1.2+, connect-time IP pinning, manual same-origin redirect validation, bounded decompression, and capped retries. |
 | L1 (Runtime & Manifest Primitives) | `internal/safefs` | Package safefs provides shared os.Root-confined, symlink-safe atomic file writes and bounded reads used across UAI core, skill export, CLI manifests, and cmd/uai scaffolding/verification. |
 | L1 (Runtime & Manifest Primitives) | `manifest` | Package manifest deterministically generates and validates Agent Plugins 1.1.0 (plugin.json, mcp.json) and MCP Registry (server.json) manifests directly from uai.App. |

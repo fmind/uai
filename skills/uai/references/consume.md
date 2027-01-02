@@ -12,7 +12,7 @@ Interact with any `github.com/fmind/uai` binary, Go SDK, MCP server, or HTTP end
 - **Coding agents**: Use the CLI plus embedded skill (`<tool> skill show`) first for lowest token cost and direct JSON piping.
 - **Desktop hosts**: Run `<tool> mcp stdio` (or `<tool> mcp http`) when the host requires MCP, passing `--groups <g1,g2>` on large catalogs to bound context cost and noting mutating tools stay hidden unless `--allow-mutations` is enabled.
 - **Web harnesses and HTTP callers**: Query `<tool> api agent` via `GET /` (Markdown for Agents), `/llms.txt`, `/.well-known/api-catalog`, `/openapi.json`, `/schemas/{op}.json`, and co-mounted `/mcp`.
-- **Go applications**: Import only the adapter's root module (`github.com/<owner>/<service>-uai`) to stay on the 2-dependency pure core without pulling `surfaces/`.
+- **Go applications**: Import only the adapter's root module (`github.com/<owner>/<service>-uai`) to stay on the 2-dependency pure core without pulling `surfaces/`, or invoke compiled UAI binaries via `github.com/fmind/uai/cliclient` with allowlisted env and canonical exit-code classification.
 
 ## Discover and call UAI CLIs
 

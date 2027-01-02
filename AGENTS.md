@@ -24,7 +24,7 @@ It separates a lean core module from protocol surfaces and CLI tooling across a 
 
 ## Layout
 
-- **Core module (`.`)**: Root `uai`, `auth/`, `httpclient/`, `logx/`, `manifest/`, `prompt/`, `secrets/`, `skill/`, `internal/{safefs,safeyaml}/`.
+- **Core module (`.`)**: Root `uai`, `auth/`, `cliclient/`, `httpclient/`, `logx/`, `manifest/`, `prompt/`, `secrets/`, `skill/`, `internal/{safefs,safeyaml}/`.
 - **Surfaces module (`surfaces/`)**: `surfaces`, `cli/`, `mcp/`, `httpapi/`, `httpsec/`, `uaitest/`, `examples/{quickstart,local,portal}/`, `claim_*_test.go`, `claims/`.
 - **CLI module (`cmd/uai/`)**: Project scaffolder (`init`) and black-box conformance verifier (`check`).
 - **Docs & tooling**: [README.md](README.md), [docs/vision.md](docs/vision.md), [skills/uai/SKILL.md](skills/uai/SKILL.md), [surfaces/claims/](surfaces/claims/README.md), [SECURITY.md](SECURITY.md), `go.work`, `mise.toml`, `.golangci.yml`, `lefthook.yml`, `.github/`.
