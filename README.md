@@ -1,13 +1,23 @@
-# UAI: Universal Agentic Interface
+<p align="center">
+  <img
+    src="docs/assets/banner.svg"
+    alt="Universal Agent Interface: Connect your agents with modern standards, not legacy APIs"
+    width="760"
+  >
+</p>
 
-[![CI](https://github.com/fmind/uai/actions/workflows/ci.yml/badge.svg)](https://github.com/fmind/uai/actions/workflows/ci.yml) [![Go Reference](https://pkg.go.dev/badge/github.com/fmind/uai.svg)](https://pkg.go.dev/github.com/fmind/uai) [![Release](https://img.shields.io/github/v/release/fmind/uai)](https://github.com/fmind/uai/releases) [![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go)](https://go.dev/) [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+# UAI: Universal Agent Interface
 
-**Universal Agentic Interface (`github.com/fmind/uai`)** is a lean Go framework for wrapping APIs, SDKs, and local tools once, then projecting them from one static binary across every surface AI agents and humans need:
+[![CI](https://github.com/fmind/uai/actions/workflows/ci.yml/badge.svg)](https://github.com/fmind/uai/actions/workflows/ci.yml) [![Go Reference](https://pkg.go.dev/badge/github.com/fmind/uai.svg)](https://pkg.go.dev/github.com/fmind/uai) [![Release](https://img.shields.io/github/v/release/fmind/uai?color=174EA6)](https://github.com/fmind/uai/releases) [![Go](https://img.shields.io/badge/Go-1.27-174EA6?logo=go)](https://go.dev/) [![License: MIT](https://img.shields.io/badge/License-MIT-174EA6.svg)](LICENSE)
 
-- **Pure Go SDK (`github.com/fmind/uai`)**: Typed Go core, SSRF-pinned `httpclient`, outbound OAuth2/session `auth`, and redacted `secrets`/`logx` with **2 direct runtime dependencies** (`google/jsonschema-go` and `go.yaml.in/yaml/v4`).
-- **Agent-First CLI (`surfaces/cli`)**: Compact deterministic JSON by default, trailing shared flags (`--jsonl`, `--pretty`, `--fields`, `--no-input`), `--input`, `schema` introspection, semantic exit codes (`0` to `8`, `124`, `130`, `143`), `log/slog` on `stderr`, and shell completions.
-- **Stateless MCP Server (`surfaces/mcp`)**: Official `modelcontextprotocol/go-sdk` targeting `2026-07-28` and `2025-11-25` across `stdio`, `stateless-json`, and `streamable-sse`, OAuth 2.1 RS with SSRF-pinned JWKS, SEP-2127 Server Card, SEP-2549 auth-safe caching, SEP-2640 skills, and read-only `<tool>_dry_run` preview tools.
-- **Curated HTTP API (`surfaces/httpapi`)**: Stdlib `net/http.ServeMux` + `google/jsonschema-go` OpenAPI 3.1.0, Markdown for Agents on `GET /`, RFC 9457 Problem Details, `.well-known/api-catalog`, `/llms.txt`, co-mounted `/mcp`, and pluggable `HTTPMount` + `HTTPMiddleware`.
+**Universal Agent Interface (`github.com/fmind/uai`)** connects your AI agents with **modern standards, not legacy APIs**, projecting **every surface** from one Go binary instead of MCP alone.
+
+Most external APIs and institutional services ship raw HTTP or XML endpoints with no native agent tooling. **MCP covers only one transport**: terminal coding agents work faster and cheaper with a **deterministic JSON CLI and embedded Agent Skill**, desktop hosts expect **MCP**, web harnesses consume **OpenAPI and `/llms.txt`**, and Go apps want a **clean typed SDK**. Define your typed Go operations once and project every surface from **one static binary**:
+
+- **Pure Go SDK (`github.com/fmind/uai`)**: Typed Go core for libraries and services, with SSRF-pinned `httpclient`, outbound OAuth2/session `auth`, and redacted `secrets`/`logx` on **2 direct runtime dependencies** (`google/jsonschema-go` and `go.yaml.in/yaml/v4`).
+- **Agent-First CLI (`surfaces/cli`)**: Low-token surface for coding agents and shell pipelines, with compact deterministic JSON by default, trailing shared flags (`--jsonl`, `--pretty`, `--fields`, `--no-input`), `--input`, `schema` introspection, semantic exit codes (`0` to `8`, `124`, `130`, `143`), `log/slog` on `stderr`, and shell completions.
+- **Stateless MCP Server (`surfaces/mcp`)**: Native protocol surface for desktop hosts and IDEs via the official `modelcontextprotocol/go-sdk` targeting `2026-07-28` and `2025-11-25` across `stdio`, `stateless-json`, and `streamable-sse`, OAuth 2.1 RS with SSRF-pinned JWKS, SEP-2127 Server Card, SEP-2549 auth-safe caching, SEP-2640 skills, and read-only `<tool>_dry_run` preview tools.
+- **Curated HTTP API (`surfaces/httpapi`)**: Discovery-ready web surface built on stdlib `net/http.ServeMux` + `google/jsonschema-go` OpenAPI 3.1.0, Markdown for Agents on `GET /`, RFC 9457 Problem Details, `.well-known/api-catalog`, `/llms.txt`, co-mounted `/mcp`, and pluggable `HTTPMount` + `HTTPMiddleware`.
 - **Outbound Auth & Local Portals (`auth` + `surfaces.MainLocal`)**: OAuth2 `client_credentials`, PKCE S256 loopback login with refresh, and `os.Root`-confined `0600` local session storage with `<tool> auth login|status|logout` and fail-closed `LocalOnly` network guards.
 - **Skills, Prompts & Agent Plugins 1.1.0**: Embedded `skills/<slug>/` (`agentskills.io`) and `prompts/*.md` projected to CLI, MCP, HTTP `.well-known`, and deterministic `plugin.json`, `mcp.json`, and optional `server.json`.
 
@@ -122,16 +132,23 @@ flowchart LR
     Core --> Ext["Custom Protocols (cli.Surface + httpapi.HTTPMount)"]
 ```
 
-- **Why UAI instead of MCP-only or OpenAPI codegen?** Coding agents often prefer CLI + Skills for low-token pipelines, desktop hosts expect MCP, web harnesses consume OpenAPI or `llms.txt`, and Go apps want a clean 2-dependency SDK. Defining typed operations once eliminates drift across all of them and lets you plug in future protocols via `cli.Surface` and `httpapi.HTTPMount` without touching domain code.
+- **Beyond MCP and future-proof by design**: Defining typed operations once eliminates schema drift across CLI, Skills, MCP, HTTP, and SDK, and lets you plug in future protocols via `cli.Surface` and `httpapi.HTTPMount` without touching domain code.
 - **Clean module separation**: Downstream Go libraries that import only `github.com/fmind/uai` (plus `httpclient`, `auth`, `secrets`, `logx`) pull only `google/jsonschema-go` and `go.yaml.in/yaml/v4`, never CLI, MCP, JWT, or test harness packages.
 
 ## Documentation
 
+- **[Real-World Showcase (`data-gouv-fr-uai`)](https://github.com/fmind/data-gouv-fr-uai)**: Production UAI wrapping France's `data.gouv.fr` open-data platform across Go SDK, CLI, MCP, HTTP, Skill, and Plugins.
 - **[Examples](surfaces/examples/quickstart/main.go)**: HTTP quickstart ([quickstart](surfaces/examples/quickstart/main.go)), closed-world local notebook ([local](surfaces/examples/local/main.go)), and `LocalOnly` private-JSON web portal ([portal](surfaces/examples/portal/main.go)).
 - **[Vision & Architecture](docs/vision.md)**: Thesis, prior art, outbound auth and `LocalOnly` boundary, when-to-wrap matrix, and protocol radar.
 - **[Downstream Repository Guide](docs/downstream-guide.md)**: Pure Go SDK isolation, `surfaces.Main` vs `surfaces.MainLocal`, `surfaces/uaitest` conformance helpers, and optional release packaging.
 - **[Living Specifications](surfaces/claims/README.md)**: Executable `go-claims` contracts verified on every run.
 - **[Security](SECURITY.md)**: Trust boundaries, hardening invariants, and vulnerability reporting.
+
+## AI Agents
+
+- **Scaffold and verify**: Run `go run github.com/fmind/uai/cmd/uai@latest init` or `check` before integrating any adapter.
+- **Go API**: Read `go doc github.com/fmind/uai` ([pkg.go.dev](https://pkg.go.dev/github.com/fmind/uai)) and `go doc github.com/fmind/uai/surfaces` instead of copying schemas into prose.
+- **Specs and contributor rules**: Browse [surfaces/claims/README.md](surfaces/claims/README.md) (`surfaces/claims/json/`) and [AGENTS.md](AGENTS.md).
 
 ## Contributing & Verification
 

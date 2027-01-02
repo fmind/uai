@@ -4,6 +4,7 @@
 [settings]
 disable_backends = ["asdf"]
 locked_require_checksum = true
+locked_verify_provenance = true
 lockfile = true
 lockfile_platforms = ["linux-arm64", "linux-x64", "macos-arm64", "windows-x64"]
 # 48h supply-chain cooldown; temporarily set "0d" only when patching a fresh CVE.
@@ -105,6 +106,7 @@ run = [
   { parallel = [
     "arbitre --online=strict --strict-exit",
     "lychee .",
+    "mise audit --no-global",
   ] },
 ]
 

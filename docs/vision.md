@@ -1,6 +1,6 @@
-# Vision: Universal Agentic Interface (UAI)
+# Vision: Universal Agent Interface (UAI)
 
-**Universal Agentic Interface (UAI)** is a lean Go framework for turning APIs, SDKs, and local tools that lack complete agent tooling into clean, multi-surface packages: **pure Go SDK, agent-first CLI, stateless MCP server, curated HTTP API, Agent Skill, Prompts, and Agent Plugin 1.1.0**, all projected from one strictly typed JSON Schema 2020-12 core.
+**Universal Agent Interface (UAI)** connects AI agents with modern standards instead of legacy APIs, turning APIs, SDKs, and local tools that lack complete agent tooling into clean, multi-surface packages: **pure Go SDK, agent-first CLI, stateless MCP server, curated HTTP API, Agent Skill, Prompts, and Agent Plugin 1.1.0**, all projected from one strictly typed JSON Schema 2020-12 core.
 
 Think of UAI as **`net/http` for agentic tool adapters**: define your domain operations, typed Go structs, schemas, safety annotations, outbound auth, error taxonomy, and embedded skill once, then ship one static `CGO_ENABLED=0` binary and a 2-dependency Go SDK that work cleanly for coding agents, desktop hosts, and self-hosted teams.
 

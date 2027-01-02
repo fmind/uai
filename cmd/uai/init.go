@@ -204,7 +204,7 @@ type pingOut struct {
 }
 
 func buildApp() *uai.App {
-	app := uai.NewApp(%q, "0.1.0", "Universal Agentic Interface for %s")
+	app := uai.NewApp(%q, "0.1.0", "Universal Agent Interface for %s")
 	app.SkillFS = skillFS
 	app.PromptFS = promptFS
 	app.Groups = map[string]string{"items": "Inspect %s items"}
@@ -255,7 +255,7 @@ type statusOut struct {
 }
 
 func buildApp() *uai.App {
-	app := uai.NewApp(%q, "0.1.0", "Local Universal Agentic Interface for %s")
+	app := uai.NewApp(%q, "0.1.0", "Local Universal Agent Interface for %s")
 	app.SkillFS = skillFS
 	app.PromptFS = promptFS
 
@@ -426,7 +426,7 @@ func New(version string) (*uai.App, error) {
 		version = "0.0.0-dev"
 	}
 	client := sdk.NewClient()
-	a := uai.NewApp(%q, version, "Universal Agentic Interface for %s")
+	a := uai.NewApp(%q, version, "Universal Agent Interface for %s")
 	a.SkillFS = sdk.SkillFS
 	a.PromptFS = sdk.PromptFS
 	a.Groups = map[string]string{"records": "Inspect %s records"}

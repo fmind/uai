@@ -1,4 +1,4 @@
-// Command uai scaffolds ready-to-run Universal Agentic Interface (UAI)
+// Command uai scaffolds ready-to-run Universal Agent Interface (UAI)
 // projects targeting Go SDK, CLI, MCP, HTTP api-agent, HTTP api-native,
 // UTCP, Agent Skills, Prompts, and Agent Plugins 1.1.0.
 package main
@@ -51,7 +51,7 @@ func buildCommand(stdout, stderr io.Writer) *ufcli.Command {
 	return &ufcli.Command{
 		Name:           "uai",
 		Version:        version,
-		Usage:          "Scaffold and verify Universal Agentic Interface (UAI) adapters",
+		Usage:          "Scaffold and verify Universal Agent Interface (UAI) adapters",
 		Writer:         stdout,
 		ErrWriter:      stderr,
 		ExitErrHandler: func(_ context.Context, _ *ufcli.Command, _ error) {},

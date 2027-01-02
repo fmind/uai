@@ -8,7 +8,6 @@ require (
 )
 
 ignore (
-	dist
-	docs
-	tmp
+	./dist
+	./tmp
 )

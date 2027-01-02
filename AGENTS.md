@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Universal Agentic Interface (`github.com/fmind/uai`) wraps APIs, SDKs, and local tools once in Go and projects them as a pure Go SDK, agent-first CLI, stateless MCP server, curated HTTP API, Agent Skill, prompt library, and Agent Plugin 1.1.0.
+Universal Agent Interface (`github.com/fmind/uai`) wraps APIs, SDKs, and local tools once in Go and projects them as a pure Go SDK, agent-first CLI, stateless MCP server, curated HTTP API, Agent Skill, prompt library, and Agent Plugin 1.1.0.
 
 It keeps a 2-dependency pure core module separate from transport surfaces and CLI tooling (`go.work`), verified by executable `go-claims` specifications.
 
