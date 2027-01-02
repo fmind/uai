@@ -24,7 +24,7 @@ It keeps a 2-dependency pure core module separate from transport surfaces and CL
 
 ## Layout
 
-- **Core module (`.`)**: Root `uai`, `auth/`, `httpclient/`, `logx/`, `manifest/`, `prompt/`, `secrets/`, `skill/`, `internal/{safefs,safeyaml}/`, `architecture_test.go`.
+- **Core module (`.`)**: Root `uai`, `auth/`, `httpclient/`, `logx/`, `manifest/`, `prompt/`, `secrets/`, `skill/`, `internal/{safefs,safeyaml}/`.
 - **Surfaces module (`surfaces/`)**: `surfaces`, `cli/`, `mcp/`, `httpapi/`, `httpsec/`, `uaitest/`, `examples/{quickstart,local,portal}/`, `claim_*_test.go`, `claims/`.
 - **CLI module (`cmd/uai/`)**: Project scaffolder (`init`, including `--from-openapi`) and black-box conformance verifier (`check`).
-- **Docs & tooling**: [README.md](README.md), [docs/vision.md](docs/vision.md), [docs/downstream-guide.md](docs/downstream-guide.md), [surfaces/claims/](surfaces/claims/README.md), [SECURITY.md](SECURITY.md), `go.work`, `mise.toml`, `.golangci.yml`, `lefthook.yml`, `.github/`.
+- **Docs & tooling**: [README.md](README.md), [docs/vision.md](docs/vision.md), [skills/uai/SKILL.md](skills/uai/SKILL.md), [surfaces/claims/](surfaces/claims/README.md), [SECURITY.md](SECURITY.md), `go.work`, `mise.toml`, `.golangci.yml`, `lefthook.yml`, `.github/`.

@@ -140,12 +140,13 @@ flowchart LR
 - **[Real-World Showcase (`data-gouv-fr-uai`)](https://github.com/fmind/data-gouv-fr-uai)**: Production UAI wrapping France's `data.gouv.fr` open-data platform across Go SDK, CLI, MCP, HTTP, Skill, and Plugins.
 - **[Examples](surfaces/examples/quickstart/main.go)**: HTTP quickstart ([quickstart](surfaces/examples/quickstart/main.go)), closed-world local notebook ([local](surfaces/examples/local/main.go)), and `LocalOnly` private-JSON web portal ([portal](surfaces/examples/portal/main.go)).
 - **[Vision & Architecture](docs/vision.md)**: Thesis, prior art, outbound auth and `LocalOnly` boundary, when-to-wrap matrix, and protocol radar.
-- **[Downstream Repository Guide](docs/downstream-guide.md)**: Pure Go SDK isolation, `surfaces.Main` vs `surfaces.MainLocal`, `surfaces/uaitest` conformance helpers, and optional release packaging.
+- **[Agent Skill](skills/uai/SKILL.md)**: Consume and produce UAI adapters with `surfaces.Main`, `surfaces.MainLocal`, `surfaces/uaitest`, and `cmd/uai check`.
 - **[Living Specifications](surfaces/claims/README.md)**: Executable `go-claims` contracts verified on every run.
 - **[Security](SECURITY.md)**: Trust boundaries, hardening invariants, and vulnerability reporting.
 
 ## AI Agents
 
+- **Agent Skill**: Install [skills/uai/SKILL.md](skills/uai/SKILL.md) via `gh skill install fmind/uai uai` for consuming and producing adapters.
 - **Scaffold and verify**: Run `go run github.com/fmind/uai/cmd/uai@latest init` or `check` before integrating any adapter.
 - **Go API**: Read `go doc github.com/fmind/uai` ([pkg.go.dev](https://pkg.go.dev/github.com/fmind/uai)) and `go doc github.com/fmind/uai/surfaces` instead of copying schemas into prose.
 - **Specs and contributor rules**: Browse [surfaces/claims/README.md](surfaces/claims/README.md) (`surfaces/claims/json/`) and [AGENTS.md](AGENTS.md).
