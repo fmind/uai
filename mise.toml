@@ -62,7 +62,7 @@ run = [
   "mise tasks validate",
   "lefthook validate",
   "dprint check",
-  "theme audit .github/assets/banner.svg",
+  "theme audit --banner .github/assets/banner.svg",
   "lychee --offline .",
   "typos",
   "arbitre",

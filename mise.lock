@@ -86,32 +86,32 @@ url_api = "https://api.github.com/repos/dprint/dprint/releases/assets/917321791"
 provenance = "github-attestations"
 
 [[tools."github:fmind/theme"]]
-version = "17.0.0"
+version = "17.1.0"
 backend = "github:fmind/theme"
 specifiers = ["latest"]
 
 [tools."github:fmind/theme"."platforms.linux-arm64"]
-checksum = "sha256:0fd8711ea55c7cab1351aa16677c8065648668a331f38d5b4eea9dcd4a0eab24"
-url = "https://github.com/fmind/theme/releases/download/v17.0.0/theme_17.0.0_linux_arm64.tar.gz"
-url_api = "https://api.github.com/repos/fmind/theme/releases/assets/988840303"
+checksum = "sha256:825c38ffee99d91eb9aad6a979f5b7053293141d3d485f934cf5557ab58aff29"
+url = "https://github.com/fmind/theme/releases/download/v17.1.0/theme_17.1.0_linux_arm64.tar.gz"
+url_api = "https://api.github.com/repos/fmind/theme/releases/assets/989302439"
 provenance = "github-attestations"
 
 [tools."github:fmind/theme"."platforms.linux-x64"]
-checksum = "sha256:e9cfca7b086731459ca97b540bbb23fb020889a2ca409b628fe3bd9ebce1babc"
-url = "https://github.com/fmind/theme/releases/download/v17.0.0/theme_17.0.0_linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/fmind/theme/releases/assets/988840314"
+checksum = "sha256:31299aa1e81fe070f3ad71554eedbe27f6d6b162e056353e7d1f5ba7b320d9f4"
+url = "https://github.com/fmind/theme/releases/download/v17.1.0/theme_17.1.0_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/fmind/theme/releases/assets/989302427"
 provenance = "github-attestations"
 
 [tools."github:fmind/theme"."platforms.macos-arm64"]
-checksum = "sha256:b6370fe746a9d067031b303784da2b06b829de3a5c98b50af092eed9eeae2529"
-url = "https://github.com/fmind/theme/releases/download/v17.0.0/theme_17.0.0_darwin_arm64.tar.gz"
-url_api = "https://api.github.com/repos/fmind/theme/releases/assets/988840215"
+checksum = "sha256:305f90f4f89eb7c57cd83454cfd37072f836f879252bf0d12521fd61f04e024f"
+url = "https://github.com/fmind/theme/releases/download/v17.1.0/theme_17.1.0_darwin_arm64.tar.gz"
+url_api = "https://api.github.com/repos/fmind/theme/releases/assets/989302429"
 provenance = "github-attestations"
 
 [tools."github:fmind/theme"."platforms.windows-x64"]
-checksum = "sha256:c7de1c0e200eb720f8c7fd5944165506cf1e543c11e927fba5e5639eb81ea4fd"
-url = "https://github.com/fmind/theme/releases/download/v17.0.0/theme_17.0.0_windows_amd64.zip"
-url_api = "https://api.github.com/repos/fmind/theme/releases/assets/988840220"
+checksum = "sha256:2dab9dcca3dce816b2fe2923fbadb74e16ca6792174f75dd37be7898dbc338de"
+url = "https://github.com/fmind/theme/releases/download/v17.1.0/theme_17.1.0_windows_amd64.zip"
+url_api = "https://api.github.com/repos/fmind/theme/releases/assets/989302553"
 provenance = "github-attestations"
 
 [[tools.go]]
