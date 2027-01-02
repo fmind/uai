@@ -66,7 +66,58 @@ type TokenSource interface {
 	Token(ctx context.Context) (Token, error)
 }
 
+// TokenInvalidator is optionally implemented by a TokenSource to evict a
+// rejected access token after an upstream HTTP 401 response without racing a
+// newer token already fetched concurrently.
+type TokenInvalidator interface {
+	Invalidate(failedAccessToken string)
+}
+
+type bearerAuthenticator struct {
+	src      TokenSource
+	hostSet  map[string]struct{}
+	redactor *logx.Redactor
+}
+
+func (b *bearerAuthenticator) Authenticate(ctx context.Context, req *http.Request) error {
+	if req == nil || req.URL == nil {
+		return nil
+	}
+	if _, ok := b.hostSet[strings.ToLower(req.URL.Hostname())]; !ok {
+		return nil
+	}
+	if req.Header.Get("Authorization") != "" {
+		return nil
+	}
+	tok, err := b.src.Token(ctx)
+	if err != nil {
+		return err
+	}
+	if b.redactor != nil && tok.AccessToken != "" {
+		b.redactor.Add(tok.AccessToken)
+	}
+	req.Header.Set("Authorization", tok.Scheme()+" "+tok.AccessToken)
+	uai.MarkAuthenticated(ctx)
+	return nil
+}
+
+func (b *bearerAuthenticator) OnUnauthorized(_ context.Context, req *http.Request) (bool, error) {
+	if req == nil || req.URL == nil {
+		return false, nil
+	}
+	if _, ok := b.hostSet[strings.ToLower(req.URL.Hostname())]; !ok {
+		return false, nil
+	}
+	inv, ok := b.src.(TokenInvalidator)
+	if !ok {
+		return false, nil
+	}
+	inv.Invalidate(extractAuthTokenValue(req.Header.Get("Authorization")))
+	return true, nil
+}
+
 // BearerAuthenticator adapts a TokenSource into an httpclient.Authenticator
+// (and httpclient.UnauthorizedHandler when src implements TokenInvalidator)
 // that only injects Authorization headers on allowlisted hosts and registers
 // token values with redactor when provided. It fails closed if src is nil or
 // allowedHosts has no valid entries.
@@ -78,27 +129,11 @@ func BearerAuthenticator(src TokenSource, allowedHosts []string, redactor *logx.
 	if len(hostSet) == 0 {
 		return nil, uai.UsageError("BearerAuthenticator requires at least one allowed host")
 	}
-	return httpclient.AuthenticatorFunc(func(ctx context.Context, req *http.Request) error {
-		if req == nil || req.URL == nil {
-			return nil
-		}
-		if _, ok := hostSet[strings.ToLower(req.URL.Hostname())]; !ok {
-			return nil
-		}
-		if req.Header.Get("Authorization") != "" {
-			return nil
-		}
-		tok, err := src.Token(ctx)
-		if err != nil {
-			return err
-		}
-		if redactor != nil && tok.AccessToken != "" {
-			redactor.Add(tok.AccessToken)
-		}
-		req.Header.Set("Authorization", tok.Scheme()+" "+tok.AccessToken)
-		uai.MarkAuthenticated(ctx)
-		return nil
-	}), nil
+	return &bearerAuthenticator{
+		src:      src,
+		hostSet:  hostSet,
+		redactor: redactor,
+	}, nil
 }
 
 // ClientCredentialsConfig configures an SSRF-pinned OAuth2 client_credentials
@@ -156,6 +191,20 @@ func NewClientCredentialsSource(cfg ClientCredentialsConfig) (*ClientCredentials
 		return nil, err
 	}
 	return &ClientCredentialsSource{cfg: cfg, client: client}, nil
+}
+
+// Invalidate clears the cached token if it matches failedAccessToken (or if
+// failedAccessToken is empty), avoiding evicting a newer token refreshed by a
+// concurrent caller.
+func (s *ClientCredentialsSource) Invalidate(failedAccessToken string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cached.AccessToken == "" {
+		return
+	}
+	if failedAccessToken == "" || s.cached.AccessToken == failedAccessToken {
+		s.cached = Token{}
+	}
 }
 
 // Token returns a valid cached or freshly fetched OAuth2 access token.
@@ -520,10 +569,50 @@ func StartLoopbackCallback(ctx context.Context, listenAddr, callbackPath, expect
 		}
 	}()
 	return &LoopbackCallback{
-		RedirectURI: fmt.Sprintf("http://%s%s", ln.Addr().String(), callbackPath),
+		RedirectURI: fmt.Sprintf("http://%s%s", net.JoinHostPort(host, boundPort), callbackPath),
 		srv:         srv,
 		resCh:       resCh,
 	}, nil
+}
+
+// ParseCallbackURL extracts and validates an OAuth2 authorization code from a
+// manually pasted redirect callback URL using constant-time CSRF state checks.
+func ParseCallbackURL(rawURL, expectedState string) (string, error) {
+	if strings.TrimSpace(expectedState) == "" {
+		return "", uai.UsageError("OAuth2 callback expectedState must not be empty")
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Scheme == "" || u.Hostname() == "" {
+		return "", uai.UsageError("invalid OAuth2 callback URL")
+	}
+	q := u.Query()
+	gotState := q.Get("state")
+	if subtle.ConstantTimeCompare([]byte(gotState), []byte(expectedState)) != 1 {
+		return "", uai.AuthError("OAuth2 callback state mismatch", "restart auth login and paste the exact callback URL")
+	}
+	if oauthErr := strings.TrimSpace(q.Get("error")); oauthErr != "" {
+		if !isSafeOAuthErrorToken(oauthErr) {
+			oauthErr = "provider_error"
+		}
+		return "", uai.AuthError("OAuth2 authorization rejected ("+oauthErr+")", "retry auth login")
+	}
+	code := strings.TrimSpace(q.Get("code"))
+	if code == "" {
+		return "", uai.AuthError("OAuth2 callback missing code", "retry auth login")
+	}
+	return code, nil
+}
+
+func extractAuthTokenValue(header string) string {
+	trimmed := strings.TrimSpace(header)
+	if trimmed == "" {
+		return ""
+	}
+	_, val, ok := strings.Cut(trimmed, " ")
+	if !ok {
+		return ""
+	}
+	return strings.TrimSpace(val)
 }
 
 // Wait blocks until an OAuth2 callback arrives or ctx is canceled.

@@ -650,3 +650,35 @@ func TestNewForOriginConfigSecretsFallbackAndMultiSecretGuard(t *testing.T) {
 		t.Fatal("expected AllowPublicHTTPS + Origin.Secrets to fail closed")
 	}
 }
+
+func TestDownloadRetriesTransient5xx(t *testing.T) {
+	t.Parallel()
+
+	attempts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts++
+		if attempts == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write([]byte("recovered-payload"))
+	}))
+	t.Cleanup(srv.Close)
+	u, _ := url.Parse(srv.URL)
+
+	hc, err := httpclient.New(httpclient.Config{
+		AllowedHosts:      []string{u.Hostname()},
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		MaxRetries:        1,
+		MaxRetrySleep:     time.Second,
+	})
+	if err != nil {
+		t.Fatalf("httpclient.New: %v", err)
+	}
+	rec, err := hc.Download(t.Context(), srv.URL+"/file.txt", nil, t.TempDir(), "file.txt", 1024, false)
+	if err != nil || attempts != 2 || rec.Bytes != int64(len("recovered-payload")) {
+		t.Fatalf("expected download retry to succeed on attempt 2: attempts=%d rec=%+v err=%v", attempts, rec, err)
+	}
+}

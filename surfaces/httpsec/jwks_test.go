@@ -229,7 +229,7 @@ func TestJWKSOutageFailClosedSingleflightAndWeakKeyRejection(t *testing.T) {
 		Audience:          "https://mcp.example.com/mcp",
 		AllowLoopback:     true,
 		AllowInsecureHTTP: true,
-		CacheTTL:          120 * time.Millisecond,
+		CacheTTL:          200 * time.Millisecond,
 		RefreshCooldown:   time.Second,
 	})
 	if err != nil {
@@ -273,22 +273,24 @@ func TestJWKSOutageFailClosedSingleflightAndWeakKeyRejection(t *testing.T) {
 	}
 
 	// Healthy TTL-expired refresh succeeds even when CacheTTL < RefreshCooldown.
-	time.Sleep(140 * time.Millisecond)
+	beforeRefresh := fetches.Load()
+	time.Sleep(230 * time.Millisecond)
 	if _, err := httpsec.VerifyBearerToken(t.Context(), verifier, goodTok); err != nil {
 		t.Fatalf("expected healthy TTL-expired JWKS refresh to succeed, got %v", err)
 	}
-	if fetches.Load() != 2 {
-		t.Fatalf("expected 2 fetches after healthy TTL expiry, got %d", fetches.Load())
+	afterHealthy := fetches.Load()
+	if afterHealthy != beforeRefresh+1 {
+		t.Fatalf("expected %d fetches after healthy TTL expiry, got %d", beforeRefresh+1, afterHealthy)
 	}
 
 	// Expired cache during IdP outage attempts refresh, fails CLOSED, and throttles retries.
 	failUpstream.Store(true)
-	time.Sleep(140 * time.Millisecond)
+	time.Sleep(230 * time.Millisecond)
 	if _, err := httpsec.VerifyBearerToken(t.Context(), verifier, goodTok); err == nil {
 		t.Fatal("expected expired JWKS cache during outage to fail closed")
 	}
 	afterOutage := fetches.Load()
-	if afterOutage <= 2 {
+	if afterOutage <= afterHealthy {
 		t.Fatalf("expected expired cache to attempt upstream refresh during outage, got fetches=%d", afterOutage)
 	}
 	if _, err := httpsec.VerifyBearerToken(t.Context(), verifier, goodTok); err == nil {

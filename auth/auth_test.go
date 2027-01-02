@@ -3,6 +3,7 @@ package auth_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -707,5 +708,147 @@ func TestOAuth2TokenEnvelopeKeyAndCrossInstanceLockRefresh(t *testing.T) {
 	saved, ok, err := store2.Load("withings")
 	if err != nil || !ok || saved.Token.RefreshToken != "rt-2" {
 		t.Fatalf("expected persisted rotated refresh token rt-2, got ok=%v rec=%+v err=%v", ok, saved, err)
+	}
+}
+
+func TestUnauthorizedRefreshRetryAndLoopbackHost(t *testing.T) {
+	t.Parallel()
+
+	// 1. ClientCredentialsSource + BearerAuthenticator refresh once on HTTP 401.
+	var ccTokenCalls atomic.Int32
+	ccIDP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		n := ccTokenCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":"cc-tok-%d","token_type":"Bearer","expires_in":3600}`, n)
+	}))
+	t.Cleanup(ccIDP.Close)
+
+	ccAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer cc-tok-2" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(ccAPI.Close)
+	ccAPIURL, _ := url.Parse(ccAPI.URL)
+
+	ccSrc, err := auth.NewClientCredentialsSource(auth.ClientCredentialsConfig{
+		TokenURL:          ccIDP.URL,
+		ClientID:          "cid",
+		ClientSecret:      "csec",
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ccAuth, err := auth.BearerAuthenticator(ccSrc, []string{ccAPIURL.Hostname()}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ccClient, err := httpclient.New(httpclient.Config{
+		AllowedHosts:      []string{ccAPIURL.Hostname()},
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		Authenticator:     ccAuth,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out map[string]any
+	if _, err := ccClient.GetJSON(t.Context(), ccAPI.URL+"/v1/check", nil, &out); err != nil {
+		t.Fatalf("expected 401 refresh-and-retry to succeed: %v", err)
+	}
+	if ccTokenCalls.Load() != 2 {
+		t.Fatalf("expected 2 token fetches (initial + 401 retry), got %d", ccTokenCalls.Load())
+	}
+
+	// 2. SessionAuthenticator refreshes once on early HTTP 401 and skips duplicate refresh if already rotated.
+	var sessRefreshes atomic.Int32
+	sessIDP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sessRefreshes.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"fresh-at","refresh_token":"fresh-rt","expires_in":3600}`))
+	}))
+	t.Cleanup(sessIDP.Close)
+
+	sessAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer fresh-at" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	}))
+	t.Cleanup(sessAPI.Close)
+	sessAPIURL, _ := url.Parse(sessAPI.URL)
+
+	now := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	store := &auth.SessionStore{Dir: t.TempDir(), Now: func() time.Time { return now }}
+	if err := store.Save("p", auth.SessionRecord{
+		Kind:     auth.KindOAuth2,
+		Provider: "demo",
+		Token: auth.Token{
+			AccessToken:  "revoked-at",
+			RefreshToken: "rt-1",
+			ExpiresAt:    now.Add(time.Hour),
+		},
+		ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sessAuth, err := auth.NewSessionAuthenticator(auth.SessionAuthenticatorConfig{
+		Store:        store,
+		Profile:      "p",
+		AllowedHosts: []string{sessAPIURL.Hostname()},
+		OAuth2: &auth.OAuth2Provider{
+			TokenURL:          sessIDP.URL,
+			AllowLoopback:     true,
+			AllowInsecureHTTP: true,
+		},
+		ClientID: "cid",
+		Now:      func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessClient, err := httpclient.New(httpclient.Config{
+		AllowedHosts:      []string{sessAPIURL.Hostname()},
+		AllowLoopback:     true,
+		AllowInsecureHTTP: true,
+		Authenticator:     sessAuth,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sessClient.GetJSON(t.Context(), sessAPI.URL+"/v1/data", nil, &out); err != nil {
+		t.Fatalf("expected session 401 refresh-and-retry to succeed: %v", err)
+	}
+	if sessRefreshes.Load() != 1 {
+		t.Fatalf("expected exactly 1 session refresh on 401, got %d", sessRefreshes.Load())
+	}
+
+	// 3. StartLoopbackCallback preserves "localhost" host in RedirectURI.
+	cb, err := auth.StartLoopbackCallback(t.Context(), "localhost:0", "/", "st-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cb.Close(t.Context()) })
+	if !strings.HasPrefix(cb.RedirectURI, "http://localhost:") || !strings.HasSuffix(cb.RedirectURI, "/") {
+		t.Fatalf("expected localhost preserved in RedirectURI, got %q", cb.RedirectURI)
+	}
+
+	// 4. ParseCallbackURL validates state, errors, and code cleanly.
+	code, err := auth.ParseCallbackURL("http://localhost:4200/?code=abc123&state=st-1", "st-1")
+	if err != nil || code != "abc123" {
+		t.Fatalf("ParseCallbackURL failed: code=%q err=%v", code, err)
+	}
+	if _, err := auth.ParseCallbackURL("http://localhost:4200/?code=abc123&state=wrong", "st-1"); err == nil {
+		t.Fatal("expected state mismatch error")
+	}
+	if _, err := auth.ParseCallbackURL("http://localhost:4200/?error=access_denied&state=st-1", "st-1"); err == nil {
+		t.Fatal("expected oauth error rejected")
 	}
 }

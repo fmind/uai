@@ -3,9 +3,11 @@ package surfaces
 import (
 	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -400,4 +402,97 @@ func TestNonLoopbackMountedMCPAuthRequiredAndPromptOverflow(t *testing.T) {
 	if code != uai.ExitUsage {
 		t.Fatalf("expected empty --session-stdin to fail exit 2, got %d (%s)", code, errBuf.String())
 	}
+
+	// 5. OAuth2 --callback-url-stdin manual login exchanges code using explicit --redirect-uri.
+	var gotCode, gotRedirect string
+	oauthSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		gotCode = r.FormValue("code")
+		gotRedirect = r.FormValue("redirect_uri")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"manual-at","refresh_token":"manual-rt","expires_in":3600}`))
+	}))
+	t.Cleanup(oauthSrv.Close)
+
+	manualStore := &auth.SessionStore{Dir: t.TempDir()}
+	manualAuth := WithAuthSurface(AuthSurfaceOptions{
+		Store:          manualStore,
+		ProviderName:   "viessmann",
+		ClientIDSecret: "DEMO_CLIENT_ID",
+		RedirectURI:    "http://localhost:4200/",
+		OAuth2: &auth.OAuth2Provider{
+			Name:              "viessmann",
+			AuthorizeURL:      "https://idp.example.com/authorize",
+			TokenURL:          oauthSrv.URL,
+			Scopes:            []string{"IoT User"},
+			PKCE:              true,
+			AllowLoopback:     true,
+			AllowInsecureHTTP: true,
+		},
+	})
+	// Capture the generated state via a pipe so we feed a matching callback URL.
+	pr, pw := io.Pipe()
+	t.Cleanup(func() {
+		_ = pr.Close()
+		_ = pw.Close()
+	})
+	var manualOut bytes.Buffer
+	var manualErr syncBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- Execute(t.Context(), app, []string{"auth-req", "auth", "login", "--callback-url-stdin"}, cli.IO{
+			Stdin:     pr,
+			Stdout:    &manualOut,
+			Stderr:    &manualErr,
+			ConfigDir: t.TempDir(),
+			LookupEnv: func(k string) (string, bool) {
+				if k == "DEMO_CLIENT_ID" {
+					return "cid-1", true
+				}
+				return "", false
+			},
+		}, manualAuth)
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	var state string
+	for time.Now().Before(deadline) {
+		txt := manualErr.String()
+		if _, rest, ok := strings.Cut(txt, "state="); ok {
+			if end := strings.IndexAny(rest, "& \n\r"); end >= 0 {
+				state = rest[:end]
+			} else {
+				state = rest
+			}
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if state == "" {
+		t.Fatalf("did not observe authorize URL state on stderr: %s", manualErr.String())
+	}
+	_, _ = pw.Write([]byte("http://localhost:4200/?code=manual-code-9&state=" + state + "\n"))
+	_ = pw.Close()
+	if code := <-done; code != uai.ExitOK {
+		t.Fatalf("manual oauth login failed: code=%d out=%s err=%s", code, manualOut.String(), manualErr.String())
+	}
+	if gotCode != "manual-code-9" || gotRedirect != "http://localhost:4200/" || !strings.Contains(manualOut.String(), `"authenticated":true`) {
+		t.Fatalf("unexpected manual oauth result: code=%q redirect=%q out=%s", gotCode, gotRedirect, manualOut.String())
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }

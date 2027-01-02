@@ -1,10 +1,13 @@
 package surfaces
 
 import (
+	"bufio"
 	"context"
 	"encoding/json/v2"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 	"strings"
 	"time"
 
@@ -27,6 +30,7 @@ type AuthSurfaceOptions struct {
 	OAuth2           *auth.OAuth2Provider
 	ClientIDSecret   string
 	ClientSecretName string
+	RedirectURI      string
 	CallbackListen   string
 	CallbackPath     string
 	AllowWebSession  bool
@@ -72,6 +76,8 @@ func (s *authSurface) Commands(rt *cli.Runtime) ([]*ufcli.Command, error) {
 	if s.opts.OAuth2 != nil {
 		loginFlags = append(loginFlags,
 			&ufcli.DurationFlag{Name: "login-timeout", Value: 2 * time.Minute, Usage: "Timeout waiting for loopback OAuth2 callback"},
+			&ufcli.BoolFlag{Name: "callback-url-stdin", Usage: "Read the redirected OAuth2 callback URL from stdin instead of starting a loopback listener"},
+			&ufcli.StringFlag{Name: "redirect-uri", Value: s.opts.RedirectURI, Usage: "Optional explicit OAuth2 redirect_uri (must be loopback unless using --callback-url-stdin)"},
 		)
 	}
 
@@ -244,30 +250,76 @@ func (s *authSurface) runOAuth2Login(ctx context.Context, rt *cli.Runtime, c *uf
 	if err != nil {
 		return err
 	}
-	cb, err := auth.StartLoopbackCallback(ctx, s.opts.CallbackListen, s.opts.CallbackPath, state)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = cb.Close(ctx) }()
 
-	authURL, err := prov.BuildAuthorizeURL(clientID, cb.RedirectURI, state, challenge)
-	if err != nil {
-		return err
+	explicitRedirect := strings.TrimSpace(c.String("redirect-uri"))
+	if explicitRedirect == "" {
+		explicitRedirect = strings.TrimSpace(s.opts.RedirectURI)
 	}
-	_, _ = fmt.Fprintf(rt.Stderr, "Open this URL to authenticate: %s\n", authURL)
 
-	waitTimeout := c.Duration("login-timeout")
-	if waitTimeout <= 0 {
-		waitTimeout = 2 * time.Minute
-	}
-	waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
-	defer cancel()
+	var redirectURI, code string
+	if c.Bool("callback-url-stdin") {
+		redirectURI = explicitRedirect
+		if redirectURI == "" {
+			listen := strings.TrimSpace(s.opts.CallbackListen)
+			if listen == "" {
+				listen = "127.0.0.1:8765"
+			}
+			cbPath := strings.TrimSpace(s.opts.CallbackPath)
+			if cbPath == "" {
+				cbPath = "/callback"
+			}
+			redirectURI = "http://" + listen + cbPath
+		}
+		authURL, err := prov.BuildAuthorizeURL(clientID, redirectURI, state, challenge)
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(rt.Stderr, "Open this URL to authenticate: %s\nPaste the redirected callback URL on stdin:\n", authURL)
+		rawCB, err := readBoundedLine(rt.Stdin, 8<<10)
+		if err != nil {
+			return err
+		}
+		code, err = auth.ParseCallbackURL(rawCB, state)
+		if err != nil {
+			return err
+		}
+	} else {
+		listenAddr := s.opts.CallbackListen
+		cbPath := s.opts.CallbackPath
+		if explicitRedirect != "" {
+			parsedListen, parsedPath, pErr := parseLoopbackRedirectURI(explicitRedirect)
+			if pErr != nil {
+				return pErr
+			}
+			listenAddr = parsedListen
+			cbPath = parsedPath
+		}
+		cb, err := auth.StartLoopbackCallback(ctx, listenAddr, cbPath, state)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = cb.Close(ctx) }()
+		redirectURI = cb.RedirectURI
 
-	code, err := cb.Wait(waitCtx)
-	if err != nil {
-		return err
+		authURL, err := prov.BuildAuthorizeURL(clientID, redirectURI, state, challenge)
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(rt.Stderr, "Open this URL to authenticate: %s\n", authURL)
+
+		waitTimeout := c.Duration("login-timeout")
+		if waitTimeout <= 0 {
+			waitTimeout = 2 * time.Minute
+		}
+		waitCtx, cancel := context.WithTimeout(ctx, waitTimeout)
+		defer cancel()
+
+		code, err = cb.Wait(waitCtx)
+		if err != nil {
+			return err
+		}
 	}
-	tok, err := prov.ExchangeCode(ctx, clientID, clientSecret, code, cb.RedirectURI, verifier)
+	tok, err := prov.ExchangeCode(ctx, clientID, clientSecret, code, redirectURI, verifier)
 	if err != nil {
 		return err
 	}
@@ -286,6 +338,45 @@ func (s *authSurface) runOAuth2Login(ctx context.Context, rt *cli.Runtime, c *uf
 		return err
 	}
 	return cli.WriteOutput(rt, c, st)
+}
+
+func parseLoopbackRedirectURI(raw string) (listenAddr, cbPath string, err error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !strings.EqualFold(u.Scheme, "http") || u.Hostname() == "" {
+		return "", "", uai.UsageError("loopback redirect_uri must be an http:// loopback URL")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
+		return "", "", uai.UsageError("loopback redirect_uri host must be 127.0.0.1, localhost, or ::1")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "0"
+	}
+	cbPath = u.Path
+	if cbPath == "" {
+		cbPath = "/"
+	}
+	return net.JoinHostPort(host, port), cbPath, nil
+}
+
+func readBoundedLine(r io.Reader, maxBytes int64) (string, error) {
+	if r == nil {
+		return "", uai.UsageError("stdin is not configured")
+	}
+	limited := &io.LimitedReader{R: r, N: maxBytes + 1}
+	scanner := bufio.NewScanner(limited)
+	scanner.Buffer(make([]byte, 0, 1024), int(maxBytes)+1)
+	if !scanner.Scan() {
+		if err := scanner.Err(); err != nil {
+			return "", uai.IOError("read callback URL from stdin", err)
+		}
+		return "", uai.UsageError("empty callback URL on stdin")
+	}
+	if limited.N == 0 {
+		return "", uai.UsageError("callback URL exceeds byte limit")
+	}
+	return strings.TrimSpace(scanner.Text()), nil
 }
 
 func (s *authSurface) providerName(rt *cli.Runtime) string {

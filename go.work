@@ -7,6 +7,6 @@ use (
 )
 
 replace (
-	github.com/fmind/uai v0.5.0 => .
-	github.com/fmind/uai/surfaces v0.5.0 => ./surfaces
+	github.com/fmind/uai v0.6.0 => .
+	github.com/fmind/uai/surfaces v0.6.0 => ./surfaces
 )

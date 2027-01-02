@@ -43,6 +43,12 @@ type Authenticator interface {
 	Authenticate(ctx context.Context, req *http.Request) error
 }
 
+// UnauthorizedHandler is optionally implemented by an Authenticator that can
+// invalidate or refresh credentials once after an upstream HTTP 401 response.
+type UnauthorizedHandler interface {
+	OnUnauthorized(ctx context.Context, req *http.Request) (retry bool, err error)
+}
+
 // AuthenticatorFunc adapts a function into an Authenticator.
 type AuthenticatorFunc func(ctx context.Context, req *http.Request) error
 
@@ -255,6 +261,7 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (Response, error) {
 		return Response{}, err
 	}
 	req = req.Clone(ctx)
+	hadCallerAuth := req.Header.Get("Authorization") != ""
 	if err := c.injectOriginAuth(ctx, req); err != nil {
 		return Response{}, err
 	}
@@ -276,14 +283,17 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (Response, error) {
 		req.Header.Set("Accept-Encoding", "gzip")
 	}
 
-	canRetry := isIdempotentRequest(req) && (req.Body == nil || req.Body == http.NoBody || req.GetBody != nil)
+	bodyReplayable := req.Body == nil || req.Body == http.NoBody || req.GetBody != nil
+	canRetry := isIdempotentRequest(req) && bodyReplayable
 	attempts := 1
 	if canRetry {
 		attempts += c.cfg.MaxRetries
 	}
+	unauthHandler, hasUnauthHandler := c.cfg.Authenticator.(UnauthorizedHandler)
+	authRefreshed := false
 
 	var lastErr error
-	for attempt := range attempts {
+	for attempt := 0; attempt < attempts; attempt++ {
 		attemptReq := req.Clone(ctx)
 		if err := rewindRequestBody(attemptReq, req, attempt); err != nil {
 			return Response{}, err
@@ -293,6 +303,21 @@ func (c *Client) Do(ctx context.Context, req *http.Request) (Response, error) {
 		}
 		resp, retryDelay, shouldRetry, err := c.doOnce(ctx, attemptReq)
 		if err == nil {
+			if resp.StatusCode == http.StatusUnauthorized && !authRefreshed && !hadCallerAuth && bodyReplayable && hasUnauthHandler {
+				retry, rErr := unauthHandler.OnUnauthorized(ctx, attemptReq)
+				if rErr != nil {
+					return Response{}, rErr
+				}
+				if retry {
+					authRefreshed = true
+					req.Header.Del("Authorization")
+					if aErr := c.cfg.Authenticator.Authenticate(ctx, req); aErr != nil {
+						return Response{}, aErr
+					}
+					attempts++
+					continue
+				}
+			}
 			return resp, nil
 		}
 		lastErr = err
@@ -425,18 +450,50 @@ func (c *Client) Download(ctx context.Context, rawURL string, headers map[string
 	if req.Header.Get("Accept-Encoding") == "" {
 		req.Header.Set("Accept-Encoding", "gzip")
 	}
-	if c.httpClient.Jar != nil {
-		dedupeRequestCookiesAgainstJar(req, c.httpClient.Jar)
-	}
-	httpResp, err := c.httpClient.Do(req)
-	if err != nil {
-		if uerr, ok := errors.AsType[*uai.Error](err); ok {
-			return uai.DownloadReceipt{}, uerr
+	attempts := 1 + c.cfg.MaxRetries
+	var httpResp *http.Response
+	for attempt := range attempts {
+		attemptReq := req.Clone(ctx)
+		if c.httpClient.Jar != nil {
+			dedupeRequestCookiesAgainstJar(attemptReq, c.httpClient.Jar)
 		}
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return uai.DownloadReceipt{}, uai.TimeoutError("upstream download timed out", err)
+		resp, err := c.httpClient.Do(attemptReq)
+		if err != nil {
+			mapped, retryDelay, shouldRetry := classifyDownloadNetErr(ctx, err)
+			if !shouldRetry || attempt+1 >= attempts {
+				return uai.DownloadReceipt{}, mapped
+			}
+			if wErr := c.waitBeforeRetry(ctx, attempt, retryDelay, mapped); wErr != nil {
+				return uai.DownloadReceipt{}, wErr
+			}
+			continue
 		}
-		return uai.DownloadReceipt{}, uai.UpstreamError("upstream download network error", err)
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+			wait := parseRetryAfter(resp.Header.Get("Retry-After"))
+			_ = resp.Body.Close()
+			var uerr *uai.Error
+			shouldRetry := true
+			if resp.StatusCode == http.StatusTooManyRequests {
+				uerr = uai.RateLimitedError("upstream API rate limit exceeded", wait)
+				if wait > c.cfg.MaxRetrySleep {
+					shouldRetry = false
+				} else if wait <= 0 {
+					wait = 250 * time.Millisecond
+				}
+			} else {
+				uerr = uai.UpstreamError(fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode), nil)
+				wait = 200 * time.Millisecond
+			}
+			if !shouldRetry || attempt+1 >= attempts {
+				return uai.DownloadReceipt{}, uerr
+			}
+			if wErr := c.waitBeforeRetry(ctx, attempt, wait, uerr); wErr != nil {
+				return uai.DownloadReceipt{}, wErr
+			}
+			continue
+		}
+		httpResp = resp
+		break
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 	if httpResp.StatusCode >= 400 {
@@ -525,6 +582,19 @@ func exponentialBackoff(attempt int, base, maxSleep time.Duration) time.Duration
 		return scaled
 	}
 	return half + time.Duration(rand.Int64N(int64(half)+1)) //nolint:gosec // non-cryptographic jitter for retry backoff
+}
+
+func classifyDownloadNetErr(ctx context.Context, err error) (*uai.Error, time.Duration, bool) {
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return uai.RuntimeError("upstream download canceled", err), 0, false
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return uai.TimeoutError("upstream download timed out", err), 0, true
+	}
+	if uerr, ok := errors.AsType[*uai.Error](err); ok {
+		return uerr, 0, false
+	}
+	return uai.UpstreamError("upstream download network error", err), 100 * time.Millisecond, true
 }
 
 func (c *Client) doOnce(ctx context.Context, req *http.Request) (Response, time.Duration, bool, error) {

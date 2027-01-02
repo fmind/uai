@@ -530,6 +530,73 @@ func (a *sessionAuthenticator) Authenticate(ctx context.Context, req *http.Reque
 	return nil
 }
 
+// OnUnauthorized performs a single cross-process locked OAuth2 refresh when an
+// upstream API rejects a cached access token with HTTP 401 before its declared
+// expiry. If another process already rotated the token, it reuses it cleanly.
+func (a *sessionAuthenticator) OnUnauthorized(ctx context.Context, req *http.Request) (bool, error) {
+	if req == nil || req.URL == nil || a.cfg.OAuth2 == nil {
+		return false, nil
+	}
+	host := strings.ToLower(req.URL.Hostname())
+	if !hostAllowed(host, a.hosts, a.suffixes) {
+		return false, nil
+	}
+	failedToken := extractAuthTokenValue(req.Header.Get("Authorization"))
+	if failedToken == "" {
+		return false, nil
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	hint := "run 'auth login' to authenticate"
+	if a.cfg.AppName != "" {
+		hint = "run '" + a.cfg.AppName + " auth login' to authenticate"
+	}
+	var shouldRetry bool
+	err := a.cfg.Store.WithLock(a.cfg.Profile, func() error {
+		latest, exists, lErr := a.cfg.Store.Load(a.cfg.Profile)
+		if lErr != nil {
+			return lErr
+		}
+		if !exists || latest.Kind != KindOAuth2 || strings.TrimSpace(latest.Token.RefreshToken) == "" {
+			return nil
+		}
+		nowLocked := a.cfg.Now()
+		// Another process already rotated the token; retry with the fresh one.
+		if strings.TrimSpace(latest.Token.AccessToken) != "" &&
+			latest.Token.AccessToken != failedToken &&
+			!latest.IsExpired(nowLocked, a.cfg.RefreshSkew) {
+			shouldRetry = true
+			return nil
+		}
+		prov := *a.cfg.OAuth2
+		if prov.Now == nil {
+			prov.Now = a.cfg.Now
+		}
+		clientID, clientSecret, cErr := a.resolveOAuthClientCreds(ctx)
+		if cErr != nil {
+			return cErr
+		}
+		refreshed, rErr := prov.Refresh(ctx, clientID, clientSecret, latest.Token.RefreshToken)
+		if rErr != nil {
+			return uai.AuthError("session refresh failed", hint).WithCause(rErr)
+		}
+		latest.Token = refreshed
+		latest.ExpiresAt = refreshed.ExpiresAt
+		latest.UpdatedAt = nowLocked.UTC()
+		if sErr := a.cfg.Store.saveUnlocked(a.cfg.Profile, latest); sErr != nil {
+			return sErr
+		}
+		shouldRetry = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return shouldRetry, nil
+}
+
 func (a *sessionAuthenticator) resolveOAuthClientCreds(ctx context.Context) (id, secret string, err error) {
 	id = strings.TrimSpace(a.cfg.ClientID)
 	secret = strings.TrimSpace(a.cfg.ClientSecret)
